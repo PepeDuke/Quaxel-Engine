@@ -1,0 +1,122 @@
+// Exclusive main-thread intervals, collected only during a requested benchmark.
+// A mark starts the named section and charges the preceding interval to its owner.
+QuaxelCpuProfile
+#{
+    -bool Active
+    -bool Valid
+    -int Current
+    -long LastWall
+    -long LastCycles
+    #int WorldAnimationAndCallbacks = 0
+    #int Gameplay = 1
+    #int EffectsSocketsAndStepFinalization = 2
+    #int InputAndFixedStepScheduling = 3
+    #int Audio = 4
+    #int GameHudUpdate = 5
+    #int UiLayout = 6
+    #int WindowPumpAndFrameHousekeeping = 7
+    #int CameraAndVoxelUploads = 8
+    #int VulkanFrameAcquireAndBegin = 9
+    #int EffectRecording = 10
+    #int BuildVolumeTraceList = 11
+    #int PrepareGiProbes = 12
+    #int SortAndSubmitShadowCasters = 13
+    #int CullAndRecordVolumeTraces = 14
+    #int LightingAndShadowUpdates = 15
+    #int QueueHudDrawCommands = 16
+    #int FinishCommandBuffer = 17
+    #int TerrainStreaming = 18
+    #int MusicSpawnsAndGameplayEffects = 19
+    #int PlayerMovementAndActions = 20
+    #int EnemiesCutscenesAndTerrainView = 21
+    #int QueueSubmit = 22
+    #int QueuePresent = 23
+    #int PacingFence = 24
+    #int Count = 25
+    -long [25] Wall
+    -long [25] Cycles
+
+    Start(int section)
+    {
+        for i : 0; i < Count; i++ {
+            Wall[i] = 0
+            Cycles[i] = 0
+        }
+        Current = section
+        Valid = QuaxelPlatform.ReadClock(LastWall) && QuaxelRenderer.ReadThreadCycles(LastCycles)
+        Active = Valid
+        if Active { QuaxelRenderer.SetEndFrameTimingHandler(MarkEndFrameStage) }
+    }
+
+    Mark(int section)
+    {
+        if !Active { return }
+        long now = 0
+        long cycles = 0
+        if !QuaxelPlatform.ReadClock(now) || !QuaxelRenderer.ReadThreadCycles(cycles) {
+            Valid = false
+            Active = false
+            return
+        }
+        Wall[Current] += now - LastWall
+        Cycles[Current] += cycles - LastCycles
+        Current = section
+        LastWall = now
+        LastCycles = cycles
+    }
+
+    -MarkEndFrameStage(int stage) { Mark(QueueSubmit + stage) }
+
+    Stop()
+    {
+        QuaxelRenderer.SetEndFrameTimingHandler(null)
+        Mark(Current)
+        Active = false
+    }
+
+    Report(int frames, long frequency, long threadTicks)
+    {
+        if !Valid {
+            Print("CPU section timing unavailable")
+            return
+        }
+        long totalCycles = 0
+        for cycles : Cycles { totalCycles += cycles }
+        if totalCycles <= 0 { return }
+        // Windows accounts thread time in coarse ticks. Apportion the measured
+        // total by executed thread cycles, assuming similar clock speed across sections.
+        double cpuMs = (double)threadTicks / (10000.0 * (double)frames)
+        string [25] labels = {
+            "World animation and callbacks",
+            "Gameplay",
+            "Effects, sockets and step finalization",
+            "Input and fixed-step scheduling",
+            "Audio",
+            "Game HUD update",
+            "UI layout",
+            "Window pump and frame housekeeping",
+            "Camera and voxel uploads",
+            "Vulkan frame acquire and begin",
+            "Effect recording",
+            "Build volume trace list",
+            "Prepare GI probes",
+            "Sort and submit shadow casters",
+            "Cull and record volume traces",
+            "Lighting and shadow updates",
+            "Queue HUD draw commands",
+            "Flush HUD, copy and end command buffer",
+            "Terrain streaming",
+            "Music, spawns and gameplay effects",
+            "Player movement and actions",
+            "Enemies, cutscenes and terrain view",
+            "Vulkan queue submit",
+            "Vulkan queue present",
+            "Vulkan pacing fence"
+        }
+        for i : 0; i < Count; i++ {
+            Print("CPU section (estimated thread ms, elapsed ms): " + labels[i])
+            Print(cpuMs * (double)Cycles[i] / (double)totalCycles)
+            Print(1000.0 * (double)Wall[i] / ((double)frequency * (double)frames))
+        }
+    }
+}

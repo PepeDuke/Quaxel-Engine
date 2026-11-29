@@ -338,6 +338,7 @@ QuaxelPlatformBackend
     bool PumpWindow(bool wait)
     {
         if Window == null { return false }
+        if !wait { QuaxelFramePacer.Wait() }
         if wait {
             // Wait for any queued or sent input, including input already seen by Win32.
             if QuaxelWindowsNative.MsgWaitForMultipleObjectsEx(0, null, uint.Max, 0x04FF, 4) == uint.Max {

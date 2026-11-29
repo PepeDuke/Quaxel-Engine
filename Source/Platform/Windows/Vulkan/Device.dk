@@ -240,6 +240,7 @@ QuaxelVulkan
             Vk.DestroyInstance(Instance, null)
         }
         FrameOpen = false
+        QuaxelFramePacer.Stop()
         PreferImmediate = false
         DepthFormat = 0
         FrameFence = 0

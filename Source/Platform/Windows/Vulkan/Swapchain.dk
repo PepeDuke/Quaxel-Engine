@@ -106,7 +106,15 @@ QuaxelVulkan
     -bool PreferImmediate
     -int PresentMode = 2
 
-    PreferUncappedPresentation() { PreferImmediate = true }
+    PreferUncappedPresentation() { SetFrameRateLimit(-1) }
+
+    SetFrameRateLimit(int fps)
+    {
+        bool immediate = fps != 0
+        if immediate != PreferImmediate && Chain != 0 { Extent.width = 0 }
+        PreferImmediate = immediate
+        QuaxelFramePacer.SetLimit(fps)
+    }
     string PresentationMode()
     {
         if PresentMode == 0 { return "Immediate" }

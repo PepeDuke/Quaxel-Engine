@@ -1,5 +1,7 @@
 QuaxelPlatformBackend
 #{
+    // 0 follows the monitor, -1 is unbound, positive values cap rendered FPS.
+    SetFrameRateLimit(int fps) {  }
     PreferUncappedPresentation() {  }
     string PresentationMode() { return "Headless" }
     bool StartGpuTiming() { return false }
@@ -8,6 +10,9 @@ QuaxelPlatformBackend
     name GpuSectionName(int section) { return "" }
     double MeanGpuSectionMs(int section) { return 0.0 }
     bool FinishGpuTiming(double []& samples) { return false }
+    // EndFrame stages in order: queue submission, presentation, pacing fence.
+    SetEndFrameTimingHandler(func (int) handler) {  }
+    bool ReadThreadCycles(long& cycles) { return false }
     bool ReadThreadTime(long& ticks) { return false }
 
     bool StartRenderer() { return false }

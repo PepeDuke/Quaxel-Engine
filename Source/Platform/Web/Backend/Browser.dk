@@ -25,6 +25,7 @@ QuaxelBrowser
     extern "C" int Open(string title, int width, int height) = "qx_window"
     extern "C" int Resize(int width, int height) = "qx_resize"
     extern "C" int Input(int index) = "qx_input"
+    extern "C" SetFrameRateLimit(int fps) = "qx_set_frame_rate_limit"
     extern "C" int Frame() = "qx_frame"
     extern "C" double Now() = "emscripten_get_now"
     extern "C" int Icon(string path) = "qx_icon"

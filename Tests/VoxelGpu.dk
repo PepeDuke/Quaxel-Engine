@@ -84,6 +84,8 @@ T{
         T.IsTrue(DrawUi(-4, 80, 8, 2, 0xFFFFFFFF, 0, 0, 0))
         VkStorage readback
         T.IsTrue(CreateStorage(28, 2, 6, readback))
+        // DrawUi queues commands. Record them before copying their pixels.
+        FlushUi()
         MemoryBarrier(0x1800, 0x1040, 0x1000, 0x800)
         int [7] xs = {15, 9, 51, 53, 59, 3, 127}
         int [7] ys = {15, 15, 51, 51, 63, 80, 79}

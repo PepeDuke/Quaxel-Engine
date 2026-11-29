@@ -1,5 +1,11 @@
+QuaxelFrameTimingHandler
+{
+    func (int) Stage
+}
+
 QuaxelVulkan
 #{
+    QuaxelFrameTimingHandler CpuTiming
     -bool RecordFrameStart(int image, void* viewProjection)
     {
         if Vk.ResetCommandBuffer(Command, 0) != 0 { return false }
@@ -94,6 +100,7 @@ QuaxelVulkan
         submit.pCommandBuffers = &Command
         submit.signalSemaphoreCount = 1
         submit.pSignalSemaphores = &Images.Finished[FrameImage]
+        if CpuTiming.Stage != null { CpuTiming.Stage(0) }
         if Vk.ResetFences(Device, 1, &FrameFence) != 0 { return false }
         if Vk.QueueSubmit(GraphicsQueue, 1, &submit, FrameFence) != 0 { return false }
         SubmitSerial++
@@ -106,6 +113,7 @@ QuaxelVulkan
         present.swapchainCount = 1
         present.pSwapchains = &Chain
         present.pImageIndices = &FrameImage
+        if CpuTiming.Stage != null { CpuTiming.Stage(1) }
         int result = Vk.QueuePresentKHR(GraphicsQueue, &present)
         // Pacing. Uncapped (immediate or mailbox): return once the previous
         // frame is done, so the GPU runs this one while the game simulates and
@@ -116,6 +124,7 @@ QuaxelVulkan
         // unevenly and motion judders. Waiting on this frame gives one
         // refresh-aligned wait per frame; the GPU has headroom when capped.
         int pacedSlot = PresentMode == 2 ? FrameSlot | (FrameSlot + 1) % FramesInFlight
+        if CpuTiming.Stage != null { CpuTiming.Stage(2) }
         if !WaitFrameSlot(pacedSlot) { return false }
         #int outOfDate = -1000001004
         #int suboptimal = 1000001003

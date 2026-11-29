@@ -1,0 +1,52 @@
+// Pace rendering before input sampling. The simulation still uses the platform clock.
+QuaxelFramePacer
+#{
+    extern "C" long CreateWaitableTimerExW(void* security, void* namePtr, uint flags, uint access)
+    extern "C" int SetWaitableTimer(long timer, long& due, int period, void* callback, void* argument, int resume)
+    extern "C" uint WaitForSingleObject(long handle, uint milliseconds)
+    extern "C" int CloseHandle(long handle)
+    extern "C" void Sleep(int milliseconds)
+
+    -long Timer
+    -long Deadline
+    -long Frequency
+    -long Interval
+    -int Limit
+
+    SetLimit(int fps)
+    {
+        if fps == Limit { return }
+        Stop()
+        if fps <= 0 || !QuaxelPlatformBackend.GetClockFrequency(Frequency) { return }
+        Limit = fps
+        Interval = Frequency / fps
+        // High resolution, auto reset, TIMER_MODIFY_STATE | SYNCHRONIZE.
+        Timer = CreateWaitableTimerExW(null, null, 2, 0x100002)
+        if Timer == 0 { Timer = CreateWaitableTimerExW(null, null, 0, 0x100002) }
+    }
+
+    Wait()
+    {
+        if Interval <= 0 { return }
+        long now = 0
+        if !QuaxelPlatformBackend.ReadClock(now) { return }
+        if Deadline == 0 || now >= Deadline + Interval { Deadline = now }
+        long remaining = Deadline - now
+        if remaining > 0 {
+            long due = -(remaining * 10000000 / Frequency)
+            if Timer != 0 && due < 0 && SetWaitableTimer(Timer, due, 0, null, null, 0) != 0 {
+                WaitForSingleObject(Timer, uint.Max)
+            } else { Sleep((int)((remaining * 1000 + Frequency - 1) / Frequency)) }
+        }
+        Deadline += Interval
+    }
+
+    Stop()
+    {
+        if Timer != 0 { CloseHandle(Timer) }
+        Timer = 0
+        Limit = 0
+        Deadline = 0
+        Interval = 0
+    }
+}

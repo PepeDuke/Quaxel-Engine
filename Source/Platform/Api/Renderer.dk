@@ -1,5 +1,7 @@
 QuaxelRenderer
 #{
+    // 0 follows the monitor, -1 is unbound, positive values cap rendered FPS.
+    SetFrameRateLimit(int fps) { QuaxelPlatformBackend.SetFrameRateLimit(fps) }
     PreferUncappedPresentation() { QuaxelPlatformBackend.PreferUncappedPresentation() }
     string PresentationMode() { return QuaxelPlatformBackend.PresentationMode() }
     bool StartGpuTiming() { return QuaxelPlatformBackend.StartGpuTiming() }
@@ -9,6 +11,9 @@ QuaxelRenderer
     name GpuSectionName(int section) { return QuaxelPlatformBackend.GpuSectionName(section) }
     double MeanGpuSectionMs(int section) { return QuaxelPlatformBackend.MeanGpuSectionMs(section) }
     bool FinishGpuTiming(double []& samples) { return QuaxelPlatformBackend.FinishGpuTiming(samples) }
+    // EndFrame stages in order: queue submission, presentation, pacing fence.
+    SetEndFrameTimingHandler(func (int) handler) { QuaxelPlatformBackend.SetEndFrameTimingHandler(handler) }
+    bool ReadThreadCycles(long& cycles) { return QuaxelPlatformBackend.ReadThreadCycles(cycles) }
     bool ReadThreadTime(long& ticks) { return QuaxelPlatformBackend.ReadThreadTime(ticks) }
 
     bool Start() { return QuaxelPlatformBackend.StartRenderer() }

@@ -28,6 +28,10 @@ EM_JS(int, qx_remove, (const char16_t *path), {
     catch { return -1; }
 });
 
+EM_JS(void, qx_set_frame_rate_limit, (int fps), {
+    Quaxel.frameRateLimit = fps;
+});
+
 // Events only arrive while the game waits for a frame, so one copy per frame is exact.
 EM_ASYNC_JS(int, qx_wait_frame, (int *state), {
     await new Promise(requestAnimationFrame);

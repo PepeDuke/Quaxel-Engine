@@ -457,6 +457,7 @@ QuaxelWorld
         VolumeHandles[index] = handle
         VolumeDirty[index] = false
     }
+    QuaxelVolumeBounds GetVolumeBounds(int index) { return Volumes[index].OccupiedBounds() }
     CopyVolume(int index, void* destination) { Volumes[index].CopyTo(destination) }
     EnableFaceAo(int index) { Volumes[index].EnableFaceAo() }
     ClearFaceAo(int index) { Volumes[index].ClearFaceAo() }

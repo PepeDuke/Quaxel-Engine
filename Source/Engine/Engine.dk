@@ -1,16 +1,5 @@
 // One volume or effect slot to trace this frame. Near is the clip-space depth
 // of its box's closest point.
-// The occupied part of an uploaded volume, in cells: Low inclusive, High
-// exclusive, on brick boundaries. Occupied is false when the volume has no bricks,
-// or before its first upload.
-QuaxelVolumeBounds
-{
-    ivec3 Low
-    ivec3 High
-    ivec3 Dims
-    bool Occupied
-}
-
 QuaxelTraceItem
 {
     mat4 Clip
@@ -78,6 +67,7 @@ QuaxelEngine
 
     -Step(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input)
     {
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.WorldAnimationAndCallbacks)
         world.BeginStep()
         // Asked before the game steps, so the step that unpauses stays still.
         bool paused = game.WorldPaused()
@@ -86,7 +76,9 @@ QuaxelEngine
             world.AdvanceAnimations((float)Quaxel.FixedDeltaSeconds())
             RunAnimationCalls(game, world)
         }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.Gameplay)
         game.FixedStep(world, input, (float)Quaxel.FixedDeltaSeconds())
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.EffectsSocketsAndStepFinalization)
         // After the game, so effects started this step move and draw at once.
         if !paused { world.AdvanceEffects((float)Quaxel.FixedDeltaSeconds()) }
         world.UpdateSockets()
@@ -191,16 +183,19 @@ QuaxelEngine
             minimized = false
             restored = false
 
+            QuaxelCpuProfile.Mark(QuaxelCpuProfile.InputAndFixedStepScheduling)
             SampleInput(input)
             int steps = stepper.Advance(now, MaxStepsPerFrame())
             for i : 0; i < steps; i++ {
                 Step(game, world, input)
+                QuaxelCpuProfile.Mark(QuaxelCpuProfile.Audio)
                 if threaded {
                     float [1600] effects
                     world.MixEffects(effects)
                     QuaxelAudioThread.Queue(effects)
                 } else if !audioOpen { world.MixAudio(audio) }
             }
+            QuaxelCpuProfile.Mark(QuaxelCpuProfile.Audio)
             if threaded {
                 world.Music.Exchange()
                 // A device that refused a block is closed, as below, and the
@@ -213,7 +208,9 @@ QuaxelEngine
                 }
             } else if audioOpen { audioOpen = PumpAudio(world, audio) }
 
+            QuaxelCpuProfile.Mark(QuaxelCpuProfile.GameHudUpdate)
             game.UpdateUi(ui, world)
+            QuaxelCpuProfile.Mark(QuaxelCpuProfile.UiLayout)
             int mouseX = 0
             int mouseY = 0
             QuaxelPlatform.GetMousePosition(mouseX, mouseY)
@@ -224,6 +221,7 @@ QuaxelEngine
                 success = false
                 break
             }
+            QuaxelCpuProfile.Mark(QuaxelCpuProfile.WindowPumpAndFrameHousekeeping)
             // After the frame, so the game can show that it is loading.
             if game.Restarting() { break }
         }
@@ -267,6 +265,7 @@ QuaxelEngine
     // Draws one frame. Public so GPU tests can render without the main loop.
     bool Render(QuaxelWorld& world, QuaxelUi& ui, int width, int height)
     {
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.CameraAndVoxelUploads)
         mat4 viewProjection = mat4.Identity()
         int cameraNode = world.ActiveCamera
         if cameraNode != 0 && world.Has(cameraNode, QuaxelComponents.Transform) {
@@ -283,7 +282,7 @@ QuaxelEngine
                 int handle = QuaxelRenderer.MapVolume(world.VolumeHandle(volume), world.VolumeWords(volume), mapped)
                 if handle < 0 { return false }
                 world.CopyVolume(volume, mapped)
-                QuaxelVolumeBounds bounds = OccupiedBounds(mapped)
+                QuaxelVolumeBounds bounds = world.GetVolumeBounds(volume)
                 QuaxelRenderer.UnmapVolume(handle)
                 if bounds.Occupied {
                     ivec3 lowBrick = bounds.Low / 8
@@ -307,11 +306,14 @@ QuaxelEngine
         }
         int pages = world.EffectPageCount()
         if pages > 0 && !QuaxelRenderer.EnsureEffectPages(pages) { return false }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.VulkanFrameAcquireAndBegin)
         if !QuaxelRenderer.BeginVoxelFrame() { return false }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.EffectRecording)
         if !RunEffects(world) { return false }
         // Trace near volumes first. Each trace stops at the depth already
         // written, so whatever they hide costs almost nothing. The order only
         // affects speed: every pixel still keeps its nearest hit.
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.BuildVolumeTraceList)
         TraceOrder.Clear()
         for id : world.NextWith(0, mask); id != 0; id = world.NextWith(id, mask) {
             if world.IsHidden(id) { continue }
@@ -348,9 +350,11 @@ QuaxelEngine
             TraceOrder += item
         }
         // Hash placement inputs in stable node order, independent of camera depth.
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.PrepareGiProbes)
         if world.Ddgi && world.Shadows { PrepareProbes(world, viewProjection) }
         // Stable caster slots keep camera and actor depth-order changes out of the shadow cache.
         // Preserve the nearest-first selection when the renderer might hit its 256-caster cap.
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.SortAndSubmitShadowCasters)
         bool sortBeforeCasters = TraceOrder.Len > 256
         if sortBeforeCasters { SortByNear(TraceOrder) }
         // Every volume blocks sunlight, including those off screen. Effects
@@ -367,43 +371,19 @@ QuaxelEngine
             }
         }
         if !sortBeforeCasters { SortByNear(TraceOrder) }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.CullAndRecordVolumeTraces)
         for item : TraceOrder {
             if !Trace(item.Clip, item.OccupiedClip, item.BoxFromWorld, item.Handle, item.Slot) { return false }
         }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.LightingAndShadowUpdates)
         if !Light(world, viewProjection) { return false }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.QueueHudDrawCommands)
         for i : 0; i < ui.CommandCount; i++ {
             QuaxelUiCommand command = ui.GetCommand(i)
             if !QuaxelRenderer.DrawUi(command.X, command.Y, command.Width, command.Height, command.Color, command.GlyphFirst, command.GlyphLast, command.Cell) { return false }
         }
+        QuaxelCpuProfile.Mark(QuaxelCpuProfile.FinishCommandBuffer)
         return QuaxelRenderer.EndFrame()
-    }
-
-    // Bounds of the bricks the uploaded words hold, in cells.
-    -QuaxelVolumeBounds OccupiedBounds(void* mapped)
-    {
-        QuaxelVoxelUpload* upload = (QuaxelVoxelUpload*)mapped
-        QuaxelVolumeBounds bounds
-        bounds.Dims = ivec3(upload.Words[0], upload.Words[1], upload.Words[2])
-        ivec3 bricks = (bounds.Dims + 7) / 8
-        ivec3 low = bricks
-        ivec3 high = ivec3(0, 0, 0)
-        int b = 0
-        for z : 0; z < bricks.Z; z++ {
-            for y : 0; y < bricks.Y; y++ {
-                for x : 0; x < bricks.X; x++ {
-                    if upload.Words[3 + b] != 0 {
-                        low = ivec3(Math.Min(low.X, x), Math.Min(low.Y, y), Math.Min(low.Z, z))
-                        high = ivec3(Math.Max(high.X, x + 1), Math.Max(high.Y, y + 1), Math.Max(high.Z, z + 1))
-                    }
-                    b++
-                }
-            }
-        }
-        if high.X == 0 { return bounds }
-        bounds.Occupied = true
-        bounds.Low = low * 8
-        bounds.High = ivec3(Math.Min(high.X * 8, bounds.Dims.X), Math.Min(high.Y * 8, bounds.Dims.Y), Math.Min(high.Z * 8, bounds.Dims.Z))
-        return bounds
     }
 
     // Places the occupied cells inside the unit box, centred on 0, that a

@@ -343,6 +343,11 @@ QuaxelVulkan
 
     -bool CreateStorage(long bytes, int usage, int flags, VkStorage& storage)
     {
+        return CreatePreferredStorage(bytes, usage, flags, 0, storage)
+    }
+
+    -bool CreatePreferredStorage(long bytes, int usage, int flags, int preferredFlags, VkStorage& storage)
+    {
         if bytes <= 0 || bytes > 134217728 { return false }
         VkBufferCreateInfo buffer
         buffer.vkSize = bytes
@@ -351,9 +356,17 @@ QuaxelVulkan
         VkMemoryRequirements requirements
         Vk.GetBufferMemoryRequirements(Device, storage.Buffer, &requirements)
         VkMemoryAllocateInfo alloc
-        alloc.memoryTypeIndex = FindMemoryType(requirements.memoryTypeBits, flags)
         alloc.allocationSize = requirements.vkSize
-        if alloc.memoryTypeIndex < 0 || Vk.AllocateMemory(Device, &alloc, null, &storage.Memory) != 0 { return false }
+        if preferredFlags != 0 {
+            alloc.memoryTypeIndex = FindMemoryType(requirements.memoryTypeBits, flags | preferredFlags)
+            if alloc.memoryTypeIndex >= 0 {
+                if Vk.AllocateMemory(Device, &alloc, null, &storage.Memory) != 0 { storage.Memory = 0 }
+            }
+        }
+        if storage.Memory == 0 {
+            alloc.memoryTypeIndex = FindMemoryType(requirements.memoryTypeBits, flags)
+            if alloc.memoryTypeIndex < 0 || Vk.AllocateMemory(Device, &alloc, null, &storage.Memory) != 0 { return false }
+        }
         if Vk.BindBufferMemory(Device, storage.Buffer, storage.Memory, 0) != 0 { return false }
         VkDescriptorPoolSize size
         VkDescriptorPoolCreateInfo pool
@@ -381,7 +394,8 @@ QuaxelVulkan
         if previous < 0 && Volumes.Count >= 4096 { return -1 }
         VkStorage storage
         long bytes = (long)words * 4
-        if !CreateStorage(bytes, 0, 6, storage) || Vk.MapMemory(Device, storage.Memory, 0, bytes, 0, &mapped) != 0 {
+        // Trace and shadow rays repeatedly read this grid. Prefer CPU-mappable VRAM.
+        if !CreatePreferredStorage(bytes, 0, 6, 1, storage) || Vk.MapMemory(Device, storage.Memory, 0, bytes, 0, &mapped) != 0 {
             ReleaseStorage(storage)
             return -1
         }

@@ -206,12 +206,30 @@ const Quaxel = {
 // keeps two frames in flight. Frames past the refresh rate are not all shown.
 // A message, unlike setTimeout(0), is not clamped to 4 ms, and still lets
 // input and audio events run between frames.
-if (new URLSearchParams(location.search).has('uncapped')) {
+{
+    const forceUncapped = new URLSearchParams(location.search).has('uncapped');
+    const displayFrame = window.requestAnimationFrame.bind(window);
+    let deadline = 0;
     const submitted = [];
     const waiting = [];
     const channel = new MessageChannel();
     channel.port1.onmessage = () => waiting.shift()?.(performance.now());
     window.requestAnimationFrame = callback => {
+        const limit = forceUncapped ? -1 : (Quaxel.frameRateLimit ?? 0);
+        if (limit === 0) {
+            deadline = 0;
+            return displayFrame(callback);
+        }
+        if (limit > 0) {
+            const interval = 1000 / limit;
+            const tick = time => {
+                if (time + 0.25 < deadline) { displayFrame(tick); return; }
+                deadline = (deadline && time - deadline < interval ? deadline : time) + interval;
+                callback(time);
+            };
+            return displayFrame(tick);
+        }
+        deadline = 0;
         const queue = Quaxel.graphics.device?.queue;
         if (queue) submitted.push(queue.onSubmittedWorkDone());
         const previous = submitted.length > 2 ? submitted.shift() : Promise.resolve();

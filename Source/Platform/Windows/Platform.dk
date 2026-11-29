@@ -2,6 +2,7 @@
 QuaxelWindowsNative
 #{
     extern "C" long GetCurrentThread()
+    extern "C" int QueryThreadCycleTime(long thread, long& cycles)
     extern "C" int GetThreadTimes(long thread, void* created, void* exited, void* kernel, void* user)
     extern "C" int QueryPerformanceFrequency(long& value)
     extern "C" int QueryPerformanceCounter(long& value)

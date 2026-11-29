@@ -4,6 +4,17 @@ QuaxelVoxelUpload
     int [33554432] Words
 }
 
+// The occupied part of an uploaded volume, in cells: Low inclusive, High
+// exclusive, on brick boundaries. Occupied is false when the volume has no bricks,
+// or before its first upload.
+QuaxelVolumeBounds
+{
+    ivec3 Low
+    ivec3 High
+    ivec3 Dims
+    bool Occupied
+}
+
 // A named pose in a volume's local space. Each animation frame is a volume, so
 // its sockets are per frame.
 QuaxelVoxelSocket
@@ -199,6 +210,34 @@ QuaxelVoxelVolume
         int bits = (word >> (m & 31)) & mask
         if bits == 0 { return 0 }
         return bits == mask ? 2 | 1
+    }
+
+    // The packed upload keeps the same directory occupancy as the CPU grid.
+    // Scan it here so a mapped GPU upload remains write-only.
+    QuaxelVolumeBounds OccupiedBounds()
+    {
+        QuaxelVolumeBounds bounds
+        bounds.Dims = ivec3(Words[0], Words[1], Words[2])
+        ivec3 bricks = (bounds.Dims + 7) / 8
+        ivec3 low = bricks
+        ivec3 high = ivec3(0, 0, 0)
+        int b = 0
+        for z : 0; z < bricks.Z; z++ {
+            for y : 0; y < bricks.Y; y++ {
+                for x : 0; x < bricks.X; x++ {
+                    if Words[3 + b] != 0 {
+                        low = ivec3(Math.Min(low.X, x), Math.Min(low.Y, y), Math.Min(low.Z, z))
+                        high = ivec3(Math.Max(high.X, x + 1), Math.Max(high.Y, y + 1), Math.Max(high.Z, z + 1))
+                    }
+                    b++
+                }
+            }
+        }
+        if high.X == 0 { return bounds }
+        bounds.Occupied = true
+        bounds.Low = low * 8
+        bounds.High = ivec3(Math.Min(high.X * 8, bounds.Dims.X), Math.Min(high.Y * 8, bounds.Dims.Y), Math.Min(high.Z * 8, bounds.Dims.Z))
+        return bounds
     }
 
     CopyTo(void* destination)

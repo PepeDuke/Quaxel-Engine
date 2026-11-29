@@ -1,5 +1,7 @@
 QuaxelPlatformBackend
 #{
+    // 0 follows the monitor, -1 is unbound, positive values cap rendered FPS.
+    SetFrameRateLimit(int fps) { QuaxelVulkan.SetFrameRateLimit(fps) }
     PreferUncappedPresentation() { QuaxelVulkan.PreferUncappedPresentation() }
     string PresentationMode() { return QuaxelVulkan.PresentationMode() }
     bool StartGpuTiming() { return QuaxelVulkan.StartGpuTiming() }
@@ -8,6 +10,9 @@ QuaxelPlatformBackend
     name GpuSectionName(int section) { return QuaxelVulkan.GpuSectionName(section) }
     double MeanGpuSectionMs(int section) { return QuaxelVulkan.MeanGpuSectionMs(section) }
     bool FinishGpuTiming(double []& samples) { return QuaxelVulkan.FinishGpuTiming(samples) }
+    // EndFrame stages in order: queue submission, presentation, pacing fence.
+    SetEndFrameTimingHandler(func (int) handler) { QuaxelVulkan.CpuTiming.Stage = handler }
+    bool ReadThreadCycles(long& cycles) { return QuaxelWindowsNative.QueryThreadCycleTime(QuaxelWindowsNative.GetCurrentThread(), cycles) != 0 }
     bool ReadThreadTime(long& ticks)
     {
         long created = 0
