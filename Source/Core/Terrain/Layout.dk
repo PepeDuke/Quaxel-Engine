@@ -31,6 +31,9 @@ QuaxelTerrainConfig
     // Radius of an extra clearing beyond the level's -Z edge, joined to it by one
     // pass. The player starts there. 0 adds none.
     float EntryRadius
+    // The clearing farthest from the spawn, by passes, is widened to at least
+    // this radius: room for a boss. 0 leaves it as rolled.
+    float DeepestRadius
     // World columns from the origin to the center of the spawn clearing, in
     // multiples of 4. A second level, such as a dungeon, can sit this far from the
     // first so that nothing left behind in one shows up in the other.

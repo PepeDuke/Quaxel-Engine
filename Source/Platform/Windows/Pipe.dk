@@ -1,0 +1,126 @@
+// UCRT pipe and binary file helpers for streaming captured video frames to FFmpeg
+// and writing synchronized 48 kHz stereo PCM16 WAV stems.
+QuaxelCaptureNative
+{
+    int Unused
+}
+#{
+    extern "C" void* OpenPipe(string command, string mode) = "_wpopen"
+    extern "C" int ClosePipe(void* stream) = "_pclose"
+    extern "C" void* OpenBinary(string path, string mode) = "_wfopen"
+    extern "C" long WriteBinary(void* buffer, long size, long count, void* stream) = "fwrite"
+    extern "C" int SeekBinary(void* stream, long offset, int origin) = "_fseeki64"
+    extern "C" int CloseBinary(void* stream) = "fclose"
+    extern "C" int RemoveFile(string path) = "_wremove"
+}
+
+QuaxelPlatformBackend
+#{
+    -void* CapturePipe
+    -void* WaveStream
+    -uint WaveDataBytes
+
+    bool StartCapturePipe(string commandLine)
+    {
+        if CapturePipe != null { return false }
+        CapturePipe = QuaxelCaptureNative.OpenPipe(commandLine, "wb")
+        return CapturePipe != null
+    }
+
+    bool WriteCapturePipe(void* data, long bytes)
+    {
+        if CapturePipe == null || data == null || bytes <= 0 { return false }
+        long written = QuaxelCaptureNative.WriteBinary(data, 1, bytes, CapturePipe)
+        return written == bytes
+    }
+
+    bool FinishCapturePipe()
+    {
+        if CapturePipe == null { return true }
+        int code = QuaxelCaptureNative.ClosePipe(CapturePipe)
+        CapturePipe = null
+        return code == 0
+    }
+
+    -WriteU16(uint8 [44]& header, int offset, int value)
+    {
+        header[offset] = (uint8)(value & 255)
+        header[offset + 1] = (uint8)((value >> 8) & 255)
+    }
+
+    -WriteU32(uint8 [44]& header, int offset, uint value)
+    {
+        header[offset] = (uint8)(value & (uint)255)
+        header[offset + 1] = (uint8)((value >> (uint)8) & (uint)255)
+        header[offset + 2] = (uint8)((value >> (uint)16) & (uint)255)
+        header[offset + 3] = (uint8)((value >> (uint)24) & (uint)255)
+    }
+
+    bool StartWaveFile(string path)
+    {
+        if WaveStream != null || Length(path) == 0 { return false }
+        WaveStream = QuaxelCaptureNative.OpenBinary(path, "wb")
+        if WaveStream == null { return false }
+        WaveDataBytes = (uint)0
+        uint8 [44] header
+        // "RIFF", placeholder size, "WAVE"
+        header[0] = 82
+        header[1] = 73
+        header[2] = 70
+        header[3] = 70
+        header[8] = 87
+        header[9] = 65
+        header[10] = 86
+        header[11] = 69
+        // "fmt ", 16-byte PCM, stereo, 48000 Hz, 16-bit
+        header[12] = 102
+        header[13] = 109
+        header[14] = 116
+        header[15] = 32
+        WriteU32(header, 16, (uint)16)
+        WriteU16(header, 20, 1)
+        WriteU16(header, 22, 2)
+        WriteU32(header, 24, (uint)48000)
+        WriteU32(header, 28, (uint)192000)
+        WriteU16(header, 32, 4)
+        WriteU16(header, 34, 16)
+        // "data", placeholder size
+        header[36] = 100
+        header[37] = 97
+        header[38] = 116
+        header[39] = 97
+        if QuaxelCaptureNative.WriteBinary(&header[0], 1, 44, WaveStream) != 44 {
+            QuaxelCaptureNative.CloseBinary(WaveStream)
+            WaveStream = null
+            return false
+        }
+        return true
+    }
+
+    bool WriteWaveSamples(int16 [1600]& block)
+    {
+        if WaveStream == null { return false }
+        long bytes = (long)block.Len * 2
+        if QuaxelCaptureNative.WriteBinary(&block[0], 1, bytes, WaveStream) != bytes { return false }
+        WaveDataBytes += (uint)bytes
+        return true
+    }
+
+    bool FinishWaveFile()
+    {
+        if WaveStream == null { return true }
+        bool ok = true
+        uint riffSize = WaveDataBytes + (uint)36
+        uint [1] sizeWord
+        sizeWord[0] = riffSize
+        if QuaxelCaptureNative.SeekBinary(WaveStream, 4, 0) != 0 { ok = false }
+        if ok && QuaxelCaptureNative.WriteBinary(&sizeWord[0], 4, 1, WaveStream) != 1 { ok = false }
+        sizeWord[0] = WaveDataBytes
+        if ok && QuaxelCaptureNative.SeekBinary(WaveStream, 40, 0) != 0 { ok = false }
+        if ok && QuaxelCaptureNative.WriteBinary(&sizeWord[0], 4, 1, WaveStream) != 1 { ok = false }
+        if QuaxelCaptureNative.CloseBinary(WaveStream) != 0 { ok = false }
+        WaveStream = null
+        WaveDataBytes = (uint)0
+        return ok
+    }
+}

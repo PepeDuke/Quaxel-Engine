@@ -561,6 +561,19 @@ QuaxelWorld
         return true
     }
 
+    // Moves a node's playing clip on by this many seconds at once, without
+    // reporting its calls, as to start copies of one clip out of step.
+    SkipAnimation(int id, float seconds)
+    {
+        if !Has(id, QuaxelComponents.Animator) || seconds <= 0.0 { return }
+        QuaxelAnimator animator = Nodes[id - 1].Animator
+        if !animator.Playing { return }
+        QuaxelAnimationCall [] ignored
+        Animations[animator.Animation].AdvanceCalling(animator, seconds, id, ignored)
+        Nodes[id - 1].Animator = animator
+        Nodes[id - 1].Volume = Animations[animator.Animation].FrameVolume(animator.Clip, animator.Frame)
+    }
+
     QuaxelAnimator GetAnimator(int id) { return Nodes[id - 1].Animator }
 
     string CurrentClipName(int id)

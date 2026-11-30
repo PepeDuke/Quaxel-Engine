@@ -60,7 +60,21 @@ QuaxelUi
 
     // The overlay is drawn over the markup tree. A game rebuilds it each frame
     // in UpdateUi, for interfaces whose contents change with its state.
-    ClearOverlay() { Overlay.Commands.Clear() }
+    ClearOverlay()
+    {
+        Overlay.Commands.Clear()
+        Overlay.ShiftX = 0
+        Overlay.ShiftY = 0
+    }
+
+    // Moves the overlay commands added from now on by this many screen pixels,
+    // below one UI pixel, so a label can track a point in the world smoothly
+    // instead of stepping a whole UI pixel at a time. Set it back to 0, 0 after.
+    OverlayShift(int x, int y)
+    {
+        Overlay.ShiftX = x
+        Overlay.ShiftY = y
+    }
 
     OverlayRect(int x, int y, int width, int height, uint color) { Overlay.Rect(x, y, width, height, color) }
 
@@ -92,8 +106,8 @@ QuaxelUi
         Canvas = PlaceContent(pointer, width / scale, height / scale)
         for i : 0; i < Overlay.Commands.Len; i++ { Canvas.Commands += Overlay.Commands[i] }
         for i : 0; i < Canvas.Commands.Len; i++ {
-            Canvas.Commands[i].X *= scale
-            Canvas.Commands[i].Y *= scale
+            Canvas.Commands[i].X = Canvas.Commands[i].X * scale + Canvas.Commands[i].ShiftX
+            Canvas.Commands[i].Y = Canvas.Commands[i].Y * scale + Canvas.Commands[i].ShiftY
             Canvas.Commands[i].Width *= scale
             Canvas.Commands[i].Height *= scale
             Canvas.Commands[i].Cell *= scale
@@ -350,6 +364,30 @@ T{
         QuaxelUiCommand sprite = ui.GetCommand(0)
         T.AreEqual(sprite.Cell, -1)
         T.IsTrue(sprite.Color == (uint)0xFF101010)
+    }
+
+    AShiftMovesOverlayCommandsBySubUiPixels()
+    {
+        QuaxelUi ui()
+        ui.FitPixels(100, 100)
+        ui.OverlayShift(1, 2)
+        ui.OverlayRect(5, 5, 2, 2, 0xFFFFFFFF)
+        ui.OverlayShift(0, 0)
+        ui.OverlayRect(5, 5, 2, 2, 0xFFFFFFFF)
+        ui.Layout(300, 300, 0, 0, false)
+        QuaxelUiCommand shifted = ui.GetCommand(0)
+        QuaxelUiCommand plain = ui.GetCommand(1)
+        T.AreEqual(shifted.X, 16)
+        T.AreEqual(shifted.Y, 17)
+        T.AreEqual(shifted.Width, 6)
+        T.AreEqual(plain.X, 15)
+        // Clearing the overlay also resets the shift.
+        ui.OverlayShift(2, 2)
+        ui.ClearOverlay()
+        ui.OverlayRect(5, 5, 2, 2, 0xFFFFFFFF)
+        ui.Layout(300, 300, 0, 0, false)
+        QuaxelUiCommand again = ui.GetCommand(0)
+        T.AreEqual(again.X, 15)
     }
 
     EverythingLandsOnOnePixelGrid()

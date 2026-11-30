@@ -2,6 +2,7 @@ QuaxelVulkan
 #{
     -ReleaseTargets()
     {
+        ReleaseCapture()
         ReleaseStorage(Output)
         int i = 0
         while i < ImageCount {

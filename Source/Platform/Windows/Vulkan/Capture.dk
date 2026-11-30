@@ -1,0 +1,175 @@
+// Offscreen Vulkan compute capture target: renders at exact requested pixel
+// dimensions regardless of window/monitor size and copies Output.Buffer into a
+// persistently mapped host-visible staging buffer.
+QuaxelVulkan
+#{
+    -bool CaptureActive
+    -int CaptureWidth
+    -int CaptureHeight
+    -VkStorage CaptureStaging
+    -void* CaptureMapped
+
+    bool EnableCapture(int width, int height)
+    {
+        if width <= 0 || height <= 0 { return false }
+        CaptureActive = true
+        CaptureWidth = width
+        CaptureHeight = height
+        return true
+    }
+
+    DisableCapture()
+    {
+        if Device != 0 && CaptureStaging.Buffer != 0 {
+            Vk.DeviceWaitIdle(Device)
+            ReleaseCapture()
+        }
+        CaptureActive = false
+        CaptureWidth = 0
+        CaptureHeight = 0
+    }
+
+    -ReleaseCapture()
+    {
+        if CaptureMapped != null && CaptureStaging.Memory != 0 {
+            Vk.UnmapMemory(Device, CaptureStaging.Memory)
+            CaptureMapped = null
+        }
+        VkStorage staging = CaptureStaging
+        ReleaseStorage(staging)
+        CaptureStaging = staging
+    }
+
+    -bool EnsureCaptureTargets()
+    {
+        if ComputeFrame && Output.Buffer != 0 && CaptureStaging.Buffer != 0 && Extent.width == CaptureWidth && Extent.height == CaptureHeight {
+            return true
+        }
+        if Vk.DeviceWaitIdle(Device) != 0 { return false }
+        ReleaseTargets()
+        ComputeFrame = true
+        Extent.width = CaptureWidth
+        Extent.height = CaptureHeight
+        Format = 50 // VK_FORMAT_B8G8R8A8_SRGB
+        long outputBytes = (long)CaptureWidth * CaptureHeight * 12
+        if !CreateStorage(outputBytes, 3, 1, Output) { return false }
+        long stagingBytes = (long)CaptureWidth * CaptureHeight * 4
+        if !CreateStorage(stagingBytes, 2, 6, CaptureStaging) {
+            ReleaseTargets()
+            return false
+        }
+        void* mapped = null
+        if Vk.MapMemory(Device, CaptureStaging.Memory, 0, stagingBytes, 0, &mapped) != 0 {
+            ReleaseTargets()
+            return false
+        }
+        CaptureMapped = mapped
+        return true
+    }
+
+    -bool BeginCaptureFrame()
+    {
+        FrameOpen = false
+        if Device == 0 { return false }
+        if !EnsureCaptureTargets() { return false }
+        SelectFrameSlot((FrameSlot + 1) % FramesInFlight)
+        if !WaitFrameSlot(FrameSlot) { return false }
+        if TimingPending[FrameSlot] && !CollectGpuTime(FrameSlot) { return false }
+        if !RecordFrameStart(0, null) { return false }
+        FrameOpen = true
+        return true
+    }
+
+    -bool EndCaptureFrame()
+    {
+        if !FrameOpen { return Device != 0 }
+        FrameOpen = false
+        FlushEffects()
+        FlushUi()
+        FlushTraceBatch()
+        GpuMark(8)
+        MemoryBarrier(0x1800, 0x1040, 0x1000, 0x800)
+        VkBufferCopy region
+        region.bytes = (long)CaptureWidth * CaptureHeight * 4
+        Vk.CmdCopyBuffer(Command, Output.Buffer, CaptureStaging.Buffer, 1, &region)
+        MemoryBarrier(0x1000, 0x1000, 0x4000, 0x2000)
+        GpuMark(9)
+        if Vk.EndCommandBuffer(Command) != 0 { return false }
+        VkSubmitInfo submit
+        submit.commandBufferCount = 1
+        submit.pCommandBuffers = &Command
+        if Vk.ResetFences(Device, 1, &FrameFence) != 0 { return false }
+        if Vk.QueueSubmit(GraphicsQueue, 1, &submit, FrameFence) != 0 { return false }
+        SubmitSerial++
+        SlotSerial[FrameSlot] = SubmitSerial
+        TimingPending[FrameSlot] = TimingPool != 0
+        SlotMarks[FrameSlot] = MarkCount
+        return Vk.WaitForFences(Device, 1, &FrameFence, 1, -1) == 0
+    }
+
+    bool CaptureDimensions(int& width, int& height)
+    {
+        if !CaptureActive { return false }
+        width = CaptureWidth
+        height = CaptureHeight
+        return true
+    }
+
+    bool ReadCapturedFrame(void*& pixels, int& width, int& height, bool& bgra)
+    {
+        if !CaptureActive || CaptureMapped == null { return false }
+        pixels = CaptureMapped
+        width = CaptureWidth
+        height = CaptureHeight
+        bgra = Format == 50 || Format == 44
+        return true
+    }
+}
+T{
+    CaptureReadsOffscreenBgraFrameAndWritesWave()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Offscreen capture", 64, 64, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        T.IsTrue(EnableCapture(160, 90))
+        T.IsTrue(BeginFrame(64, 64, null))
+        // Draw solid red UI rectangle covering the offscreen 160x90 frame (0xFFFF0000 -> BGRA 0xFF0000FF).
+        T.IsTrue(DrawUi(0, 0, 160, 90, 0xFFFF0000, 0, 0, 0))
+        T.IsTrue(EndFrame())
+        void* pixels = null
+        int w = 0
+        int h = 0
+        bool bgra = false
+        T.IsTrue(ReadCapturedFrame(pixels, w, h, bgra))
+        T.AreEqual(w, 160)
+        T.AreEqual(h, 90)
+        T.IsTrue(bgra)
+        uint [14400] words
+        memcpy(&words[0], pixels, 57600)
+        uint center = words[45 * 160 + 80]
+        // BGRA little-endian: byte0=B(0), byte1=G(0), byte2=R(255), byte3=A(255) -> 0xFFFF0000.
+        T.AreEqual((int)((center >> (uint)16) & (uint)255), 255)
+        T.AreEqual((int)(center & (uint)255), 0)
+        DisableCapture()
+        QuaxelPlatformBackend.StopRenderer()
+        QuaxelPlatformBackend.CloseWindow()
+
+        // Verify deterministic WAV writer creates a valid RIFF/WAVE file.
+        string wavPath = ".duck/capture-test.wav"
+        T.IsTrue(QuaxelPlatformBackend.StartWaveFile(wavPath))
+        int16 [1600] block
+        block[0] = (int16)1234
+        block[1] = (int16)-1234
+        T.IsTrue(QuaxelPlatformBackend.WriteWaveSamples(block))
+        T.IsTrue(QuaxelPlatformBackend.FinishWaveFile())
+        file check
+        T.IsTrue(check.Open(wavPath))
+        uint8 [44] hdr
+        T.AreEqual(check.Read(hdr), (long)44)
+        T.AreEqual((int)hdr[0], 82)  // 'R'
+        T.AreEqual((int)hdr[1], 73)  // 'I'
+        T.AreEqual((int)hdr[8], 87)  // 'W'
+        T.AreEqual((int)hdr[36], 100) // 'd'
+        check.Close()
+        QuaxelCaptureNative.RemoveFile(wavPath)
+    }
+}

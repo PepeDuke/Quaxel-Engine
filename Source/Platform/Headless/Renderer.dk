@@ -59,5 +59,14 @@ QuaxelPlatformBackend
     bool BeginFrame(void* viewProjection) { return false }
     bool DrawMesh(int mesh, void* model) { return false }
     bool EndFrame() { return false }
+    bool EnableCapture(int width, int height) { return false }
+    DisableCapture() {}
+    bool ReadCapturedFrame(void*& pixels, int& width, int& height, bool& bgra) { return false }
+    bool StartCapturePipe(string commandLine) { return false }
+    bool WriteCapturePipe(void* data, long bytes) { return false }
+    bool FinishCapturePipe() { return false }
+    bool StartWaveFile(string path) { return false }
+    bool WriteWaveSamples(int16 [1600]& block) { return false }
+    bool FinishWaveFile() { return false }
     StopRenderer() {}
 }

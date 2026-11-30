@@ -312,6 +312,7 @@ QuaxelPlatformBackend
 
     bool GetWindowSize(int& width, int& height)
     {
+        if QuaxelVulkan.CaptureDimensions(width, height) { return true }
         QuaxelWinRect bounds
         bool valid = Window != null && QuaxelWindowsNative.GetClientRect(Window, &bounds) != 0
         width = valid ? bounds.right - bounds.left | 0

@@ -62,6 +62,10 @@ QuaxelTerrain
     -QuaxelTerrainConfig Config
     QuaxelTerrainLayout Layout
     QuaxelTerrainPlacement [] Placements
+    // Props that move on their own, as trees in the wind: a placement of
+    // AnimatedVolumes[i] plays the "sway" clip of PropAnimations[i]. See AnimateProp.
+    -int [] AnimatedVolumes
+    -int [] PropAnimations
     -QuaxelTerrainChunk [] Chunks
     -int LastChunk
     // The way the camera looks at the terrain, and whether that is the play
@@ -245,6 +249,20 @@ QuaxelTerrain
                 break
             }
         }
+        if Config.DeepestRadius > 0.0 {
+            int deepest = DeepestSite()
+            Layout.Sites[deepest].Radius = Math.Max(Layout.Sites[deepest].Radius, Config.DeepestRadius)
+        }
+    }
+
+    // The clearing the most passes from the spawn; the first of any tied.
+    int DeepestSite()
+    {
+        int best = 0
+        for i : 0; i < Layout.Sites.Len; i++ {
+            if Layout.Sites[i].Depth > Layout.Sites[best].Depth { best = i }
+        }
+        return best
     }
 
     -bool Fits(int index, QuaxelTerrainModuleRules rules)
@@ -1426,9 +1444,37 @@ QuaxelTerrain
                 (float)(Placements[i].Base - SpawnLevel) * Cell + (float)Placements[i].Height * 0.5 * Cell,
                 (float)row * Cell), vec3(Placements[i].VoxelSize, Placements[i].VoxelSize, Placements[i].VoxelSize)))
             if !world.AttachVoxels(node, Placements[i].Volume) { return false }
+            Animate(world, node, Placements[i].Volume, Placements[i].Column, Placements[i].Row)
             Chunks[slot].PlacementNodes += node
         }
         return true
+    }
+
+    // Every placement of volume plays the "sway" clip of animation, looping,
+    // each started at its own point and speed so neighbours do not move as one.
+    // The clip's frames should share the volume's size. Call before Start.
+    AnimateProp(int volume, int animation)
+    {
+        for i : 0; i < AnimatedVolumes.Len; i++ {
+            if AnimatedVolumes[i] == volume {
+                PropAnimations[i] = animation
+                return
+            }
+        }
+        AnimatedVolumes += volume
+        PropAnimations += animation
+    }
+
+    -Animate(QuaxelWorld& world, int node, int volume, int column, int row)
+    {
+        for i : 0; i < AnimatedVolumes.Len; i++ {
+            if AnimatedVolumes[i] != volume { continue }
+            if !world.AttachAnimator(node, PropAnimations[i]) || !world.PlayClip(node, "sway") { return }
+            // Lattice points of the noise are plain hashes of the cell.
+            world.SetAnimationSpeed(node, 0.8 + 0.4 * QuaxelNoise.Value((uint)0x5A1E, (float)column, (float)row))
+            world.SkipAnimation(node, 4.0 * QuaxelNoise.Value((uint)0xB0B5, (float)column, (float)row))
+            return
+        }
     }
 
     -int FindChunk(int x, int z)

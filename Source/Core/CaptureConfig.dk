@@ -1,0 +1,32 @@
+// Deterministic offline capture settings returned by QuaxelGameInstance.CaptureConfig.
+QuaxelCaptureConfig
+{
+    bool Enabled
+    bool HiddenWindow = true
+    int Width = 1920
+    int Height = 1080
+    // 60 steps 1 fixed step per frame; 30 steps 2 fixed steps per frame.
+    int Fps = 60
+    // 0 runs until CaptureFinished(frame) returns true.
+    int TotalFrames = 0
+    string VideoPath
+    string AudioPath
+    string FfmpegPath = "ffmpeg"
+    string VideoCodecArgs = "-c:v h264_nvenc -preset p5 -cq 14 -pix_fmt yuv420p"
+}
+
+QuaxelGameInstance
+{
+    // Override to run in deterministic offline capture mode instead of real time.
+    QuaxelCaptureConfig CaptureConfig()
+    {
+        QuaxelCaptureConfig none
+        return none
+    }
+
+    // Checked before each captured frame. Return true to finish capture cleanly.
+    bool CaptureFinished(int frame) { return false }
+
+    // Supplies synthetic keyboard/mouse state for a deterministic capture step.
+    CaptureStepInput(QuaxelWorld& world, int step, QuaxelInputState& input, int& mouseX, int& mouseY, bool& mouseDown) {}
+}

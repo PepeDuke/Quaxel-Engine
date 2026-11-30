@@ -65,6 +65,11 @@ QuaxelEngine
         }
     }
 
+    StepPublic(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input)
+    {
+        Step(game, world, input)
+    }
+
     -Step(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input)
     {
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.WorldAnimationAndCallbacks)
@@ -104,9 +109,13 @@ QuaxelEngine
 
     -bool RunWindowed(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui)
     {
+        QuaxelCaptureConfig capture = game.CaptureConfig()
         // A game that restarted left its window open for this run.
         if !QuaxelPlatform.IsWindowOpen() {
-            if !QuaxelPlatform.OpenWindow(game.WindowTitle(), game.WindowWidth(), game.WindowHeight(), true) {
+            int winWidth = capture.Enabled ? 640 | game.WindowWidth()
+            int winHeight = capture.Enabled ? 360 | game.WindowHeight()
+            bool visible = !capture.Enabled || !capture.HiddenWindow
+            if !QuaxelPlatform.OpenWindow(game.WindowTitle(), winWidth, winHeight, visible) {
                 Print("Failed to open the window")
                 return false
             }
@@ -115,7 +124,10 @@ QuaxelEngine
         }
         bool success = QuaxelRenderer.Start()
         if !success { Print("Failed to start the renderer") }
-        if success { success = RunLoop(game, world, ui) }
+        if success {
+            if capture.Enabled { success = QuaxelCaptureRunner.Run(game, world, ui, capture) }
+            else { success = RunLoop(game, world, ui) }
+        }
         // The renderer stops either way: its storage belongs to this world.
         QuaxelRenderer.Stop()
         if !success || !game.Restarting() { QuaxelPlatform.CloseWindow() }

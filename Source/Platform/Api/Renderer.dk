@@ -100,5 +100,16 @@ QuaxelRenderer
     bool DrawMesh(int mesh, void* model) { return QuaxelPlatformBackend.DrawMesh(mesh, model) }
     bool EndFrame() { return QuaxelPlatformBackend.EndFrame() }
 
+    // Deterministic offline capture: exact-size offscreen readback, FFmpeg pipe, and WAV writer.
+    bool EnableCapture(int width, int height) { return QuaxelPlatformBackend.EnableCapture(width, height) }
+    DisableCapture() { QuaxelPlatformBackend.DisableCapture() }
+    bool ReadCapturedFrame(void*& pixels, int& width, int& height, bool& bgra) { return QuaxelPlatformBackend.ReadCapturedFrame(pixels, width, height, bgra) }
+    bool StartCapturePipe(string commandLine) { return QuaxelPlatformBackend.StartCapturePipe(commandLine) }
+    bool WriteCapturePipe(void* data, long bytes) { return QuaxelPlatformBackend.WriteCapturePipe(data, bytes) }
+    bool FinishCapturePipe() { return QuaxelPlatformBackend.FinishCapturePipe() }
+    bool StartWaveFile(string path) { return QuaxelPlatformBackend.StartWaveFile(path) }
+    bool WriteWaveSamples(int16 [1600]& block) { return QuaxelPlatformBackend.WriteWaveSamples(block) }
+    bool FinishWaveFile() { return QuaxelPlatformBackend.FinishWaveFile() }
+
     Stop() { QuaxelPlatformBackend.StopRenderer() }
 }

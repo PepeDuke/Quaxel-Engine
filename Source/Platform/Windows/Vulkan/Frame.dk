@@ -38,6 +38,7 @@ QuaxelVulkan
     // Leaves FrameOpen false when there is nothing to draw into yet.
     bool BeginFrame(int width, int height, void* viewProjection)
     {
+        if CaptureActive && viewProjection == null { return BeginCaptureFrame() }
         bool compute = viewProjection == null
         FrameOpen = false
         if Device == 0 { return false }
@@ -81,6 +82,7 @@ QuaxelVulkan
 
     bool EndFrame()
     {
+        if CaptureActive && ComputeFrame { return EndCaptureFrame() }
         if !FrameOpen { return Device != 0 }
         FrameOpen = false
         if ComputeFrame {

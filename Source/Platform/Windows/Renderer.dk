@@ -103,5 +103,9 @@ QuaxelPlatformBackend
         return false
     }
 
+    bool EnableCapture(int width, int height) { return QuaxelVulkan.EnableCapture(width, height) }
+    DisableCapture() { QuaxelVulkan.DisableCapture() }
+    bool ReadCapturedFrame(void*& pixels, int& width, int& height, bool& bgra) { return QuaxelVulkan.ReadCapturedFrame(pixels, width, height, bgra) }
+
     StopRenderer() { QuaxelVulkan.Stop() }
 }

@@ -10,6 +10,10 @@ QuaxelUiCommand
     uint GlyphFirst
     uint GlyphLast
     int Cell
+    // Screen pixels added after scaling to the window, so a command can follow
+    // something in the world more finely than the UI grid. Zero for most UI.
+    int ShiftX
+    int ShiftY
 }
 
 // Mouse state for one layout pass. Coordinates are client pixels.
@@ -32,6 +36,9 @@ QuaxelUiCanvas
 {
     QuaxelUiCommand [] Commands
     QuaxelUiPointer Pointer
+    // Screen pixels given to the commands added from now on; see QuaxelUiCommand.
+    int ShiftX
+    int ShiftY
 
     Rect(int x, int y, int width, int height, uint color)
     {
@@ -42,6 +49,8 @@ QuaxelUiCanvas
         command.Width = width
         command.Height = height
         command.Color = color
+        command.ShiftX = ShiftX
+        command.ShiftY = ShiftY
         Commands += command
     }
 
@@ -66,6 +75,8 @@ QuaxelUiCanvas
         command.Cell = -1
         command.GlyphFirst = (uint)(atlasY * atlasWidth + atlasX)
         command.GlyphLast = (uint)atlasWidth
+        command.ShiftX = ShiftX
+        command.ShiftY = ShiftY
         Commands += command
     }
 
@@ -88,6 +99,8 @@ QuaxelUiCanvas
                 QuaxelUiFont.Glyph(codeUnit, first, last)
                 command.GlyphFirst = first
                 command.GlyphLast = last
+                command.ShiftX = ShiftX
+                command.ShiftY = ShiftY
                 Commands += command
             }
         }

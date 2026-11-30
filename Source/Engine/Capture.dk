@@ -1,0 +1,145 @@
+// Deterministic offline video + audio capture loop for QuaxelEngine.
+QuaxelCaptureRunner
+#{
+    -string Digit(int d)
+    {
+        Switch (d)
+        {
+            case 0:
+                return "0"
+            case 1:
+                return "1"
+            case 2:
+                return "2"
+            case 3:
+                return "3"
+            case 4:
+                return "4"
+            case 5:
+                return "5"
+            case 6:
+                return "6"
+            case 7:
+                return "7"
+            case 8:
+                return "8"
+            default:
+                return "9"
+        }
+    }
+
+    string IntText(int value)
+    {
+        if value == 0 { return "0" }
+        bool negative = value < 0
+        int n = negative ? 0 - value | value
+        string out = ""
+        while n > 0 {
+            out = Digit(n % 10) + out
+            n /= 10
+        }
+        return negative ? "-" + out | out
+    }
+
+    string BuildFfmpegCommand(QuaxelCaptureConfig& cfg, bool bgra)
+    {
+        string pix = bgra ? "bgra" | "rgba"
+        string size = IntText(cfg.Width) + "x" + IntText(cfg.Height)
+        string fps = IntText(cfg.Fps)
+        return cfg.FfmpegPath + " -y -loglevel error -f rawvideo -pix_fmt " + pix + " -s " + size + " -r " + fps + " -i pipe:0 " + cfg.VideoCodecArgs + " \"" + cfg.VideoPath + "\""
+    }
+
+    bool Run(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelCaptureConfig& cfg)
+    {
+        if cfg.Width <= 0 || cfg.Height <= 0 || Length(cfg.VideoPath) == 0 {
+            Print("Invalid capture configuration")
+            return false
+        }
+        int fps = cfg.Fps == 30 ? 30 | 60
+        int stepsPerFrame = fps == 30 ? 2 | 1
+        cfg.Fps = fps
+
+        if !QuaxelRenderer.EnableCapture(cfg.Width, cfg.Height) {
+            Print("Failed to enable offscreen capture")
+            return false
+        }
+
+        string cmd = BuildFfmpegCommand(cfg, true)
+        if !QuaxelRenderer.StartCapturePipe(cmd) {
+            Print("Failed to start FFmpeg capture pipe")
+            QuaxelRenderer.DisableCapture()
+            return false
+        }
+
+        bool recordAudio = Length(cfg.AudioPath) > 0
+        if recordAudio && !QuaxelRenderer.StartWaveFile(cfg.AudioPath) {
+            Print("Failed to open capture WAV file")
+            QuaxelRenderer.FinishCapturePipe()
+            QuaxelRenderer.DisableCapture()
+            return false
+        }
+
+        QuaxelInputState input
+        int16 [1600] audio
+        int frame = 0
+        int step = 0
+        int mouseX = 0
+        int mouseY = 0
+        bool mouseDown = false
+        bool ok = true
+
+        while ok {
+            if cfg.TotalFrames > 0 && frame >= cfg.TotalFrames { break }
+            if game.CaptureFinished(frame) { break }
+            if !QuaxelPlatform.PumpWindow(false) { break }
+
+            for s : 0; s < stepsPerFrame; s++ {
+                input.Clear()
+                game.CaptureStepInput(world, step, input, mouseX, mouseY, mouseDown)
+                QuaxelEngine.StepPublic(game, world, input)
+                world.MixAudio(audio)
+                if recordAudio && !QuaxelRenderer.WriteWaveSamples(audio) {
+                    ok = false
+                    break
+                }
+                step++
+            }
+            if !ok { break }
+
+            game.UpdateUi(ui, world)
+            ui.Layout(cfg.Width, cfg.Height, mouseX, mouseY, mouseDown)
+
+            if !QuaxelEngine.Render(world, ui, cfg.Width, cfg.Height) {
+                Print("Capture render failed")
+                ok = false
+                break
+            }
+
+            void* pixels = null
+            int w = 0
+            int h = 0
+            bool bgra = true
+            if !QuaxelRenderer.ReadCapturedFrame(pixels, w, h, bgra) {
+                Print("Capture readback failed")
+                ok = false
+                break
+            }
+            long frameBytes = (long)w * h * 4
+            if !QuaxelRenderer.WriteCapturePipe(pixels, frameBytes) {
+                Print("Capture pipe write failed")
+                ok = false
+                break
+            }
+            frame++
+        }
+
+        bool pipeOk = QuaxelRenderer.FinishCapturePipe()
+        bool wavOk = !recordAudio || QuaxelRenderer.FinishWaveFile()
+        QuaxelRenderer.DisableCapture()
+        if ok && pipeOk && wavOk {
+            Print("Captured frames")
+            Print(frame)
+        }
+        return ok && pipeOk && wavOk
+    }
+}
