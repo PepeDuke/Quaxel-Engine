@@ -1,5 +1,6 @@
 // Reads the .qvox text format described in Docs/VoxelModels.md. Bytes can arrive
 // in any chunk size. The volume is created in the world as soon as its size is known.
+// Version 2 adds run-length rows: `.N.` is N empty cells and `empty N` is N empty rows.
 QuaxelVoxelModelParser
 {
     int Volume = -1
@@ -12,6 +13,7 @@ QuaxelVoxelModelParser
     -int LineNumber
     -int [] Palette // RGB + 1 for each symbol, or 0 when unused.
     -int SymbolWidth // 1 or 2 once a color is defined.
+    -int Version // 1 or 2, from the first line.
     // 0 expects the version line, 1 the size, 2 colors and rows, 3 the first
     // frame of a clip, and 4 the rows of a frame.
     -int Stage
@@ -188,7 +190,11 @@ QuaxelVoxelModelParser
                                 if TakeDirective(cursor, end, "call") {
                                     ProcessCall(world, cursor, end)
                                 } else {
-                                    ProcessRow(world, at, end)
+                                    if Version >= 2 && TakeDirective(cursor, end, "empty") {
+                                        ProcessEmpty(cursor, end)
+                                    } else {
+                                        ProcessRow(world, at, end)
+                                    }
                                 }
                             }
                         }
@@ -205,7 +211,8 @@ QuaxelVoxelModelParser
             Fail("expected 'qvox 1' on the first line")
             return
         }
-        if TakeNumber(cursor, end) != 1 || cursor != end {
+        Version = TakeNumber(cursor, end)
+        if Version < 1 || Version > 2 || cursor != end {
             Fail("unsupported version")
             return
         }
@@ -398,41 +405,122 @@ QuaxelVoxelModelParser
         return Line[at] == 46 && (width == 1 || Line[at + 1] == 46)
     }
 
-    -ProcessRow(QuaxelWorld& world, int at, int end)
+    // Checked before a row or each row of an `empty` run.
+    -bool StartRow()
     {
         if Stage == 3 {
             Fail("expected 'frame <milliseconds>' after 'clip'")
-            return
+            return false
         }
         RowsStarted = true
         if Y >= Height {
             Fail("more rows than the size allows")
-            return
+            return false
         }
-        int cellWidth = SymbolWidth == 0 ? 1 | SymbolWidth
-        if end - at != Width * cellWidth {
-            Fail("row length does not match the width")
-            return
-        }
-        for x : 0; x < Width; x++ {
-            int cell = at + x * cellWidth
-            if !IsEmptyCell(cell, cellWidth) {
-                bool ascii = Line[cell] < 128 && (cellWidth == 1 || Line[cell + 1] < 128)
-                int color = ascii ? Palette[SymbolIndex(cell, cellWidth)] | 0
-                if color == 0 {
-                    Fail("row uses an undefined color symbol")
-                    return
-                }
-                if !world.SetVoxel(Target, x, Y, Z, color - 1) {
-                    Fail("the model is too large to store")
-                    return
-                }
-            }
-        }
+        return true
+    }
+
+    -NextRow()
+    {
         Z++
         if Z == Depth {
             Z = 0
             Y++
+        }
+    }
+
+    // Stores the color of the cell at Line[cell] at x; false after a failure.
+    -bool SetCell(QuaxelWorld& world, int x, int cell, int cellWidth)
+    {
+        bool ascii = Line[cell] < 128 && (cellWidth == 1 || Line[cell + 1] < 128)
+        int color = ascii ? Palette[SymbolIndex(cell, cellWidth)] | 0
+        if color == 0 {
+            Fail("row uses an undefined color symbol")
+            return false
+        }
+        if !world.SetVoxel(Target, x, Y, Z, color - 1) {
+            Fail("the model is too large to store")
+            return false
+        }
+        return true
+    }
+
+    -bool IsDigit(int value) { return value >= 48 && value <= 57 }
+
+    -ProcessRow(QuaxelWorld& world, int at, int end)
+    {
+        if !StartRow() { return }
+        int cellWidth = SymbolWidth == 0 ? 1 | SymbolWidth
+        if Version < 2 {
+            if end - at != Width * cellWidth {
+                Fail("row length does not match the width")
+                return
+            }
+            for x : 0; x < Width; x++ {
+                int cell = at + x * cellWidth
+                if !IsEmptyCell(cell, cellWidth) && !SetCell(world, x, cell, cellWidth) { return }
+            }
+            NextRow()
+            return
+        }
+        // Version 2: cells as in version 1, plus `.N.` for N empty cells. A `.`
+        // followed by a digit always starts a run, so an empty cell before a
+        // digit symbol is written `.1.`.
+        int x = 0
+        int cursor = at
+        while cursor < end {
+            if Line[cursor] == 46 && cursor + 1 < end && IsDigit((int)Line[cursor + 1]) {
+                int run = 0
+                int digits = 0
+                cursor++
+                while cursor < end && IsDigit((int)Line[cursor]) {
+                    if digits == 5 {
+                        Fail("row length does not match the width")
+                        return
+                    }
+                    run = run * 10 + (int)Line[cursor] - 48
+                    digits++
+                    cursor++
+                }
+                if cursor >= end || Line[cursor] != 46 || run < 1 {
+                    Fail("expected '.<count>.' for a run of empty cells")
+                    return
+                }
+                cursor++
+                x += run
+            } else {
+                if end - cursor < cellWidth || x >= Width {
+                    Fail("row length does not match the width")
+                    return
+                }
+                if !IsEmptyCell(cursor, cellWidth) && !SetCell(world, x, cursor, cellWidth) { return }
+                cursor += cellWidth
+                x++
+            }
+            if x > Width {
+                Fail("row length does not match the width")
+                return
+            }
+        }
+        if x != Width {
+            Fail("row length does not match the width")
+            return
+        }
+        NextRow()
+    }
+
+    // `empty N` (version 2): N rows with no voxels, running on across layers.
+    -ProcessEmpty(int at, int end)
+    {
+        int cursor = at
+        int count = TakeNumber(cursor, end)
+        if count < 1 || cursor != end {
+            Fail("expected 'empty <rows>'")
+            return
+        }
+        for i : 0; i < count; i++ {
+            if !StartRow() { return }
+            NextRow()
         }
     }
 }
@@ -504,9 +592,45 @@ T{
     {
         QuaxelWorld world()
         QuaxelVoxelModelParser parser()
-        parser.FeedText(world, "qvox 2\nsize 1 1 1\n.\n")
+        parser.FeedText(world, "qvox 3\nsize 1 1 1\n.\n")
         T.IsFalse(parser.Finish(world))
         T.AreEqual(parser.Error, "unsupported version")
+    }
+
+    ReadsVersionTwoRunsAndEmptyRows()
+    {
+        QuaxelWorld world()
+        QuaxelVoxelModelParser parser()
+        // Width 6, two layers of two rows. An empty cell before the digit symbol 5 is `.1.`.
+        parser.FeedText(world, "qvox 2\nsize 6 2 2\ncolor a 112233\ncolor 5 445566\nempty 1\na.3.5.\n.1.5.4.\nempty 1\n")
+        T.IsTrue(parser.Finish(world))
+        T.AreEqual(world.GetVoxel(parser.Volume, 0, 0, 1), 0x112233)
+        T.AreEqual(world.GetVoxel(parser.Volume, 4, 0, 1), 0x445566)
+        T.AreEqual(world.GetVoxel(parser.Volume, 1, 0, 1), -1)
+        T.AreEqual(world.GetVoxel(parser.Volume, 5, 0, 1), -1)
+        T.AreEqual(world.GetVoxel(parser.Volume, 1, 1, 0), 0x445566)
+        T.AreEqual(world.GetVoxel(parser.Volume, 0, 1, 0), -1)
+        T.AreEqual(world.GetVoxel(parser.Volume, 0, 0, 0), -1)
+    }
+
+    RejectsBadVersionTwoRuns()
+    {
+        QuaxelWorld world()
+        QuaxelVoxelModelParser wide()
+        wide.FeedText(world, "qvox 2\nsize 3 1 1\n.4.\n")
+        T.IsFalse(wide.Finish(world))
+        T.AreEqual(wide.Error, "row length does not match the width")
+        QuaxelVoxelModelParser unclosed()
+        unclosed.FeedText(world, "qvox 2\nsize 3 1 1\n.3\n")
+        T.IsFalse(unclosed.Finish(world))
+        T.AreEqual(unclosed.Error, "expected '.<count>.' for a run of empty cells")
+        QuaxelVoxelModelParser many()
+        many.FeedText(world, "qvox 2\nsize 1 1 2\nempty 3\n")
+        T.IsFalse(many.Finish(world))
+        T.AreEqual(many.Error, "more rows than the size allows")
+        QuaxelVoxelModelParser old()
+        old.FeedText(world, "qvox 1\nsize 3 1 1\n.3.\n")
+        T.IsFalse(old.Finish(world))
     }
 
     RejectsSizeOutOfRange()

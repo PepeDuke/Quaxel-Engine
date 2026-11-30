@@ -39,6 +39,34 @@ separated for reading. Either kind of line ending works.
 A file is rejected if it has a row of the wrong length, an undefined symbol, or
 too many or too few rows. The error names the line.
 
+### Version 2: run-length rows
+
+A file that starts with `qvox 2` is read the same way, with two shorthands for
+empty space, which is most of a model's grid:
+
+- In a row, `.N.` is N empty cells, such as `.27.` for 27. A `.` followed by
+  a digit always starts a run, so an empty cell right before a symbol that
+  starts with a digit is written `.1.`. A plain `.` (or `..`) is still one
+  empty cell.
+- A line `empty N` is N whole rows with no voxels. It runs on across layers.
+
+```text
+qvox 2
+size 6 2 2
+color o F26B19
+color 5 7A2E08
+
+empty 1
+o.3.5.
+# y = 1
+.1.5.4.
+empty 1
+```
+
+Version 1 files still load. Hellfeather's model scripts write version 2, which
+is about a tenth of the size for animated models; `Tools/Models/qvox_pack.py`
+there converts version 1 files.
+
 ## Loading
 
 ```c++
@@ -55,9 +83,10 @@ the world size of a cell. The volume is centered on the node.
 Every load creates a new volume. To show one model many times, load it once
 and attach the same volume to each node.
 
-Files larger than about 100 MB load slowly and are better generated in code
-until a compact format exists. Text stores every cell, including empty ones,
-while a volume in memory stores only the occupied 8 x 8 x 8 bricks.
+Files larger than about 100 MB load slowly and are better generated in code.
+Version 1 text stores every cell, including empty ones, and version 2 collapses
+the empty runs, while a volume in memory stores only the occupied 8 x 8 x 8
+bricks.
 
 ## Compiled model caches
 

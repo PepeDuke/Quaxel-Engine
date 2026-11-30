@@ -1,5 +1,12 @@
 // Exclusive main-thread intervals, collected only during a requested benchmark.
 // A mark starts the named section and charges the preceding interval to its owner.
+// Games can register extra sections via SetCustomSections(count, labelOf) without
+// editing the engine.
+QuaxelProfileLabels
+{
+    func string(int) Of
+}
+
 QuaxelCpuProfile
 #{
     -bool Active
@@ -25,24 +32,73 @@ QuaxelCpuProfile
     #int LightingAndShadowUpdates = 15
     #int QueueHudDrawCommands = 16
     #int FinishCommandBuffer = 17
-    #int TerrainStreaming = 18
-    #int MusicSpawnsAndGameplayEffects = 19
-    #int PlayerMovementAndActions = 20
-    #int EnemiesCutscenesAndTerrainView = 21
-    #int QueueSubmit = 22
-    #int QueuePresent = 23
-    #int PacingFence = 24
-    #int Count = 25
-    -long [25] Wall
-    -long [25] Cycles
+    #int QueueSubmit = 18
+    #int QueuePresent = 19
+    #int PacingFence = 20
+    #int EngineCount = 21
+    #int MaxCustomSections = 27
+    #int MaxSections = 48
+    -long [48] Wall
+    -long [48] Cycles
+    -int CustomCount
+    -QuaxelProfileLabels CustomLabels
+
+    int SectionCount() { return EngineCount + CustomCount }
+
+    // Section ID for a 0-based game-defined section.
+    int CustomSection(int index)
+    {
+        if index < 0 || index >= MaxCustomSections { return Gameplay }
+        return EngineCount + index
+    }
+
+    // Registers game-defined sections (0..count-1) with a label callback.
+    SetCustomSections(int count, func string(int) labelOf)
+    {
+        CustomCount = Math.Clamp(count, 0, MaxCustomSections)
+        CustomLabels.Of = labelOf
+    }
+
+    string SectionLabel(int section)
+    {
+        if section >= EngineCount && section < SectionCount() {
+            if CustomLabels.Of != null { return CustomLabels.Of(section - EngineCount) }
+            return "Game section"
+        }
+        string [21] labels = {
+            "World animation and callbacks",
+            "Gameplay",
+            "Effects, sockets and step finalization",
+            "Input and fixed-step scheduling",
+            "Audio",
+            "Game HUD update",
+            "UI layout",
+            "Window pump and frame housekeeping",
+            "Camera and voxel uploads",
+            "Vulkan frame acquire and begin",
+            "Effect recording",
+            "Build volume trace list",
+            "Prepare GI probes",
+            "Sort and submit shadow casters",
+            "Cull and record volume traces",
+            "Lighting and shadow updates",
+            "Queue HUD draw commands",
+            "Flush HUD, copy and end command buffer",
+            "Vulkan queue submit",
+            "Vulkan queue present",
+            "Vulkan pacing fence"
+        }
+        if section >= 0 && section < EngineCount { return labels[section] }
+        return ""
+    }
 
     Start(int section)
     {
-        for i : 0; i < Count; i++ {
+        for i : 0; i < MaxSections; i++ {
             Wall[i] = 0
             Cycles[i] = 0
         }
-        Current = section
+        Current = section >= 0 && section < SectionCount() ? section | Gameplay
         Valid = QuaxelPlatform.ReadClock(LastWall) && QuaxelRenderer.ReadThreadCycles(LastCycles)
         Active = Valid
         if Active { QuaxelRenderer.SetEndFrameTimingHandler(MarkEndFrameStage) }
@@ -50,7 +106,7 @@ QuaxelCpuProfile
 
     Mark(int section)
     {
-        if !Active { return }
+        if !Active || section < 0 || section >= SectionCount() { return }
         long now = 0
         long cycles = 0
         if !QuaxelPlatform.ReadClock(now) || !QuaxelRenderer.ReadThreadCycles(cycles) {
@@ -80,43 +136,31 @@ QuaxelCpuProfile
             Print("CPU section timing unavailable")
             return
         }
+        int total = SectionCount()
         long totalCycles = 0
-        for cycles : Cycles { totalCycles += cycles }
+        for i : 0; i < total; i++ { totalCycles += Cycles[i] }
         if totalCycles <= 0 { return }
         // Windows accounts thread time in coarse ticks. Apportion the measured
         // total by executed thread cycles, assuming similar clock speed across sections.
         double cpuMs = (double)threadTicks / (10000.0 * (double)frames)
-        string [25] labels = {
-            "World animation and callbacks",
-            "Gameplay",
-            "Effects, sockets and step finalization",
-            "Input and fixed-step scheduling",
-            "Audio",
-            "Game HUD update",
-            "UI layout",
-            "Window pump and frame housekeeping",
-            "Camera and voxel uploads",
-            "Vulkan frame acquire and begin",
-            "Effect recording",
-            "Build volume trace list",
-            "Prepare GI probes",
-            "Sort and submit shadow casters",
-            "Cull and record volume traces",
-            "Lighting and shadow updates",
-            "Queue HUD draw commands",
-            "Flush HUD, copy and end command buffer",
-            "Terrain streaming",
-            "Music, spawns and gameplay effects",
-            "Player movement and actions",
-            "Enemies, cutscenes and terrain view",
-            "Vulkan queue submit",
-            "Vulkan queue present",
-            "Vulkan pacing fence"
-        }
-        for i : 0; i < Count; i++ {
-            Print("CPU section (estimated thread ms, elapsed ms): " + labels[i])
+        for i : 0; i < total; i++ {
+            Print("CPU section (estimated thread ms, elapsed ms): " + SectionLabel(i))
             Print(cpuMs * (double)Cycles[i] / (double)totalCycles)
             Print(1000.0 * (double)Wall[i] / ((double)frequency * (double)frames))
         }
+    }
+}
+T{
+    CustomSectionsExposeGameLabels()
+    {
+        QuaxelCpuProfile.SetCustomSections(2, @ string(int index) {
+            return index == 0 ? "Custom A" | "Custom B"
+        })
+        T.AreEqual(QuaxelCpuProfile.SectionCount(), QuaxelCpuProfile.EngineCount + 2)
+        T.AreEqual(QuaxelCpuProfile.SectionLabel(QuaxelCpuProfile.CustomSection(0)), "Custom A")
+        T.AreEqual(QuaxelCpuProfile.SectionLabel(QuaxelCpuProfile.CustomSection(1)), "Custom B")
+        T.AreEqual(QuaxelCpuProfile.SectionLabel(QuaxelCpuProfile.Gameplay), "Gameplay")
+        QuaxelCpuProfile.SetCustomSections(0, null)
+        T.AreEqual(QuaxelCpuProfile.SectionCount(), QuaxelCpuProfile.EngineCount)
     }
 }

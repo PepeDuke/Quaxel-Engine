@@ -33,10 +33,19 @@ QuaxelFramePacer
         if Deadline == 0 || now >= Deadline + Interval { Deadline = now }
         long remaining = Deadline - now
         if remaining > 0 {
-            long due = -(remaining * 10000000 / Frequency)
-            if Timer != 0 && due < 0 && SetWaitableTimer(Timer, due, 0, null, null, 0) != 0 {
-                WaitForSingleObject(Timer, uint.Max)
-            } else { Sleep((int)((remaining * 1000 + Frequency - 1) / Frequency)) }
+            // Wake ~1 ms early so Windows timer jitter doesn't overshoot, then spin to the exact deadline.
+            long spinMargin = Frequency / 1000
+            long sleepTicks = remaining - spinMargin
+            if sleepTicks > 0 {
+                long due = -(sleepTicks * 10000000 / Frequency)
+                if Timer != 0 && due < 0 && SetWaitableTimer(Timer, due, 0, null, null, 0) != 0 {
+                    WaitForSingleObject(Timer, uint.Max)
+                } else if sleepTicks >= Frequency / 500 {
+                    // Fallback without high-res timer: sleep only whole milliseconds with headroom.
+                    Sleep((int)(sleepTicks * 1000 / Frequency))
+                }
+            }
+            while QuaxelPlatformBackend.ReadClock(now) && now < Deadline { }
         }
         Deadline += Interval
     }

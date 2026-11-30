@@ -103,16 +103,17 @@ QuaxelVulkan
         return Vk.CreateImageView(Device, &view, null, &DepthView) == 0
     }
 
-    -bool PreferImmediate
+    // 0 = FIFO (monitor), 1 = Mailbox preferred (capped FPS), 2 = Immediate preferred (unbound).
+    -int PresentPreference
     -int PresentMode = 2
 
     PreferUncappedPresentation() { SetFrameRateLimit(-1) }
 
     SetFrameRateLimit(int fps)
     {
-        bool immediate = fps != 0
-        if immediate != PreferImmediate && Chain != 0 { Extent.width = 0 }
-        PreferImmediate = immediate
+        int preference = fps == 0 ? 0 | (fps > 0 ? 1 | 2)
+        if preference != PresentPreference && Chain != 0 { Extent.width = 0 }
+        PresentPreference = preference
         QuaxelFramePacer.SetLimit(fps)
     }
     string PresentationMode()
@@ -124,12 +125,20 @@ QuaxelVulkan
 
     -int SelectPresentMode()
     {
-        if !PreferImmediate { return 2 }
+        if PresentPreference == 0 { return 2 }
         int [32] modes
         int count = (int)modes.Len
         int result = Vk.GetPhysicalDeviceSurfacePresentModesKHR(Physical, Surface, &count, &modes[0])
         if result != 0 && result != 5 { return 2 }
         int selected = 2
+        if PresentPreference == 1 {
+            // Capped FPS: prefer tear-free MAILBOX, falling back to IMMEDIATE, then FIFO.
+            for i : 0; i < count; i++ {
+                if modes[i] == 1 { return 1 } // MAILBOX
+                if modes[i] == 0 { selected = 0 } // IMMEDIATE
+            }
+            return selected
+        }
         for i : 0; i < count; i++ {
             if modes[i] == 0 { return 0 } // IMMEDIATE
             if modes[i] == 1 { selected = 1 } // MAILBOX

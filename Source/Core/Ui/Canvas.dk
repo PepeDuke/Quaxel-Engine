@@ -81,7 +81,7 @@ QuaxelUiCanvas
                 command.Y = y
                 command.Width = 5
                 command.Height = 7
-                command.Color = color
+                command.Color = QuaxelUiFont.GlyphColor(codeUnit, color)
                 command.Cell = 1
                 uint first = 0
                 uint last = 0

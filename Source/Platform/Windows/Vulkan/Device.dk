@@ -241,7 +241,7 @@ QuaxelVulkan
         }
         FrameOpen = false
         QuaxelFramePacer.Stop()
-        PreferImmediate = false
+        PresentPreference = 0
         DepthFormat = 0
         FrameFence = 0
         Acquired = 0

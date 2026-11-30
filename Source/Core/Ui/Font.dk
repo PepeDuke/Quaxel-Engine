@@ -48,12 +48,40 @@ QuaxelUiFontTable
 // A 5 x 7 bitmap font. Glyph cells are six units wide, leaving one for spacing.
 QuaxelUiFont
 #{
+    #int ManaIcon = 0xE001
+    #int FeatherIcon = 0xE002
     -QuaxelUiFontTable Table = QuaxelUiFontTable.Build()
 
-    // Gets the shape of a UTF-16 code unit. Anything outside ASCII draws as '?'.
+    string Mana() { return (string)char(ManaIcon) }
+
+    string Feather() { return (string)char(FeatherIcon) }
+
+    // Tints built-in icon glyphs unless the caller is drawing a black drop shadow.
+    uint GlyphColor(uint codeUnit, uint defaultColor)
+    {
+        if (defaultColor & (uint)0x00FFFFFF) == (uint)0 { return defaultColor }
+        if codeUnit == (uint)ManaIcon { return (defaultColor & (uint)0xFF000000) | (uint)0x0058B4FF }
+        if codeUnit == (uint)FeatherIcon { return (defaultColor & (uint)0xFF000000) | (uint)0x00C8B8F0 }
+        return defaultColor
+    }
+
+    // Gets the shape of a UTF-16 code unit. Supports ASCII 32..126 plus custom
+    // icon glyphs (ManaIcon, FeatherIcon); anything else draws as '?'.
     // firstFour holds columns 0..3, one byte each, and lastColumn holds column 4.
     Glyph(uint codeUnit, uint& firstFour, uint& lastColumn)
     {
+        if codeUnit == (uint)ManaIcon {
+            // 5x7 mana droplet with 1-pixel specular shine.
+            firstFour = (uint)0x38 | ((uint)0x74 << 8) | ((uint)0x7F << 16) | ((uint)0x7C << 24)
+            lastColumn = (uint)0x38
+            return
+        }
+        if codeUnit == (uint)FeatherIcon {
+            // 5x7 diagonal raven feather with notched vane.
+            firstFour = (uint)0x60 | ((uint)0x3C << 8) | ((uint)0x1E << 16) | ((uint)0x1B << 24)
+            lastColumn = (uint)0x0F
+            return
+        }
         int index = codeUnit >= 32 && codeUnit <= 126 ? (int)codeUnit - 32 | 31
         int at = index * 5
         firstFour = (uint)Table.Columns[at] | ((uint)Table.Columns[at + 1] << 8) | ((uint)Table.Columns[at + 2] << 16) | ((uint)Table.Columns[at + 3] << 24)
@@ -72,6 +100,22 @@ T{
         QuaxelUiFont.Glyph(65, first, last) // A
         T.AreEqual(first, (uint)0x1111117E)
         T.AreEqual(last, (uint)0x7E)
+    }
+
+    IconGlyphsPackManaAndFeatherShapes()
+    {
+        uint first = 0
+        uint last = 0
+        QuaxelUiFont.Glyph((uint)QuaxelUiFont.ManaIcon, first, last)
+        T.AreEqual(first, (uint)0x7C7F7438)
+        T.AreEqual(last, (uint)0x38)
+        QuaxelUiFont.Glyph((uint)QuaxelUiFont.FeatherIcon, first, last)
+        T.AreEqual(first, (uint)0x1B1E3C60)
+        T.AreEqual(last, (uint)0x0F)
+        T.AreEqual(Length(QuaxelUiFont.Mana()), (long)1)
+        T.AreEqual(Length(QuaxelUiFont.Feather()), (long)1)
+        T.AreEqual(QuaxelUiFont.GlyphColor((uint)QuaxelUiFont.ManaIcon, 0xFFC8CCD4), (uint)0xFF58B4FF)
+        T.AreEqual(QuaxelUiFont.GlyphColor((uint)QuaxelUiFont.ManaIcon, 0xFF000000), (uint)0xFF000000)
     }
 
     UnknownCharactersDrawAsQuestionMark()

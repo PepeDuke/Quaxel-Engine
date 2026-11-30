@@ -151,6 +151,8 @@ QuaxelNode
     QuaxelAnimator Animator
     string Socket
     bool SocketMissing
+    // Explicitly hidden from rendering and shadows (also hides descendants).
+    bool Hidden
     // This node and its descendants let effect particles pass through.
     bool IgnoresEffects
 }
@@ -675,13 +677,19 @@ QuaxelWorld
         }
     }
 
-    // True while this node or an ancestor follows a socket its parent's current
-    // frame does not define.
+    // Explicitly hides or shows a node and its descendants from rendering and shadows.
+    SetHidden(int id, bool hidden)
+    {
+        if Exists(id) { Nodes[id - 1].Hidden = hidden }
+    }
+
+    // True while this node or an ancestor is explicitly hidden or follows a
+    // socket its parent's current frame does not define.
     bool IsHidden(int id)
     {
         int current = id
         while current != 0 {
-            if Nodes[current - 1].SocketMissing { return true }
+            if Nodes[current - 1].Hidden || Nodes[current - 1].SocketMissing { return true }
             current = Nodes[current - 1].Parent
         }
         return false
@@ -1009,6 +1017,21 @@ T{
         world.AdvanceAnimations(0.25)
         T.IsFalse(world.IsHidden(item))
         T.IsFalse(world.IsHidden(gem))
+    }
+
+    SetHiddenHidesNodeAndDescendants()
+    {
+        QuaxelWorld world()
+        int parent = world.CreateNode()
+        int child = world.CreateChild(parent)
+        T.IsFalse(world.IsHidden(parent))
+        T.IsFalse(world.IsHidden(child))
+        world.SetHidden(parent, true)
+        T.IsTrue(world.IsHidden(parent))
+        T.IsTrue(world.IsHidden(child))
+        world.SetHidden(parent, false)
+        T.IsFalse(world.IsHidden(parent))
+        T.IsFalse(world.IsHidden(child))
     }
 
     AttachToSocketRejectsNamesNoFrameDefines()
