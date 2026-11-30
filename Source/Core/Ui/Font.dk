@@ -50,11 +50,14 @@ QuaxelUiFont
 #{
     #int ManaIcon = 0xE001
     #int FeatherIcon = 0xE002
+    #int HealthIcon = 0xE003
     -QuaxelUiFontTable Table = QuaxelUiFontTable.Build()
 
     string Mana() { return (string)char(ManaIcon) }
 
     string Feather() { return (string)char(FeatherIcon) }
+
+    string Health() { return (string)char(HealthIcon) }
 
     // Tints built-in icon glyphs unless the caller is drawing a black drop shadow.
     uint GlyphColor(uint codeUnit, uint defaultColor)
@@ -62,11 +65,12 @@ QuaxelUiFont
         if (defaultColor & (uint)0x00FFFFFF) == (uint)0 { return defaultColor }
         if codeUnit == (uint)ManaIcon { return (defaultColor & (uint)0xFF000000) | (uint)0x0058B4FF }
         if codeUnit == (uint)FeatherIcon { return (defaultColor & (uint)0xFF000000) | (uint)0x00C8B8F0 }
+        if codeUnit == (uint)HealthIcon { return (defaultColor & (uint)0xFF000000) | (uint)0x00EC4848 }
         return defaultColor
     }
 
     // Gets the shape of a UTF-16 code unit. Supports ASCII 32..126 plus custom
-    // icon glyphs (ManaIcon, FeatherIcon); anything else draws as '?'.
+    // icon glyphs (ManaIcon, FeatherIcon, HealthIcon); anything else draws as '?'.
     // firstFour holds columns 0..3, one byte each, and lastColumn holds column 4.
     Glyph(uint codeUnit, uint& firstFour, uint& lastColumn)
     {
@@ -80,6 +84,12 @@ QuaxelUiFont
             // 5x7 diagonal raven feather with notched vane.
             firstFour = (uint)0x60 | ((uint)0x3C << 8) | ((uint)0x1E << 16) | ((uint)0x1B << 24)
             lastColumn = (uint)0x0F
+            return
+        }
+        if codeUnit == (uint)HealthIcon {
+            // 5x7 heart sitting on rows 1..6.
+            firstFour = (uint)0x1C | ((uint)0x3E << 8) | ((uint)0x7C << 16) | ((uint)0x3E << 24)
+            lastColumn = (uint)0x1C
             return
         }
         int index = codeUnit >= 32 && codeUnit <= 126 ? (int)codeUnit - 32 | 31
@@ -112,9 +122,14 @@ T{
         QuaxelUiFont.Glyph((uint)QuaxelUiFont.FeatherIcon, first, last)
         T.AreEqual(first, (uint)0x1B1E3C60)
         T.AreEqual(last, (uint)0x0F)
+        QuaxelUiFont.Glyph((uint)QuaxelUiFont.HealthIcon, first, last)
+        T.AreEqual(first, (uint)0x3E7C3E1C)
+        T.AreEqual(last, (uint)0x1C)
         T.AreEqual(Length(QuaxelUiFont.Mana()), (long)1)
         T.AreEqual(Length(QuaxelUiFont.Feather()), (long)1)
+        T.AreEqual(Length(QuaxelUiFont.Health()), (long)1)
         T.AreEqual(QuaxelUiFont.GlyphColor((uint)QuaxelUiFont.ManaIcon, 0xFFC8CCD4), (uint)0xFF58B4FF)
+        T.AreEqual(QuaxelUiFont.GlyphColor((uint)QuaxelUiFont.HealthIcon, 0xFFC8CCD4), (uint)0xFFEC4848)
         T.AreEqual(QuaxelUiFont.GlyphColor((uint)QuaxelUiFont.ManaIcon, 0xFF000000), (uint)0xFF000000)
     }
 
