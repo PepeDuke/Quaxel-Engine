@@ -11,6 +11,16 @@ QuaxelCaptureConfig
     int TotalFrames = 0
     string VideoPath
     string AudioPath
+    // Optional .qrec binary input log: record during normal play, or replay during capture.
+    string RecordInputsPath
+    string ReplayInputsPath
+    // Optional .qshot movie script that directs the run (see Shot.dk). Works live and in capture.
+    string ShotPath
+    // Optional file the shot writes one fingerprint line to per step (see QuaxelShotTrace).
+    string ShotTracePath
+    // Renders each frame but neither reads it back nor encodes it: a run for its
+    // trace alone, as --verify makes. No VideoPath is needed.
+    bool DiscardFrames
     string FfmpegPath = "ffmpeg"
     string VideoCodecArgs = "-c:v h264_nvenc -preset p5 -cq 14 -pix_fmt yuv420p"
 }

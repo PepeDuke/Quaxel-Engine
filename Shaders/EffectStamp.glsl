@@ -107,7 +107,7 @@ void main() {
     int at = particleAt(i);
     int state = words[at + F_STATE];
     if (state == FLYING) flying(at, lane);
-    // Two stain samples can land on one cell, and the later one must win, so
-    // a stain stays on one lane.
+    // A stain's samples run on one lane; where two land on one cell, putVoxel
+    // keeps the larger color, as it does between particles.
     else if (state == STUCK && lane == 0) stain(at);
 }

@@ -19,4 +19,13 @@ QuaxelPlatform
     // Whole mouse wheel notches turned since the last call: positive away from
     // the user, negative toward. Headless builds report none.
     int TakeWheelNotches() { return QuaxelPlatformBackend.TakeWheelNotches() }
+
+    // Non-destructive read of pending wheel notches (used by input recorder).
+    int PeekWheelNotches() { return QuaxelPlatformBackend.PeekWheelNotches() }
+
+    // Overrides live mouse queries during deterministic capture/replay.
+    SetSyntheticMouse(bool active, int x, int y, bool leftDown, bool rightDown, int wheel)
+    {
+        QuaxelPlatformBackend.SetSyntheticMouse(active, x, y, leftDown, rightDown, wheel)
+    }
 }

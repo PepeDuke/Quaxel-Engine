@@ -1,0 +1,775 @@
+// Runs a .qshot movie script (see Core/Shot.dk) one fixed step at a time, the
+// same way live and in offline capture. It drives a virtual mouse and held keys
+// through the normal input paths, so the game cannot tell it from a player.
+//
+// Engine commands; anything else goes to QuaxelGameInstance.ShotCommand:
+//   wait 2s                                 durations: 2s, 1.5, 500ms, 30f (steps)
+//   wait until <condition> [max 10s]
+//   mouse to <target> [over 0.4s]           glides there, then keeps following it
+//   mouse free                              stops following
+//   click [left|right] [twice] [on <target> [over 0.3s]]
+//   click ... until <condition> [every 0.35s] [max 20s]   keeps clicking
+//   hold <left|right|key>... [on <target>] [for 2s | until <condition> [max 20s]]
+//   release <left|right|key|all>...
+//   press <key>...                          taps keys together, e.g. press shift I
+//   walk to <target> [within 1.5] [max 30s]
+//   scroll <notches>
+//   cursor on|off                           the drawn arrow
+//   log "text"
+//   end
+// Built-in target: screen <x> <y>, in pixels or with % of the window.
+QuaxelShotDirector
+{
+    QuaxelShotScript Script
+    bool Active
+    bool Finished
+    bool Failed
+    // The virtual mouse, in window pixels.
+    float MouseX = 480.0
+    float MouseY = 270.0
+    bool LeftDown
+    bool RightDown
+    int Wheel
+    bool CursorShown = true
+    -bool [256] Keys
+    -int Index
+    -bool Begun
+    // Steps since the current command began, and its own sub-phase.
+    -int Elapsed
+    -int Phase
+    -int PhaseStart
+    -bool GlideStarted
+    -int GlideStart
+    -int GlideSteps
+    -float FromX
+    -float FromY
+    -bool MouseBusy
+    -bool Following
+    -int Width = 960
+    -int Height = 540
+    // The followed target: words From..To-1 of script command FollowIndex.
+    -int FollowIndex = -1
+    -int FollowFrom
+    -int FollowTo
+    // Steps run in all, for the summary at the end.
+    -int TotalSteps
+    // The script's capture settings (output, resolution, fps, audio).
+    QuaxelShotSettings Settings
+    // One fingerprint line per step, when the run asks for a trace.
+    -file Trace
+
+    // Reads the game's script, if it names one, and runs its setup lines.
+    // False, after printing why, when the script is broken.
+    bool Load(QuaxelGameInstance& game)
+    {
+        string path = game.ShotPath()
+        if Length(path) == 0 { return true }
+        if !Script.Load(path) { return false }
+        QuaxelShotArgs args
+        int i = 0
+        while i < Script.Count() {
+            Script.Fill(i, args)
+            bool taken = Settings.Take(args)
+            if !taken && Length(args.Error) == 0 { taken = game.ShotSetup(args) }
+            if Length(args.Error) > 0 {
+                Print(QuaxelShot.Where(path, args.Line) + args.Error)
+                return false
+            }
+            if taken { Script.Remove(i) }
+            else { i++ }
+        }
+        Active = true
+        Width = game.WindowWidth()
+        Height = game.WindowHeight()
+        MouseX = (float)Width * 0.5
+        MouseY = (float)Height * 0.5
+        QuaxelCaptureConfig config = game.CaptureConfig()
+        if Length(config.ShotTracePath) > 0 {
+            QuaxelFiles.MakeFolders(QuaxelShot.FolderOf(config.ShotTracePath))
+            if !Trace.Create(config.ShotTracePath) {
+                Print("Cannot write the shot trace " + config.ShotTracePath)
+                return false
+            }
+        }
+        Print("Shot: " + path)
+        return true
+    }
+
+    // The state as this step begins: the script's place, the virtual mouse, and the game's own part.
+    -WriteTrace(QuaxelGameInstance& game, QuaxelWorld& world)
+    {
+        if !Trace.IsOpen { return }
+        uint keys = QuaxelShotTrace.Start
+        for k : 0; k < 256; k++ {
+            if Keys[k] { keys = QuaxelShotTrace.Mix(keys, k) }
+        }
+        string buttons = (LeftDown ? "L" | "-") + (RightDown ? "R" | "-")
+        string line = QuaxelUi.FormatInt(TotalSteps) + " line=" + QuaxelUi.FormatInt(Index < Script.Count() ? Script.LineOf(Index) | 0) + " mouse=" + QuaxelUi.FormatInt((int)MouseX) + "," + QuaxelUi.FormatInt((int)MouseY) + "," + buttons + " keys=" + QuaxelShotTrace.Text(keys)
+        string part = game.ShotFingerprint(world)
+        if Length(part) > 0 { line = line + " " + part }
+        Trace.Write(line + "\n")
+    }
+
+    // Reads and checks a script without running it, for --check and the check a
+    // game makes before a run. Every line is checked, not just up to the first
+    // problem; each is printed as file:line: message. Returns how many there were.
+    // Setup lines go to game.ShotSetup, so pass a game instance that will not run.
+    int Check(QuaxelGameInstance& game, string path)
+    {
+        if !Script.Load(path) { return 1 }
+        int problems = 0
+        QuaxelShotSettings settings
+        QuaxelShotArgs args
+        for i : 0; i < Script.Count(); i++ {
+            Script.Fill(i, args)
+            bool taken = settings.Take(args)
+            if !taken && Length(args.Error) == 0 { taken = game.ShotSetup(args) }
+            if !taken && Length(args.Error) == 0 { Validate(game, args) }
+            if Length(args.Error) > 0 {
+                Print(QuaxelShot.Where(path, args.Line) + args.Error)
+                problems++
+            }
+        }
+        if settings.Audio == "on" && Length(settings.Output) == 0 {
+            Print(QuaxelShot.Where(path, 1) + "audio on needs an output line to name the .wav after")
+            problems++
+        }
+        return problems
+    }
+
+    bool Running() { return Active && !Finished }
+
+    // Runs the script for one fixed step and writes its keys into input and its
+    // mouse into the platform. Call before the engine's own step.
+    Step(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input, int width, int height)
+    {
+        if !Running() { return }
+        if width > 0 && height > 0 {
+            Width = width
+            Height = height
+        }
+        MouseBusy = false
+        WriteTrace(game, world)
+        QuaxelShotArgs args
+        // Commands that finish at once run back to back in the same step.
+        for guard : 0; guard < 64 && !Finished; guard++ {
+            if Index >= Script.Count() {
+                Finish()
+                break
+            }
+            Script.Fill(Index, args)
+            if !Begun {
+                Begun = true
+                Elapsed = 0
+                Phase = 0
+                PhaseStart = 0
+                GlideStarted = false
+            }
+            bool done = Run(game, world, args)
+            if Length(args.Error) > 0 {
+                Stop(args.Line, args.Error)
+                break
+            }
+            if !done { break }
+            Index++
+            Begun = false
+        }
+        if Finished { return }
+        Elapsed++
+        TotalSteps++
+        if Following && !MouseBusy { Track(game, world) }
+        for k : 0; k < 256; k++ {
+            if Keys[k] { input.Down[k] = true }
+        }
+        QuaxelPlatform.SetSyntheticMouse(true, (int)MouseX, (int)MouseY, LeftDown, RightDown, Wheel)
+        Wheel = 0
+    }
+
+    // Draws the virtual cursor. Call each frame before ui.Layout.
+    ShowCursor(QuaxelUi& ui)
+    {
+        ui.ShowCursor(Running() && CursorShown, (int)MouseX, (int)MouseY, LeftDown || RightDown)
+    }
+
+    -Finish()
+    {
+        if Finished { return }
+        Finished = true
+        for k : 0; k < 256; k++ { Keys[k] = false }
+        LeftDown = false
+        RightDown = false
+        QuaxelPlatform.SetSyntheticMouse(false, 0, 0, false, false, 0)
+        if Trace.IsOpen { Trace.Close() }
+        if Failed { return }
+        // Game time as seconds with one decimal; the text helpers only format whole numbers.
+        int tenths = (int)((double)TotalSteps * Quaxel.FixedDeltaSeconds() * 10.0 + 0.5)
+        Print("Shot finished: " + QuaxelUi.FormatInt(TotalSteps) + " steps, " + QuaxelUi.FormatInt(tenths / 10) + "." + QuaxelUi.FormatInt(tenths % 10) + " s of game time")
+    }
+
+    -Stop(int line, string message)
+    {
+        Print(QuaxelShot.Where(Script.Path, line) + message)
+        Failed = true
+        Finish()
+    }
+
+    // ---- Checking without running. Each mirrors its Run counterpart's words. ----
+
+    -bool NeedSteps(QuaxelShotArgs& args, int at, string after)
+    {
+        int steps = 0
+        if QuaxelShot.ParseSteps(args.Word(at), steps) { return true }
+        return args.Fail("expected a duration after " + after + ", such as 2s, 500ms or 30f")
+    }
+
+    // The first index after from holding one of the keywords, or args.Count().
+    -int NextKeyword(QuaxelShotArgs& args, int from, int [] & keywordIndexes)
+    {
+        int end = args.Count()
+        for at : keywordIndexes {
+            if at > from && at < end { end = at }
+        }
+        return end
+    }
+
+    // Checks words from..to-1 as a target or condition, copying any problem onto args.
+    -bool CheckPart(QuaxelGameInstance& game, QuaxelShotArgs& args, int from, int to, QuaxelShotPart part)
+    {
+        QuaxelShotArgs sub
+        args.Slice(from, to, sub)
+        if sub.Count() == 0 { return args.Fail(part == QuaxelShotPart.Target ? "expected a target" | "expected a condition") }
+        if part == QuaxelShotPart.Target && sub.Is(0, "screen") {
+            float v = 0.0
+            if sub.Count() != 3 || !sub.Number(1, v) || !sub.Number(2, v) { return args.Fail("expected screen <x> <y>") }
+            return true
+        }
+        if !game.ShotValidate(sub, part) || Length(sub.Error) > 0 {
+            return args.Fail(Length(sub.Error) > 0 ? sub.Error | "invalid " + sub.Join(0, sub.Count()))
+        }
+        return true
+    }
+
+    // Checks that words from..to-1 name buttons or keys.
+    -bool CheckNames(QuaxelShotArgs& args, int from, int to, bool allowAll)
+    {
+        if to <= from { return args.Fail("expected left, right or a key name") }
+        for i : from; i < to; i++ {
+            if args.Is(i, "left") || args.Is(i, "right") || (allowAll && args.Is(i, "all")) { continue }
+            if QuaxelShot.KeyCode(args.Word(i)) < 0 { return args.Fail("unknown key '" + args.Word(i) + "'") }
+        }
+        return true
+    }
+
+    -bool Validate(QuaxelGameInstance& game, QuaxelShotArgs& args)
+    {
+        string command = QuaxelShot.Lower(args.Word(0))
+        if command == "wait" {
+            if args.Is(1, "until") {
+                int maxAt = args.Find("max", 2)
+                if maxAt >= 0 && !NeedSteps(args, maxAt + 1, "max") { return false }
+                return CheckPart(game, args, 2, maxAt >= 0 ? maxAt | args.Count(), QuaxelShotPart.Condition)
+            }
+            if args.Count() != 2 { return args.Fail("expected wait <duration> or wait until <condition>") }
+            return NeedSteps(args, 1, "wait")
+        }
+        if command == "mouse" {
+            if args.Is(1, "free") { return args.Count() == 2 || args.Fail("expected mouse free") }
+            if !args.Is(1, "to") { return args.Fail("expected mouse to <target> or mouse free") }
+            int overAt = args.Find("over", 2)
+            if overAt >= 0 && !NeedSteps(args, overAt + 1, "over") { return false }
+            return CheckPart(game, args, 2, overAt >= 0 ? overAt | args.Count(), QuaxelShotPart.Target)
+        }
+        if command == "click" {
+            int onAt = args.Find("on", 1)
+            int overAt = args.Find("over", 1)
+            int untilAt = args.Find("until", 1)
+            int everyAt = args.Find("every", 1)
+            int maxAt = args.Find("max", 1)
+            int [] keywords = {onAt, overAt, untilAt, everyAt, maxAt}
+            int firstKeyword = NextKeyword(args, 0, keywords)
+            for i : 1; i < firstKeyword; i++ {
+                if !args.Is(i, "left") && !args.Is(i, "right") && !args.Is(i, "twice") { return args.Fail("unexpected '" + args.Word(i) + "' in click") }
+            }
+            if overAt >= 0 && onAt < 0 { return args.Fail("over needs a target: click on <target> over <duration>") }
+            if (everyAt >= 0 || maxAt >= 0) && untilAt < 0 { return args.Fail("every and max need until <condition>") }
+            if overAt >= 0 && !NeedSteps(args, overAt + 1, "over") { return false }
+            if everyAt >= 0 && !NeedSteps(args, everyAt + 1, "every") { return false }
+            if maxAt >= 0 && !NeedSteps(args, maxAt + 1, "max") { return false }
+            if onAt >= 0 && !CheckPart(game, args, onAt + 1, NextKeyword(args, onAt, keywords), QuaxelShotPart.Target) { return false }
+            if untilAt >= 0 && !CheckPart(game, args, untilAt + 1, NextKeyword(args, untilAt, keywords), QuaxelShotPart.Condition) { return false }
+            return true
+        }
+        if command == "hold" {
+            int onAt = args.Find("on", 1)
+            int forAt = args.Find("for", 1)
+            int untilAt = args.Find("until", 1)
+            int maxAt = args.Find("max", 1)
+            int [] keywords = {onAt, forAt, untilAt, maxAt}
+            if forAt >= 0 && untilAt >= 0 { return args.Fail("use either for <duration> or until <condition>, not both") }
+            if maxAt >= 0 && untilAt < 0 { return args.Fail("max needs until <condition>") }
+            if !CheckNames(args, 1, NextKeyword(args, 0, keywords), false) { return false }
+            if forAt >= 0 && !NeedSteps(args, forAt + 1, "for") { return false }
+            if maxAt >= 0 && !NeedSteps(args, maxAt + 1, "max") { return false }
+            if onAt >= 0 && !CheckPart(game, args, onAt + 1, NextKeyword(args, onAt, keywords), QuaxelShotPart.Target) { return false }
+            if untilAt >= 0 && !CheckPart(game, args, untilAt + 1, NextKeyword(args, untilAt, keywords), QuaxelShotPart.Condition) { return false }
+            return true
+        }
+        if command == "release" { return CheckNames(args, 1, args.Count(), true) }
+        if command == "press" { return CheckNames(args, 1, args.Count(), false) }
+        if command == "walk" {
+            if !args.Is(1, "to") { return args.Fail("expected walk to <target>") }
+            int withinAt = args.Find("within", 2)
+            int maxAt = args.Find("max", 2)
+            int [] keywords = {withinAt, maxAt}
+            float within = 0.0
+            if withinAt >= 0 && !args.Number(withinAt + 1, within) { return args.Fail("expected a distance after within") }
+            if maxAt >= 0 && !NeedSteps(args, maxAt + 1, "max") { return false }
+            return CheckPart(game, args, 2, NextKeyword(args, 1, keywords), QuaxelShotPart.Target)
+        }
+        if command == "scroll" {
+            int notches = 0
+            return (args.Count() == 2 && args.Int(1, notches)) || args.Fail("expected scroll <notches>")
+        }
+        if command == "cursor" { return (args.Count() == 2 && (args.Is(1, "on") || args.Is(1, "off"))) || args.Fail("expected cursor on or cursor off") }
+        if command == "log" { return true }
+        if command == "end" { return args.Count() == 1 || args.Fail("end takes nothing after it") }
+        return game.ShotValidate(args, QuaxelShotPart.Command)
+    }
+
+    -bool Run(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        string command = QuaxelShot.Lower(args.Word(0))
+        if command == "wait" { return RunWait(game, world, args) }
+        if command == "mouse" { return RunMouse(game, world, args) }
+        if command == "click" { return RunClick(game, world, args) }
+        if command == "hold" { return RunHold(game, world, args) }
+        if command == "release" { return RunRelease(args) }
+        if command == "press" { return RunPress(args) }
+        if command == "walk" { return RunWalk(game, world, args) }
+        if command == "scroll" {
+            int notches = 0
+            if !args.Int(1, notches) { return args.Fail("expected scroll <notches>") }
+            Wheel = notches
+            return true
+        }
+        if command == "cursor" {
+            CursorShown = !args.Is(1, "off")
+            return true
+        }
+        if command == "log" {
+            Print(args.Join(1, args.Count()))
+            return true
+        }
+        if command == "end" {
+            Index = Script.Count()
+            return true
+        }
+        return game.ShotCommand(world, args)
+    }
+
+    -int DefaultTimeout() { return (int)(QuaxelShotDirector.TimeoutSeconds / Quaxel.FixedDeltaSeconds()) }
+
+    // Reads "max <duration>" at or after from into limit. The index of "max", or args.Count().
+    -int MaxClause(QuaxelShotArgs& args, int from, int& limit)
+    {
+        limit = DefaultTimeout()
+        int at = args.Find("max", from)
+        if at < 0 { return args.Count() }
+        if !QuaxelShot.ParseSteps(args.Word(at + 1), limit) { args.Fail("expected a duration after max") }
+        return at
+    }
+
+    // Whether the condition in words from..to-1 holds; fails the line after limit steps.
+    -bool Condition(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args, int from, int to, int limit)
+    {
+        QuaxelShotArgs sub
+        args.Slice(from, to, sub)
+        if sub.Count() == 0 { return args.Fail("expected a condition") }
+        bool met = game.ShotCheck(world, sub)
+        if Length(sub.Error) > 0 { return args.Fail(sub.Error) }
+        if met { return true }
+        if Elapsed >= limit { return args.Fail("timed out waiting until " + sub.Join(0, sub.Count())) }
+        return false
+    }
+
+    -bool RunWait(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        if args.Is(1, "until") {
+            int limit = 0
+            int end = MaxClause(args, 2, limit)
+            if Length(args.Error) > 0 { return false }
+            return Condition(game, world, args, 2, end, limit)
+        }
+        int steps = 0
+        if !QuaxelShot.ParseSteps(args.Word(1), steps) { return args.Fail("expected wait <duration> or wait until <condition>") }
+        return Elapsed >= steps
+    }
+
+    // Finds a target in window pixels. Built in: screen <x> <y>, with optional %.
+    -bool Locate(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& target, int& x, int& y)
+    {
+        if target.Is(0, "screen") {
+            float fx = 0.0
+            float fy = 0.0
+            if !target.Number(1, fx) || !target.Number(2, fy) { return target.Fail("expected screen <x> <y>") }
+            if QuaxelShot.EndsWith(target.Word(1), "%") { fx = fx * 0.01 * (float)Width }
+            if QuaxelShot.EndsWith(target.Word(2), "%") { fy = fy * 0.01 * (float)Height }
+            x = (int)fx
+            y = (int)fy
+            return true
+        }
+        QuaxelShotTarget found
+        if !game.ShotLocate(world, target, Width, Height, found) { return false }
+        if found.HasScreen {
+            x = found.X
+            y = found.Y
+            return true
+        }
+        if found.HasWorld { return game.ShotWorldToScreen(world, found.World, Width, Height, x, y) }
+        return false
+    }
+
+    // Glides the mouse to the target in words from..to-1, eased and with a slight
+    // arc like a hand would move it. Over is in steps, or -1 to pick from the distance.
+    // True on arrival, after which the mouse follows the target.
+    -bool GlideTo(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args, int from, int to, int over)
+    {
+        QuaxelShotArgs sub
+        args.Slice(from, to, sub)
+        if sub.Count() == 0 { return args.Fail("expected a target") }
+        MouseBusy = true
+        int x = 0
+        int y = 0
+        bool found = Locate(game, world, sub, x, y)
+        if Length(sub.Error) > 0 { return args.Fail(sub.Error) }
+        if !found {
+            if Elapsed >= DefaultTimeout() { return args.Fail("could not find " + sub.Join(0, sub.Count())) }
+            return false
+        }
+        if !GlideStarted {
+            GlideStarted = true
+            GlideStart = Elapsed
+            FromX = MouseX
+            FromY = MouseY
+            float distance = Math.Hypot((float)x - FromX, (float)y - FromY)
+            float seconds = Math.Clamp(0.2 + distance / 1800.0, 0.2, 0.9)
+            GlideSteps = over >= 0 ? over | (int)((double)seconds / Quaxel.FixedDeltaSeconds())
+        }
+        float t = GlideSteps <= 0 ? 1.0 | Math.Clamp((float)(Elapsed - GlideStart) / (float)GlideSteps, 0.0, 1.0)
+        float eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        float dx = (float)x - FromX
+        float dy = (float)y - FromY
+        float bend = Math.Sin(t * 3.1415927) * 0.08
+        MouseX = FromX + dx * eased - dy * bend
+        MouseY = FromY + dy * eased + dx * bend
+        if t < 1.0 { return false }
+        MouseX = (float)x
+        MouseY = (float)y
+        FollowIndex = Index
+        FollowFrom = from
+        FollowTo = to
+        Following = true
+        return true
+    }
+
+    // Keeps the mouse on the last target, which may move (an enemy, a label).
+    -Track(QuaxelGameInstance& game, QuaxelWorld& world)
+    {
+        if FollowIndex < 0 || FollowIndex >= Script.Count() {
+            Following = false
+            return
+        }
+        QuaxelShotArgs line
+        Script.Fill(FollowIndex, line)
+        QuaxelShotArgs follow
+        line.Slice(FollowFrom, FollowTo, follow)
+        int x = 0
+        int y = 0
+        bool found = Locate(game, world, follow, x, y)
+        if Length(follow.Error) > 0 {
+            Following = false
+            return
+        }
+        if found {
+            MouseX = (float)x
+            MouseY = (float)y
+        }
+    }
+
+    -bool RunMouse(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        if args.Is(1, "free") {
+            Following = false
+            return true
+        }
+        if !args.Is(1, "to") { return args.Fail("expected mouse to <target> or mouse free") }
+        int overAt = args.Find("over", 2)
+        int over = -1
+        if overAt >= 0 && !QuaxelShot.ParseSteps(args.Word(overAt + 1), over) { return args.Fail("expected a duration after over") }
+        return GlideTo(game, world, args, 2, overAt >= 0 ? overAt | args.Count(), over)
+    }
+
+    -SetButton(bool right, bool down)
+    {
+        if right { RightDown = down }
+        else { LeftDown = down }
+    }
+
+    // click [left|right] [twice] [on <target> [over 0.3s]] [until <condition> [every 0.35s] [max 20s]]
+    -bool RunClick(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        bool right = args.Is(1, "right")
+        bool twice = args.Find("twice", 1) >= 0
+        int onAt = args.Find("on", 1)
+        int untilAt = args.Find("until", 1)
+        int everyAt = args.Find("every", 1)
+        int maxAt = args.Find("max", 1)
+        if Phase == 0 {
+            if onAt >= 0 {
+                int targetEnd = args.Count()
+                int overAt = args.Find("over", onAt + 1)
+                int [] keywords = {overAt, untilAt, everyAt, maxAt}
+                for keyword : keywords {
+                    if keyword > onAt { targetEnd = Math.Min(targetEnd, keyword) }
+                }
+                int over = -1
+                if overAt >= 0 && !QuaxelShot.ParseSteps(args.Word(overAt + 1), over) { return args.Fail("expected a duration after over") }
+                if !GlideTo(game, world, args, onAt + 1, targetEnd, over) { return false }
+            }
+            Phase = 1
+            PhaseStart = Elapsed
+        }
+        int t = Elapsed - PhaseStart
+        int press = QuaxelShotDirector.ClickSteps
+        if untilAt < 0 {
+            bool down = t < press || (twice && t >= press * 2 && t < press * 3)
+            SetButton(right, down)
+            return t >= press * (twice ? 4 | 2)
+        }
+        // Clicks again every period until the condition holds.
+        int period = (int)(0.35 / Quaxel.FixedDeltaSeconds())
+        if everyAt >= 0 && !QuaxelShot.ParseSteps(args.Word(everyAt + 1), period) { return args.Fail("expected a duration after every") }
+        period = Math.Max(period, press * 2)
+        int limit = 0
+        int conditionEnd = args.Count()
+        if everyAt > untilAt { conditionEnd = Math.Min(conditionEnd, everyAt) }
+        if maxAt > untilAt { conditionEnd = Math.Min(conditionEnd, maxAt) }
+        MaxClause(args, untilAt + 1, limit)
+        if Length(args.Error) > 0 { return false }
+        bool met = Condition(game, world, args, untilAt + 1, conditionEnd, limit + PhaseStart)
+        if met || Length(args.Error) > 0 {
+            SetButton(right, false)
+            return met
+        }
+        SetButton(right, t % period < press)
+        return false
+    }
+
+    // Puts the keys and buttons named in words from..to-1 down or up. False on an unknown name.
+    -bool SetHeld(QuaxelShotArgs& args, int from, int to, bool down)
+    {
+        for i : from; i < to; i++ {
+            if args.Is(i, "left") { LeftDown = down }
+            else if args.Is(i, "right") { RightDown = down }
+            else if args.Is(i, "all") {
+                for k : 0; k < 256; k++ { Keys[k] = false }
+                LeftDown = false
+                RightDown = false
+            } else {
+                int key = QuaxelShot.KeyCode(args.Word(i))
+                if key < 0 { return args.Fail("unknown key '" + args.Word(i) + "'") }
+                Keys[key] = down
+            }
+        }
+        return true
+    }
+
+    -bool RunHold(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        int onAt = args.Find("on", 1)
+        int forAt = args.Find("for", 1)
+        int untilAt = args.Find("until", 1)
+        int namesEnd = args.Count()
+        if onAt >= 0 { namesEnd = Math.Min(namesEnd, onAt) }
+        if forAt >= 0 { namesEnd = Math.Min(namesEnd, forAt) }
+        if untilAt >= 0 { namesEnd = Math.Min(namesEnd, untilAt) }
+        if namesEnd <= 1 { return args.Fail("expected hold <left|right|key>...") }
+        if Phase == 0 && onAt >= 0 {
+            int targetEnd = args.Count()
+            if forAt > onAt { targetEnd = Math.Min(targetEnd, forAt) }
+            if untilAt > onAt { targetEnd = Math.Min(targetEnd, untilAt) }
+            if !GlideTo(game, world, args, onAt + 1, targetEnd, -1) { return false }
+        }
+        if Phase == 0 {
+            Phase = 1
+            PhaseStart = Elapsed
+        }
+        if !SetHeld(args, 1, namesEnd, true) { return false }
+        bool done = true
+        if untilAt >= 0 {
+            int limit = 0
+            int end = MaxClause(args, untilAt + 1, limit)
+            if Length(args.Error) > 0 { return false }
+            done = Condition(game, world, args, untilAt + 1, end, limit + PhaseStart)
+        } else if forAt >= 0 {
+            int steps = 0
+            if !QuaxelShot.ParseSteps(args.Word(forAt + 1), steps) { return args.Fail("expected a duration after for") }
+            done = Elapsed - PhaseStart >= steps
+        } else {
+            // Held until a release line.
+            return true
+        }
+        if done { SetHeld(args, 1, namesEnd, false) }
+        return done
+    }
+
+    -bool RunRelease(QuaxelShotArgs& args)
+    {
+        if args.Count() < 2 { return args.Fail("expected release <left|right|key|all>") }
+        return SetHeld(args, 1, args.Count(), false)
+    }
+
+    -bool RunPress(QuaxelShotArgs& args)
+    {
+        if args.Count() < 2 { return args.Fail("expected press <key>...") }
+        bool down = Elapsed < 3
+        if !SetHeld(args, 1, args.Count(), down) { return false }
+        return Elapsed >= 6
+    }
+
+    -bool RunWalk(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        if !args.Is(1, "to") { return args.Fail("expected walk to <target>") }
+        int limit = 0
+        int end = MaxClause(args, 2, limit)
+        if Length(args.Error) > 0 { return false }
+        float within = 1.2
+        int withinAt = args.Find("within", 2)
+        if withinAt >= 0 {
+            if !args.Number(withinAt + 1, within) { return args.Fail("expected a distance after within") }
+            end = Math.Min(end, withinAt)
+        }
+        QuaxelShotArgs sub
+        args.Slice(2, end, sub)
+        if sub.Count() == 0 { return args.Fail("expected a target") }
+        QuaxelShotTarget found
+        bool located = game.ShotLocate(world, sub, Width, Height, found)
+        if Length(sub.Error) > 0 { return args.Fail(sub.Error) }
+        if located && !found.HasWorld { return args.Fail("cannot walk to a screen target") }
+        if located && game.ShotSteer(world, found.World, within) { return true }
+        if Elapsed >= limit { return args.Fail("did not reach " + sub.Join(0, sub.Count()) + " in time") }
+        return false
+    }
+}
+#{
+    // Seconds a target or condition is waited for when no max is given.
+    #double TimeoutSeconds = 30.0
+    // Steps a click holds the button down, then lets go before the next command.
+    #int ClickSteps = 4
+}
+T{
+    ShotDirectorRunsTimingKeysClicksAndGameHooks()
+    {
+        QuaxelShotTestGame game
+        QuaxelWorld world()
+        QuaxelShotDirector shot
+        T.IsTrue(shot.Script.Parse("seed 5\nwait 3f\npress i\nhold w for 4f\nbump\nwait until ready\nclick on screen 50% 25% over 2f\nend\nbump\n"))
+        shot.Active = true
+        // The engine's Load runs setup lines; done by hand here.
+        QuaxelShotArgs args
+        shot.Script.Fill(0, args)
+        T.IsTrue(game.ShotSetup(args))
+        shot.Script.Remove(0)
+        QuaxelInputState input
+        int pressedSteps = 0
+        int heldSteps = 0
+        int clickSteps = 0
+        int steps = 0
+        while shot.Running() && steps < 200 {
+            input.Clear()
+            shot.Step(game, world, input, 800, 400)
+            if input.Down[73] { pressedSteps++ }
+            if input.Down[87] { heldSteps++ }
+            if shot.LeftDown { clickSteps++ }
+            if game.Bumps == 1 { game.Ready = true }
+            steps++
+        }
+        T.IsFalse(shot.Running())
+        T.IsFalse(shot.Failed)
+        T.AreEqual(game.Seed, 5)
+        T.AreEqual(pressedSteps, 3)
+        T.AreEqual(heldSteps, 4)
+        T.AreEqual(clickSteps, QuaxelShotDirector.ClickSteps)
+        // The bump after end never ran.
+        T.AreEqual(game.Bumps, 1)
+        T.AreEqual((int)shot.MouseX, 400)
+        T.AreEqual((int)shot.MouseY, 100)
+    }
+
+    ShotDirectorCheckReportsEveryProblem()
+    {
+        string path = ".duck/shot-check-test.qshot"
+        file out
+        T.IsTrue(out.Create(path))
+        out.Write("output Renders/x.mp4\nfps 24\nseed 3\nwait 2s\nwait soon\nclick on box over 1s until ready every 0.5s\nclick on nothing\nhold w for 1s\nhold q until gone\npress shift i\nfly away\nwalk to box within near\nend\n")
+        out.Close()
+        QuaxelShotTestGame game
+        QuaxelShotDirector shot
+        // fps 24, wait soon, click on nothing, until gone, fly away, within near.
+        T.AreEqual(shot.Check(game, path), 6)
+        T.IsTrue(QuaxelFiles.Remove(path))
+    }
+
+    ShotDirectorStopsOnUnknownCommands()
+    {
+        QuaxelShotTestGame game
+        QuaxelWorld world()
+        QuaxelShotDirector shot
+        T.IsTrue(shot.Script.Parse("wait 1f\nfly away\nbump\n"))
+        shot.Active = true
+        QuaxelInputState input
+        for i : 0; i < 10; i++ { shot.Step(game, world, input, 800, 400) }
+        T.IsTrue(shot.Failed)
+        T.AreEqual(game.Bumps, 0)
+    }
+}
+
+// A stand-in game for the director's tests.
+QuaxelShotTestGame : QuaxelGameInstance
+{
+    int Seed
+    int Bumps
+    bool Ready
+
+    bool ShotSetup(QuaxelShotArgs& args)
+    {
+        if !args.Is(0, "seed") { return false }
+        int seed = 0
+        args.Int(1, seed)
+        Seed = seed
+        return true
+    }
+
+    bool ShotCommand(QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        if args.Is(0, "bump") {
+            Bumps++
+            return true
+        }
+        return this.QuaxelGameInstance.ShotCommand(world, args)
+    }
+
+    bool ShotCheck(QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        if args.Is(0, "ready") { return Ready }
+        return this.QuaxelGameInstance.ShotCheck(world, args)
+    }
+
+    bool ShotValidate(QuaxelShotArgs& args, QuaxelShotPart part)
+    {
+        if part == QuaxelShotPart.Command && args.Is(0, "bump") { return true }
+        if part == QuaxelShotPart.Condition && args.Is(0, "ready") { return true }
+        if part == QuaxelShotPart.Target && args.Is(0, "box") { return true }
+        return this.QuaxelGameInstance.ShotValidate(args, part)
+    }
+}

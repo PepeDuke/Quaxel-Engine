@@ -56,6 +56,8 @@ QuaxelPlatformBackend
     bool IsMouseButtonDown() { return QuaxelBrowser.Input(256) != 0 }
     bool IsRightMouseButtonDown() { return QuaxelBrowser.Input(257) != 0 }
     int TakeWheelNotches() { return QuaxelBrowser.Input(260) }
+    int PeekWheelNotches() { return 0 }
+    SetSyntheticMouse(bool active, int x, int y, bool leftDown, bool rightDown, int wheel) {}
     bool GetMousePosition(int& x, int& y)
     {
         x = QuaxelBrowser.Input(258)

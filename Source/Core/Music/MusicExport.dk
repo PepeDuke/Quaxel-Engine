@@ -1,0 +1,464 @@
+// Renders the generated music to a WAV file without a game, to hear how it
+// answers a place and a fight. A scene is what the listener goes through: the
+// surroundings from the start, optionally somewhere else from a later second,
+// and a fight with deaths spread evenly through it. A place's band, mode and
+// tempo are set as a game sets them with QuaxelMusic.Prefer, SetMode and
+// SetTempo. QuaxelMusicExport.ReadArg fills a scene from the command line, so
+// a tool or a game can offer it; Tools/MusicPreview does.
+QuaxelMusicScene
+{
+    uint Seed = 1
+    // Length of the file in seconds.
+    int Seconds = 240
+    // The surroundings from the start. Danger comes from the fight, and
+    // Aftermath from the kills.
+    QuaxelMusicContext Context
+    // The surroundings from second ThenAt on, or -1 to stay where it started.
+    int ThenAt = -1
+    QuaxelMusicContext Then
+    // The fight: Danger from 0 to 1, from second FightStart up to FightEnd.
+    float Danger
+    int FightStart = 60
+    int FightEnd = 100
+    // Enemies killed, spread evenly through the fight, and how much each one
+    // mattered: 0.2 for a minion, 1 for a boss (see QuaxelMusic.EnemyDied).
+    int Kills
+    float KillWeight = 0.4
+    // The place's palette.
+    QuaxelMusicMode Mode = QuaxelMusicMode.Major
+    // Beats a minute with no danger, 40 to 200.
+    float Tempo = 72.0
+    float [14] Weights
+    bool [14] Weighted
+    float Volume = 0.4
+    // Bit n set silences instrument n. Solo, when set, silences every
+    // instrument whose bit is clear instead.
+    int Muted
+    int Solo
+    // Where the piece goes, and whether each instrument is also written alone
+    // to StemPrefix + its name + ".wav", the same piece with the others muted.
+    string Path = "MusicPreview.wav"
+    bool Stems
+    string StemPrefix = "Stem-"
+    // Prints each section and scene change as it starts.
+    bool Verbose = true
+
+    // How much more or less often an instrument plays: 1 as written, 0 never.
+    Prefer(QuaxelMusicInstrument instrument, float weight)
+    {
+        Weights[instrument.Value] = Math.Max(0.0, weight)
+        Weighted[instrument.Value] = true
+    }
+
+    // The instruments silenced in the full piece.
+    int MutedMask()
+    {
+        int all = (1 << QuaxelMusicInstrument.Count) - 1
+        return Solo != 0 ? all & ~Solo | Muted
+    }
+
+    // Gives the music this scene's palette, volume and muting.
+    ApplyTo(QuaxelMusic& music)
+    {
+        music.ClearPreferences()
+        music.SetMode(Mode)
+        for instrument : QuaxelMusicInstrument {
+            if Weighted[instrument.Value] { music.Prefer(instrument, Weights[instrument.Value]) }
+        }
+        music.SetTempo(Tempo)
+        music.Volume = Volume
+        music.Muted = MutedMask()
+    }
+
+    // Whether the fight is on at a second.
+    bool Fighting(int second) { return Danger > 0.0 && second >= FightStart && second < FightEnd }
+
+    // The surroundings the listener reports at a second.
+    QuaxelMusicContext At(int second)
+    {
+        QuaxelMusicContext context = ThenAt >= 0 && second >= ThenAt ? Then | Context
+        context.Danger = Fighting(second) ? Danger | 0.0
+        context.Aftermath = 0.0
+        return context
+    }
+
+    // How many deaths fall on a second: the kth of n at FightStart plus
+    // (k + 1) / (n + 1) of the fight.
+    int KillsAt(int second)
+    {
+        if Kills <= 0 { return 0 }
+        int span = Math.Max(0, FightEnd - FightStart)
+        int count = 0
+        for k : 0; k < Kills; k++ {
+            if FightStart + (k + 1) * span / (Kills + 1) == second { count++ }
+        }
+        return count
+    }
+}
+
+QuaxelMusicExport
+#{
+    // Writes the scene's piece, and its stems when asked. False when a file
+    // could not be created.
+    bool Export(QuaxelMusicScene& scene)
+    {
+        if !Render(scene, scene.Path, scene.MutedMask(), scene.Verbose) { return false }
+        Print("Wrote " + scene.Path)
+        if !scene.Stems { return true }
+        int all = (1 << QuaxelMusicInstrument.Count) - 1
+        for instrument : QuaxelMusicInstrument {
+            string path = scene.StemPrefix + (string)instrument.Name + ".wav"
+            if !Render(scene, path, all & ~(1 << instrument.Value), false) { return false }
+        }
+        Print("Wrote a stem for each instrument to " + scene.StemPrefix + "*.wav")
+        return true
+    }
+
+    // Renders the scene with the muted instruments silent to a 48 kHz 16-bit
+    // stereo WAV file.
+    bool Render(QuaxelMusicScene& scene, string path, int muted, bool verbose)
+    {
+        int seconds = Math.Max(1, scene.Seconds)
+        int blocks = 60 * seconds
+        int bytes = blocks * 1600 * 2
+        uint8 [44] header
+        PutWord(header, 0, 0x46464952)
+        PutWord(header, 4, 36 + bytes)
+        PutWord(header, 8, 0x45564157)
+        PutWord(header, 12, 0x20746D66)
+        PutWord(header, 16, 16)
+        // PCM, two channels, 48 kHz, four bytes a frame, 16 bits.
+        PutWord(header, 20, 1 | (2 << 16))
+        PutWord(header, 24, 48000)
+        PutWord(header, 28, 48000 * 4)
+        PutWord(header, 32, 4 | (16 << 16))
+        PutWord(header, 36, 0x61746164)
+        PutWord(header, 40, bytes)
+        file output
+        if !output.Create(path) {
+            Print("Could not create " + path)
+            return false
+        }
+        output.Write(header)
+        QuaxelWorld world()
+        scene.ApplyTo(world.Music)
+        world.Music.Muted = muted
+        // The piece begins from the surroundings reported before Start.
+        world.Music.SetSurroundings(scene.At(0))
+        world.Music.Start(scene.Seed)
+        int section = -1
+        int16 [1600] block
+        for b : 0; b < blocks; b++ {
+            int second = b / 60
+            if b % 60 == 0 {
+                world.Music.SetSurroundings(scene.At(second))
+                int deaths = scene.KillsAt(second)
+                for d : 0; d < deaths; d++ { world.Music.EnemyDied(scene.KillWeight) }
+                if verbose { Announce(scene, second, deaths) }
+            }
+            int current = world.Music.CurrentSection().Value
+            if current != section && verbose {
+                Print(Clock(second) + "  " + (string)world.Music.CurrentSection().Name)
+            }
+            section = current
+            world.MixAudio(block)
+            output.Write(block)
+        }
+        return true
+    }
+
+    -Announce(QuaxelMusicScene& scene, int second, int deaths)
+    {
+        if scene.Danger > 0.0 && second == scene.FightStart { Print(Clock(second) + "  -- the fight starts") }
+        if scene.Danger > 0.0 && second == scene.FightEnd { Print(Clock(second) + "  -- the fight is over") }
+        if scene.ThenAt >= 0 && second == scene.ThenAt { Print(Clock(second) + "  -- the surroundings change") }
+        if deaths > 0 { Print(Clock(second) + "  -- " + (deaths == 1 ? "an enemy dies" | QuaxelUi.FormatInt(deaths) + " enemies die")) }
+    }
+
+    // "2:05" for second 125.
+    string Clock(int second)
+    {
+        int s = second % 60
+        return QuaxelUi.FormatInt(second / 60) + (s < 10 ? ":0" | ":") + QuaxelUi.FormatInt(s)
+    }
+
+    -PutWord(uint8 [44]& header, int at, int value)
+    {
+        header[at] = (uint8)(value & 255)
+        header[at + 1] = (uint8)((value >> 8) & 255)
+        header[at + 2] = (uint8)((value >> 16) & 255)
+        header[at + 3] = (uint8)((value >> 24) & 255)
+    }
+
+    // Reads the option at args[i] into the scene and moves i onto its last
+    // value. Gives 1 when it was read, 0 when it is not a music option, and
+    // -1 after printing what was wrong. Surroundings given after --then apply
+    // from that second on. See Usage.
+    int ReadArg(string []& args, int& i, QuaxelMusicScene& scene)
+    {
+        string option = args[i]
+        if option == "--out" {
+            if i + 1 >= args.Len { return Expected("--out FILE.wav") }
+            i++
+            scene.Path = args[i]
+            return 1
+        }
+        if option == "--seed" {
+            int seed = 0
+            if i + 1 >= args.Len || !ParseWhole(args[i + 1], seed) { return Expected("--seed followed by a whole number") }
+            i++
+            scene.Seed = (uint)seed
+            return 1
+        }
+        if option == "--seconds" {
+            int seconds = 0
+            if i + 1 >= args.Len || !ParseWhole(args[i + 1], seconds) || seconds < 1 || seconds > 3600 { return Expected("--seconds 1 to 3600") }
+            i++
+            scene.Seconds = seconds
+            return 1
+        }
+        if option == "--interior" || option == "--water" || option == "--mountains" || option == "--structures" {
+            float share = 0.0
+            if !Fraction(args, i, share) { return Expected(option + " 0 to 1") }
+            i++
+            bool later = scene.ThenAt >= 0
+            if option == "--interior" {
+                if later { scene.Then.Interior = share } else { scene.Context.Interior = share }
+            } else if option == "--water" {
+                if later { scene.Then.Water = share } else { scene.Context.Water = share }
+            } else if option == "--mountains" {
+                if later { scene.Then.Mountains = share } else { scene.Context.Mountains = share }
+            } else {
+                if later { scene.Then.Structures = share } else { scene.Context.Structures = share }
+            }
+            return 1
+        }
+        if option == "--then" {
+            int at = 0
+            if i + 1 >= args.Len || !ParseWhole(args[i + 1], at) { return Expected("--then SECOND, then the surroundings from that second") }
+            i++
+            scene.ThenAt = at
+            scene.Then = scene.Context
+            return 1
+        }
+        if option == "--danger" {
+            float danger = 0.0
+            if !Fraction(args, i, danger) { return Expected("--danger 0 to 1") }
+            i++
+            scene.Danger = danger
+            return 1
+        }
+        if option == "--fight" {
+            int start = 0
+            int end = 0
+            if i + 2 >= args.Len || !ParseWhole(args[i + 1], start) || !ParseWhole(args[i + 2], end) || end <= start { return Expected("--fight START END in seconds, END after START") }
+            i += 2
+            scene.FightStart = start
+            scene.FightEnd = end
+            return 1
+        }
+        if option == "--kills" {
+            int kills = 0
+            if i + 1 >= args.Len || !ParseWhole(args[i + 1], kills) || kills > 1000 { return Expected("--kills 0 to 1000") }
+            i++
+            scene.Kills = kills
+            return 1
+        }
+        if option == "--kill-weight" {
+            float weight = 0.0
+            if !Fraction(args, i, weight) { return Expected("--kill-weight 0 to 1") }
+            i++
+            scene.KillWeight = weight
+            return 1
+        }
+        if option == "--mode" {
+            if i + 1 >= args.Len || !ModeNamed(args[i + 1], scene.Mode) { return Expected("--mode Major, Dorian, Minor, Phrygian or HarmonicMinor") }
+            i++
+            return 1
+        }
+        if option == "--tempo" {
+            float tempo = 0.0
+            if i + 1 >= args.Len || !QuaxelShot.ParseFloat(args[i + 1], tempo) || tempo < 40.0 || tempo > 200.0 { return Expected("--tempo 40 to 200 beats a minute") }
+            i++
+            scene.Tempo = tempo
+            return 1
+        }
+        if option == "--prefer" {
+            QuaxelMusicInstrument instrument = QuaxelMusicInstrument.Drone
+            float weight = 0.0
+            if i + 2 >= args.Len || !InstrumentNamed(args[i + 1], instrument) || !QuaxelShot.ParseFloat(args[i + 2], weight) || weight < 0.0 { return Expected("--prefer INSTRUMENT WEIGHT, for example --prefer Erhu 1.8") }
+            i += 2
+            scene.Prefer(instrument, weight)
+            return 1
+        }
+        if option == "--mute" || option == "--solo" {
+            QuaxelMusicInstrument instrument = QuaxelMusicInstrument.Drone
+            if i + 1 >= args.Len || !InstrumentNamed(args[i + 1], instrument) { return Expected(option + " INSTRUMENT, for example " + option + " Bell") }
+            i++
+            if option == "--mute" { scene.Muted = scene.Muted | (1 << instrument.Value) }
+            else { scene.Solo = scene.Solo | (1 << instrument.Value) }
+            return 1
+        }
+        if option == "--volume" {
+            float volume = 0.0
+            if !Fraction(args, i, volume) { return Expected("--volume 0 to 1") }
+            i++
+            scene.Volume = volume
+            return 1
+        }
+        if option == "--stems" {
+            scene.Stems = true
+            if i + 1 < args.Len && !IsOption(args[i + 1]) {
+                i++
+                scene.StemPrefix = args[i]
+            }
+            return 1
+        }
+        if option == "--quiet" {
+            scene.Verbose = false
+            return 1
+        }
+        return 0
+    }
+
+    // Prints the options ReadArg understands.
+    Usage()
+    {
+        Print("  --out FILE.wav            where the piece goes")
+        Print("  --seed N                  another piece; the same seed plays the same music")
+        Print("  --seconds N               length, 1 to 3600")
+        Print("  --interior/--water/--mountains/--structures 0..1   the surroundings")
+        Print("  --then SECOND             surroundings given after it apply from that second")
+        Print("  --danger 0..1             how hard the fight is; 0 for no fight")
+        Print("  --fight START END         when the fight is, in seconds")
+        Print("  --kills N                 enemies killed, spread through the fight")
+        Print("  --kill-weight 0..1        how much each kill matters: 0.2 a minion, 1 a boss")
+        Print("  --mode NAME               Major, Dorian, Minor, Phrygian or HarmonicMinor")
+        Print("  --tempo BPM               beats a minute with no danger, 40 to 200")
+        Print("  --prefer INSTRUMENT W     play an instrument more (2) or less (0.5) often, 0 never")
+        Print("  --mute INSTRUMENT         silence one; --solo INSTRUMENT plays only the soloed")
+        Print("  --volume 0..1             output level")
+        Print("  --stems [PREFIX]          also each instrument alone, PREFIX + name + .wav")
+        Print("  --quiet                   do not print the sections")
+        string names = ""
+        for instrument : QuaxelMusicInstrument { names = names + " " + (string)instrument.Name }
+        Print("  Instruments:" + names)
+    }
+
+    bool InstrumentNamed(string text, QuaxelMusicInstrument& found)
+    {
+        string wanted = QuaxelShot.Lower(text)
+        for each : QuaxelMusicInstrument {
+            if QuaxelShot.Lower((string)each.Name) == wanted {
+                found = each
+                return true
+            }
+        }
+        return false
+    }
+
+    bool ModeNamed(string text, QuaxelMusicMode& found)
+    {
+        string wanted = QuaxelShot.Lower(text)
+        for each : QuaxelMusicMode {
+            if QuaxelShot.Lower((string)each.Name) == wanted {
+                found = each
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether a word starts with "--".
+    bool IsOption(string text)
+    {
+        return Length(text) >= 2 && (int)CodeUnitAt(text, 0) == 45 && (int)CodeUnitAt(text, 1) == 45
+    }
+
+    // Reads a decimal whole number from 0 to 999999999.
+    bool ParseWhole(string text, int& value)
+    {
+        int n = 0
+        long length = Length(text)
+        if length == 0 || length > 9 { return false }
+        for i : (long)0; i < length; i++ {
+            int c = (int)CodeUnitAt(text, i)
+            if c < 48 || c > 57 { return false }
+            n = n * 10 + (c - 48)
+        }
+        value = n
+        return true
+    }
+
+    // Reads args[i + 1] as a number from 0 to 1.
+    -bool Fraction(string []& args, int i, float& value)
+    {
+        if i + 1 >= args.Len { return false }
+        float read = 0.0
+        if !QuaxelShot.ParseFloat(args[i + 1], read) || read < 0.0 || read > 1.0 { return false }
+        value = read
+        return true
+    }
+
+    -int Expected(string what)
+    {
+        Print("Expected " + what)
+        return -1
+    }
+}
+T{
+    // Options land in the scene, and surroundings after --then apply later.
+    ExportReadsItsOptions()
+    {
+        string [] args = {"--seed", "7", "--mountains", "0.4", "--then", "160", "--interior", "1", "--danger", "0.9", "--fight", "30", "50", "--kills", "3", "--mode", "phrygian", "--prefer", "Erhu", "1.8", "--solo", "Bell", "--stems"}
+        QuaxelMusicScene scene
+        for i : 0; i < args.Len; i++ { T.AreEqual(QuaxelMusicExport.ReadArg(args, i, scene), 1) }
+        T.IsTrue(scene.Seed == (uint)7)
+        T.AreEqual(scene.Context.Mountains, 0.4)
+        T.AreEqual(scene.Context.Interior, 0.0)
+        T.AreEqual(scene.Then.Mountains, 0.4)
+        T.AreEqual(scene.Then.Interior, 1.0)
+        QuaxelMusicContext later = scene.At(170)
+        T.AreEqual(later.Interior, 1.0)
+        QuaxelMusicContext fighting = scene.At(40)
+        T.AreEqual(fighting.Danger, 0.9)
+        QuaxelMusicContext over = scene.At(50)
+        T.AreEqual(over.Danger, 0.0)
+        T.IsTrue(scene.Mode == QuaxelMusicMode.Phrygian)
+        T.AreEqual(scene.Weights[QuaxelMusicInstrument.Erhu.Value], 1.8)
+        T.AreEqual(scene.MutedMask(), ((1 << QuaxelMusicInstrument.Count) - 1) & ~(1 << QuaxelMusicInstrument.Bell.Value))
+        T.IsTrue(scene.Stems)
+        // Three kills in a 20 second fight fall at 35, 40 and 45.
+        T.AreEqual(scene.KillsAt(35) + scene.KillsAt(40) + scene.KillsAt(45), 3)
+        T.AreEqual(scene.KillsAt(30), 0)
+    }
+
+    ExportRejectsBadValues()
+    {
+        QuaxelMusicScene scene
+        string [] bad = {"--danger", "2"}
+        int i = 0
+        T.AreEqual(QuaxelMusicExport.ReadArg(bad, i, scene), -1)
+        string [] other = {"--res"}
+        i = 0
+        T.AreEqual(QuaxelMusicExport.ReadArg(other, i, scene), 0)
+        string [] mode = {"--mode", "Lydian"}
+        i = 0
+        T.AreEqual(QuaxelMusicExport.ReadArg(mode, i, scene), -1)
+    }
+
+    // The scene's palette reaches the music.
+    ExportAppliesThePalette()
+    {
+        QuaxelMusicScene scene
+        scene.Mode = QuaxelMusicMode.Dorian
+        scene.Tempo = 64.0
+        scene.Prefer(QuaxelMusicInstrument.Drip, 2.0)
+        QuaxelWorld world()
+        scene.ApplyTo(world.Music)
+        T.IsTrue(world.Music.CurrentMode() == QuaxelMusicMode.Dorian)
+        T.AreEqual(world.Music.BaseTempo(), 64.0)
+        T.AreEqual(world.Music.Preference(QuaxelMusicInstrument.Drip), 2.0)
+        T.AreEqual(world.Music.Preference(QuaxelMusicInstrument.Bell), 1.0)
+    }
+}

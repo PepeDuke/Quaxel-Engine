@@ -49,9 +49,9 @@ QuaxelCaptureRunner
         return cfg.FfmpegPath + " -y -loglevel error -f rawvideo -pix_fmt " + pix + " -s " + size + " -r " + fps + " -i pipe:0 " + cfg.VideoCodecArgs + " \"" + cfg.VideoPath + "\""
     }
 
-    bool Run(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelCaptureConfig& cfg)
+    bool Run(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelCaptureConfig& cfg, QuaxelShotDirector& shot)
     {
-        if cfg.Width <= 0 || cfg.Height <= 0 || Length(cfg.VideoPath) == 0 {
+        if cfg.Width <= 0 || cfg.Height <= 0 || (Length(cfg.VideoPath) == 0 && !cfg.DiscardFrames) {
             Print("Invalid capture configuration")
             return false
         }
@@ -64,17 +64,30 @@ QuaxelCaptureRunner
             return false
         }
 
+        // ffmpeg will not make missing folders.
+        QuaxelFiles.MakeFolders(QuaxelShot.FolderOf(cfg.VideoPath))
+        if Length(cfg.AudioPath) > 0 { QuaxelFiles.MakeFolders(QuaxelShot.FolderOf(cfg.AudioPath)) }
         string cmd = BuildFfmpegCommand(cfg, true)
-        if !QuaxelRenderer.StartCapturePipe(cmd) {
+        if !cfg.DiscardFrames && !QuaxelRenderer.StartCapturePipe(cmd) {
             Print("Failed to start FFmpeg capture pipe")
             QuaxelRenderer.DisableCapture()
             return false
         }
 
-        bool recordAudio = Length(cfg.AudioPath) > 0
+        bool recordAudio = Length(cfg.AudioPath) > 0 && !cfg.DiscardFrames
         if recordAudio && !QuaxelRenderer.StartWaveFile(cfg.AudioPath) {
             Print("Failed to open capture WAV file")
             QuaxelRenderer.FinishCapturePipe()
+            QuaxelRenderer.DisableCapture()
+            return false
+        }
+
+        QuaxelInputReplayer replayer
+        bool replaying = Length(cfg.ReplayInputsPath) > 0
+        if replaying && !replayer.Open(cfg.ReplayInputsPath) {
+            Print("Failed to open replay input log")
+            QuaxelRenderer.FinishCapturePipe()
+            if recordAudio { QuaxelRenderer.FinishWaveFile() }
             QuaxelRenderer.DisableCapture()
             return false
         }
@@ -86,16 +99,34 @@ QuaxelCaptureRunner
         int mouseX = 0
         int mouseY = 0
         bool mouseDown = false
+        bool rightMouseDown = false
+        int wheel = 0
         bool ok = true
+        bool replayEnded = false
 
-        while ok {
+        while ok && !replayEnded {
             if cfg.TotalFrames > 0 && frame >= cfg.TotalFrames { break }
             if game.CaptureFinished(frame) { break }
+            if shot.Active && !shot.Running() { break }
             if !QuaxelPlatform.PumpWindow(false) { break }
 
             for s : 0; s < stepsPerFrame; s++ {
                 input.Clear()
-                game.CaptureStepInput(world, step, input, mouseX, mouseY, mouseDown)
+                if replaying {
+                    if !replayer.ReadStep(cfg.Width, cfg.Height, input, mouseX, mouseY, mouseDown, rightMouseDown, wheel) {
+                        replayEnded = true
+                        break
+                    }
+                    QuaxelPlatform.SetSyntheticMouse(true, mouseX, mouseY, mouseDown, rightMouseDown, wheel)
+                } else if shot.Active {
+                    shot.Step(game, world, input, cfg.Width, cfg.Height)
+                    mouseX = (int)shot.MouseX
+                    mouseY = (int)shot.MouseY
+                    mouseDown = shot.LeftDown
+                } else {
+                    game.CaptureStepInput(world, step, input, mouseX, mouseY, mouseDown)
+                    QuaxelPlatform.SetSyntheticMouse(true, mouseX, mouseY, mouseDown, false, 0)
+                }
                 QuaxelEngine.StepPublic(game, world, input)
                 world.MixAudio(audio)
                 if recordAudio && !QuaxelRenderer.WriteWaveSamples(audio) {
@@ -104,9 +135,10 @@ QuaxelCaptureRunner
                 }
                 step++
             }
-            if !ok { break }
+            if !ok || replayEnded { break }
 
             game.UpdateUi(ui, world)
+            shot.ShowCursor(ui)
             ui.Layout(cfg.Width, cfg.Height, mouseX, mouseY, mouseDown)
 
             if !QuaxelEngine.Render(world, ui, cfg.Width, cfg.Height) {
@@ -115,6 +147,10 @@ QuaxelCaptureRunner
                 break
             }
 
+            if cfg.DiscardFrames {
+                frame++
+                continue
+            }
             void* pixels = null
             int w = 0
             int h = 0
@@ -133,12 +169,18 @@ QuaxelCaptureRunner
             frame++
         }
 
-        bool pipeOk = QuaxelRenderer.FinishCapturePipe()
+        QuaxelPlatform.SetSyntheticMouse(false, 0, 0, false, false, 0)
+        replayer.Close()
+        bool pipeOk = cfg.DiscardFrames || QuaxelRenderer.FinishCapturePipe()
         bool wavOk = !recordAudio || QuaxelRenderer.FinishWaveFile()
         QuaxelRenderer.DisableCapture()
-        if ok && pipeOk && wavOk {
-            Print("Captured frames")
-            Print(frame)
+        if shot.Failed && pipeOk {
+            Print("Kept the partial video (" + IntText(frame) + " frames) at " + cfg.VideoPath)
+        } else if ok && cfg.DiscardFrames {
+            Print("Ran " + IntText(frame) + " frames without encoding them")
+        } else if ok && pipeOk && wavOk {
+            Print("Captured " + IntText(frame) + " frames (" + IntText(cfg.Width) + "x" + IntText(cfg.Height) + " at " + IntText(fps) + " fps) to " + cfg.VideoPath)
+            if recordAudio { Print("Audio to " + cfg.AudioPath) }
         }
         return ok && pipeOk && wavOk
     }

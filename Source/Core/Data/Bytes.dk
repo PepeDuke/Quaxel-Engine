@@ -141,6 +141,75 @@ QuaxelFiles
     // Deletes a file. False when it is not there or cannot be deleted.
     bool Remove(string path) { return QuaxelFileNative.Remove(path) == 0 }
 
+    // The files in a folder whose names end with extension (such as ".qshot"),
+    // as folder/name paths sorted by name. Empty when the folder is missing.
+    string [] List(string folder, string extension)
+    {
+        string [] found
+        uint8 [560] entry
+        string base = Length(folder) == 0 ? "" | folder + "/"
+        long handle = QuaxelFileNative.FindFirst(base + "*" + extension, &entry[0])
+        if handle == -1 { return found }
+        int more = 0
+        while more == 0 {
+            int attributes = (int)entry[0] | ((int)entry[1] << 8)
+            if (attributes & QuaxelFileNative.FindFolderBit) == 0 {
+                string fileName = ""
+                for i : 0; i < 260; i++ {
+                    int at = QuaxelFileNative.FindNameOffset + i * 2
+                    int c = (int)entry[at] | ((int)entry[at + 1] << 8)
+                    if c == 0 { break }
+                    fileName = fileName + (string)char(c)
+                }
+                // The pattern also matches longer extensions (*.qshot finds .qshotx), so check the end.
+                if QuaxelShot.EndsWith(QuaxelShot.Lower(fileName), QuaxelShot.Lower(extension)) { found += base + fileName }
+            }
+            more = QuaxelFileNative.FindNext(handle, &entry[0])
+        }
+        QuaxelFileNative.FindClose(handle)
+        // Insertion sort by code unit, so the order is the same on every machine.
+        for i : 1; i < found.Len; i++ {
+            int j = i
+            while j > 0 && QuaxelFiles.Before(found[j], found[j - 1]) {
+                string swap = found[j]
+                found[j] = found[j - 1]
+                found[j - 1] = swap
+                j--
+            }
+        }
+        return found
+    }
+
+    // Whether a sorts before b, comparing code units case-insensitively.
+    bool Before(string a, string b)
+    {
+        string x = QuaxelShot.Lower(a)
+        string y = QuaxelShot.Lower(b)
+        long count = Math.Min(Length(x), Length(y))
+        for i : (long)0; i < count; i++ {
+            uint p = CodeUnitAt(x, i)
+            uint q = CodeUnitAt(y, i)
+            if p != q { return p < q }
+        }
+        return Length(x) < Length(y)
+    }
+
+    // Makes a folder and any missing parents. "" (the working folder) is always there.
+    bool MakeFolders(string path)
+    {
+        long length = Length(path)
+        string part = ""
+        for i : (long)0; i < length; i++ {
+            int c = (int)CodeUnitAt(path, i)
+            bool slash = c == 47 || c == 92
+            // Skips a drive ("C:") and the root, which cannot be made.
+            if slash && Length(part) > 0 && !QuaxelShot.EndsWith(part, ":") { MakeFolder(part) }
+            part = part + (string)char(c)
+        }
+        if Length(part) == 0 { return true }
+        return MakeFolder(part)
+    }
+
     // Makes one folder, whose parent must exist. True when it is there
     // afterward, whether made now or before.
     bool MakeFolder(string path)
@@ -155,6 +224,26 @@ QuaxelFiles
     }
 }
 T{
+    ListFindsFilesByExtensionInNameOrder()
+    {
+        T.IsTrue(QuaxelFiles.MakeFolders(".duck/list-test"))
+        string [] names = {"b.qshot", "A.qshot", "c.qshotx", "notes.txt"}
+        for fileName : names {
+            file out
+            T.IsTrue(out.Create(".duck/list-test/" + fileName))
+            out.Close()
+        }
+        string [] found = QuaxelFiles.List(".duck/list-test", ".qshot")
+        T.AreEqual(found.Len, 2)
+        T.AreEqual(found[0], ".duck/list-test/A.qshot")
+        T.AreEqual(found[1], ".duck/list-test/b.qshot")
+        string [] none = QuaxelFiles.List(".duck/no-such-folder", ".qshot")
+        T.AreEqual(none.Len, 0)
+        for fileName : names { QuaxelFiles.Remove(".duck/list-test/" + fileName) }
+        T.AreEqual(QuaxelProcess.Quote("a b"), "\"a b\"")
+        T.AreEqual(QuaxelProcess.Quote("--live"), "--live")
+    }
+
     TextRoundTripsThroughUtf8()
     {
         uint8 [] bytes
@@ -181,5 +270,44 @@ T{
         T.IsFalse(QuaxelFiles.Exists(path))
         uint8 [] none
         T.IsFalse(QuaxelFiles.ReadBytes(path, none))
+    }
+}
+
+QuaxelProcess
+#{
+    // Ends the program now with an exit code for the shell: 0 success, anything
+    // else failure. Open files should be closed first. Does nothing on the web.
+    Exit(int code) { QuaxelFileNative.Exit(code) }
+
+    // Runs a command line through the shell, waiting for it, and gives its exit
+    // code (-1 where processes cannot be started). Its output shares this console.
+    int Run(string command)
+    {
+        // Our own pending output goes first, so the console reads in order.
+        Print(null)
+        // cmd.exe drops the first and last quote of a line that starts with one,
+        // so the whole line goes in one more pair.
+        return QuaxelFileNative.RunCommand("\"" + command + "\"")
+    }
+
+    // The full path of the running program, or "" where there is none.
+    string ExecutablePath()
+    {
+        uint8 [2080] buffer
+        int length = QuaxelFileNative.ModuleFileName(null, &buffer[0], 1040)
+        string path = ""
+        for i : 0; i < length; i++ { path = path + (string)char((int)buffer[i * 2] | ((int)buffer[i * 2 + 1] << 8)) }
+        return path
+    }
+
+    // One command-line argument, quoted when it has a space or is empty.
+    string Quote(string argument)
+    {
+        bool plain = Length(argument) > 0
+        for i : (long)0; i < Length(argument); i++ {
+            int c = (int)CodeUnitAt(argument, i)
+            if c == 32 || c == 9 || c == 34 { plain = false }
+        }
+        return plain ? argument | "\"" + argument + "\""
     }
 }

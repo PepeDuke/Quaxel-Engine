@@ -35,6 +35,9 @@ QuaxelEngine
     {
         QuaxelWorld world()
         QuaxelUi ui()
+        // Read first: its setup lines (start place, seed) shape the world Prepare builds.
+        QuaxelShotDirector shot
+        if !shot.Load(game) { return false }
         bool success = game.Prepare(world)
         if !success {
             Print("Failed to prepare the initial world")
@@ -45,14 +48,18 @@ QuaxelEngine
             ui.Content = game.BuildUi()
             game.ConfigureUi(ui)
             if QuaxelPlatform.SupportsWindowing() {
-                success = RunWindowed(game, world, ui)
+                success = RunWindowed(game, world, ui, shot)
             } else {
-                RunHeadless(game, world, ui)
+                RunHeadless(game, world, ui, shot)
             }
         }
         world.Release()
         game.Stopped()
-        return success
+        if success && shot.Active && !shot.Finished {
+            Print("Shot stopped before its end")
+            success = false
+        }
+        return success && !shot.Failed
     }
 
     // Hands the game each frame call the last AdvanceAnimations reached, in order.
@@ -90,14 +97,18 @@ QuaxelEngine
         world.EndStep()
     }
 
-    -RunHeadless(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui)
+    -RunHeadless(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelShotDirector& shot)
     {
         QuaxelInputState input
         QuaxelSession session()
         session.Begin()
         int total = game.HeadlessSteps()
+        // A shot runs to its end, up to ten minutes of game time.
+        if shot.Active { total = (int)(600.0 / Quaxel.FixedDeltaSeconds()) }
         while session.Running && session.Frame < total {
+            if shot.Active && !shot.Running() { break }
             SampleInput(input)
+            shot.Step(game, world, input, game.WindowWidth(), game.WindowHeight())
             Step(game, world, input)
             int16 [1600] audio
             world.MixAudio(audio)
@@ -107,7 +118,7 @@ QuaxelEngine
         session.Stop()
     }
 
-    -bool RunWindowed(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui)
+    -bool RunWindowed(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelShotDirector& shot)
     {
         QuaxelCaptureConfig capture = game.CaptureConfig()
         // A game that restarted left its window open for this run.
@@ -125,8 +136,8 @@ QuaxelEngine
         bool success = QuaxelRenderer.Start()
         if !success { Print("Failed to start the renderer") }
         if success {
-            if capture.Enabled { success = QuaxelCaptureRunner.Run(game, world, ui, capture) }
-            else { success = RunLoop(game, world, ui) }
+            if capture.Enabled { success = QuaxelCaptureRunner.Run(game, world, ui, capture, shot) }
+            else { success = RunLoop(game, world, ui, shot) }
         }
         // The renderer stops either way: its storage belongs to this world.
         QuaxelRenderer.Stop()
@@ -142,7 +153,7 @@ QuaxelEngine
         }
     }
 
-    -bool RunLoop(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui)
+    -bool RunLoop(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelShotDirector& shot)
     {
         long frequency = 0
         long now = 0
@@ -171,7 +182,13 @@ QuaxelEngine
         int16 [1600] audio
         bool minimized = false
         bool restored = false
+        QuaxelCaptureConfig recCfg = game.CaptureConfig()
+        QuaxelInputRecorder recorder
+        bool recording = Length(recCfg.RecordInputsPath) > 0
+        bool recorderOpened = false
         QuaxelInputState input
+        // The keys as sampled this frame; a shot adds its own on top each step.
+        QuaxelInputState sampled
         while QuaxelPlatform.PumpWindow(minimized) {
             int width = 0
             int height = 0
@@ -196,9 +213,24 @@ QuaxelEngine
             restored = false
 
             QuaxelCpuProfile.Mark(QuaxelCpuProfile.InputAndFixedStepScheduling)
-            SampleInput(input)
+            if recording && !recorderOpened {
+                recorderOpened = recorder.Open(recCfg.RecordInputsPath, width, height)
+                if !recorderOpened {
+                    Print("Failed to open input recording file")
+                    recording = false
+                }
+            }
+            SampleInput(sampled)
             int steps = stepper.Advance(now, MaxStepsPerFrame())
             for i : 0; i < steps; i++ {
+                input = sampled
+                shot.Step(game, world, input, width, height)
+                if recording && recorderOpened {
+                    int rmx = 0
+                    int rmy = 0
+                    QuaxelPlatform.GetMousePosition(rmx, rmy)
+                    recorder.WriteStep(input, rmx, rmy, QuaxelPlatform.IsMouseButtonDown(), QuaxelPlatform.IsRightMouseButtonDown(), QuaxelPlatform.PeekWheelNotches())
+                }
                 Step(game, world, input)
                 QuaxelCpuProfile.Mark(QuaxelCpuProfile.Audio)
                 if threaded {
@@ -226,6 +258,7 @@ QuaxelEngine
             int mouseX = 0
             int mouseY = 0
             QuaxelPlatform.GetMousePosition(mouseX, mouseY)
+            shot.ShowCursor(ui)
             ui.Layout(width, height, mouseX, mouseY, QuaxelPlatform.IsMouseButtonDown())
 
             if RedrawFailed || !Render(world, ui, width, height) {
@@ -236,6 +269,13 @@ QuaxelEngine
             QuaxelCpuProfile.Mark(QuaxelCpuProfile.WindowPumpAndFrameHousekeeping)
             // After the frame, so the game can show that it is loading.
             if game.Restarting() { break }
+            // A scripted run ends with its script, as a capture does.
+            if shot.Active && !shot.Running() { break }
+        }
+        if recording && recorderOpened {
+            Print("Recorded input steps")
+            Print(recorder.Count())
+            recorder.Close()
         }
         // The thread lets go of the device before it is closed.
         QuaxelAudioThread.Stop()

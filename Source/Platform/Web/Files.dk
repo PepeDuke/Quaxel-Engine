@@ -7,4 +7,15 @@ QuaxelFileNative
 
     void* Open(string path, string mode) { return fopen((name)path, (name)mode) }
     int MakeFolder(string path) { return mkdir((name)path, 511) }
+    // A page has no process to end; the run simply stops.
+    Exit(int code) {}
+    // Nor processes to start or folders to list.
+    int RunCommand(string command) { return -1 }
+    long FindFirst(string pattern, void* entry) { return -1 }
+    int FindNext(long handle, void* entry) { return -1 }
+    int FindClose(long handle) { return 0 }
+    int ModuleFileName(void* module, void* buffer, int size) { return 0 }
+    #int FindEntryBytes = 560
+    #int FindNameOffset = 40
+    #int FindFolderBit = 16
 }

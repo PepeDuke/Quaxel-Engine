@@ -89,9 +89,12 @@ int mortonCell(ivec3 p) {
 int brickOf(ivec3 c) { ivec3 b = c >> 3; return b.x + 8 * (b.y + 8 * b.z); }
 
 // Writes the color only. EffectBricks.comp rebuilds the occupancy bits.
+// Particles stamp in parallel, one workgroup each, so two can hit one cell in
+// any order. The larger packed color wins either way, which keeps every frame
+// the same from run to run (a plain write would let the GPU's order decide).
 void putVoxel(ivec3 c, int rgb) {
     if (!inGrid(c)) return;
-    words[pc.base + BRICKS + brickOf(c) * BRICK + MASK_WORDS + mortonCell(c & 7)] = (rgb & 0xFFFFFF) + 1;
+    atomicMax(words[pc.base + BRICKS + brickOf(c) * BRICK + MASK_WORDS + mortonCell(c & 7)], (rgb & 0xFFFFFF) + 1);
 }
 
 vec3 rgbOf(int c) { return vec3((c >> 16) & 255, (c >> 8) & 255, c & 255); }

@@ -1,0 +1,132 @@
+// Deterministic per-step binary input log (.qrec) for recording live play
+// and replaying it cleanly during offline 1080p/4K capture.
+QuaxelInputRecorder
+{
+    -file Out
+    -int StepsRecorded
+
+    bool Open(string path, int width, int height)
+    {
+        if Length(path) == 0 || !Out.Create(path) { return false }
+        int [4] header = {0x43455251, 1, width, height} // "QREC", v1
+        if Out.Write(&header[0], 16) != 16 {
+            Out.Close()
+            return false
+        }
+        StepsRecorded = 0
+        return true
+    }
+
+    bool WriteStep(QuaxelInputState& input, int mouseX, int mouseY, bool leftDown, bool rightDown, int wheel)
+    {
+        if !Out.IsOpen { return false }
+        uint [12] rec
+        for k : 0; k < 256; k++ {
+            if input.Down[k] { rec[k >> 5] |= (uint)1 << (uint)(k & 31) }
+        }
+        rec[8] = (uint)mouseX
+        rec[9] = (uint)mouseY
+        int buttons = (leftDown ? 1 | 0) | (rightDown ? 2 | 0)
+        rec[10] = (uint)buttons
+        rec[11] = (uint)wheel
+        if Out.Write(&rec[0], 48) != 48 { return false }
+        StepsRecorded++
+        return true
+    }
+
+    int Count() { return StepsRecorded }
+
+    Close()
+    {
+        if Out.IsOpen { Out.Close() }
+    }
+}
+
+QuaxelInputReplayer
+{
+    -file In
+    -int SrcWidth = 1
+    -int SrcHeight = 1
+    -bool Active
+
+    bool Open(string path)
+    {
+        if Length(path) == 0 || !In.Open(path) { return false }
+        int [4] header
+        if In.Read(&header[0], 16) != 16 || header[0] != 0x43455251 || header[1] != 1 {
+            In.Close()
+            return false
+        }
+        SrcWidth = header[2] > 0 ? header[2] | 1
+        SrcHeight = header[3] > 0 ? header[3] | 1
+        Active = true
+        return true
+    }
+
+    bool IsActive() { return Active }
+
+    // Reads the next fixed step into input + scaled mouse coordinates. Returns false at EOF.
+    bool ReadStep(int targetWidth, int targetHeight, QuaxelInputState& input, int& mouseX, int& mouseY, bool& leftDown, bool& rightDown, int& wheel)
+    {
+        if !Active || !In.IsOpen { return false }
+        uint [12] rec
+        if In.Read(&rec[0], 48) != 48 {
+            Close()
+            return false
+        }
+        input.Clear()
+        for k : 0; k < 256; k++ {
+            input.Down[k] = ((rec[k >> 5] >> (uint)(k & 31)) & (uint)1) != (uint)0
+        }
+        int sx = (int)rec[8]
+        int sy = (int)rec[9]
+        mouseX = (int)((long)sx * targetWidth / SrcWidth)
+        mouseY = (int)((long)sy * targetHeight / SrcHeight)
+        int buttons = (int)rec[10]
+        leftDown = (buttons & 1) != 0
+        rightDown = (buttons & 2) != 0
+        wheel = (int)rec[11]
+        return true
+    }
+
+    Close()
+    {
+        Active = false
+        if In.IsOpen { In.Close() }
+    }
+}
+T{
+    InputRecorderRoundTripsKeysMouseAndScaling()
+    {
+        string path = ".duck/input-log-test.qrec"
+        QuaxelInputRecorder rec
+        T.IsTrue(rec.Open(path, 960, 540))
+        QuaxelInputState state
+        state.SetDown(QuaxelKey.W, true)
+        state.SetDown(QuaxelKey.D, true)
+        T.IsTrue(rec.WriteStep(state, 480, 270, true, false, -2))
+        T.AreEqual(rec.Count(), 1)
+        rec.Close()
+
+        QuaxelInputReplayer rep
+        T.IsTrue(rep.Open(path))
+        QuaxelInputState loaded
+        int mx = 0
+        int my = 0
+        bool lbtn = false
+        bool rbtn = false
+        int wh = 0
+        T.IsTrue(rep.ReadStep(1920, 1080, loaded, mx, my, lbtn, rbtn, wh))
+        T.IsTrue(loaded.IsDown(QuaxelKey.W))
+        T.IsTrue(loaded.IsDown(QuaxelKey.D))
+        T.IsFalse(loaded.IsDown(QuaxelKey.A))
+        T.AreEqual(mx, 960)
+        T.AreEqual(my, 540)
+        T.IsTrue(lbtn)
+        T.IsFalse(rbtn)
+        T.AreEqual(wh, -2)
+        T.IsFalse(rep.ReadStep(1920, 1080, loaded, mx, my, lbtn, rbtn, wh))
+        rep.Close()
+        T.IsTrue(QuaxelFiles.Remove(path))
+    }
+}

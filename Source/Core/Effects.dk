@@ -342,6 +342,18 @@ QuaxelWorld
     // Indexes into EffectColliders near the effect being baked.
     -int [] EffectNear
     -int NextEffectId
+    // Set by ReseedEffects: effect patterns are counted from here, mixed with the seed.
+    -int EffectSeedFrom
+    -uint EffectSeedBase
+
+    // Makes the effects started from now on take their particle patterns from
+    // seed, counted afresh, whatever played before. A scripted scene calls this
+    // so its blood and sparks look the same however earlier scenes went.
+    ReseedEffects(uint seed)
+    {
+        EffectSeedBase = seed
+        EffectSeedFrom = NextEffectId
+    }
 
     // Starts an effect at a world position. Direction aims the particles: up for
     // fire, the hit direction for blood. Returns an ID for the other effect
@@ -378,7 +390,8 @@ QuaxelWorld
         Effects[slot].Origin = origin
         Effects[slot].Direction = direction
         Effects[slot].Ignore = ignoreNode
-        Effects[slot].Seed = (int)QuaxelEffectMath.Hash((uint)NextEffectId * (uint)2654435761)
+        // With no reseed this is the effect's ID, as it always was.
+        Effects[slot].Seed = (int)QuaxelEffectMath.Hash((uint)(NextEffectId - EffectSeedFrom) * (uint)2654435761 ^ EffectSeedBase)
         Effects[slot].Step = 0
         Effects[slot].Simulated = 0
         Effects[slot].Fresh = true

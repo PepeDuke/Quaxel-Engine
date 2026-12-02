@@ -1,0 +1,778 @@
+// Movie scripts (.qshot): plain text files that direct a recording. Each line is
+// one command, split into words on spaces; "quoted text" is one word and # starts
+// a comment. The engine runs the generic commands (wait, mouse, click, hold,
+// press, walk) and hands everything else to the game through the QuaxelGameInstance
+// hooks below, so a game decides what "spawn", "drake" or "ui inventory" mean.
+
+// The words of one script line, as handed to the game's hooks.
+QuaxelShotArgs
+{
+    string [] Words
+    // Line number in the script file, for error messages.
+    int Line
+    // Set by Fail. A non-empty error stops the shot and is printed with the line.
+    string Error = ""
+
+    int Count() { return (int)Words.Len }
+
+    string Word(int i)
+    {
+        if i < 0 || i >= Words.Len { return "" }
+        return Words[i]
+    }
+
+    // Case-insensitive comparison of one word.
+    bool Is(int i, string word) { return QuaxelShot.Lower(Word(i)) == QuaxelShot.Lower(word) }
+
+    // The index of a keyword at or after from, or -1.
+    int Find(string word, int from)
+    {
+        for i : from; i < Count(); i++ {
+            if Is(i, word) { return i }
+        }
+        return -1
+    }
+
+    bool Number(int i, float& value) { return QuaxelShot.ParseFloat(Word(i), value) }
+
+    bool Int(int i, int& value)
+    {
+        float f = 0.0
+        if !QuaxelShot.ParseFloat(Word(i), f) { return false }
+        value = (int)(f + 0.5)
+        return true
+    }
+
+    // The words from..to-1 joined with spaces, for names of several words.
+    string Join(int from, int to)
+    {
+        string out = ""
+        int last = Math.Min(to, Count())
+        for i : from; i < last; i++ {
+            out = i == from ? Words[i] | out + " " + Words[i]
+        }
+        return out
+    }
+
+    // Copies words from..to-1 into another args, keeping the line number.
+    Slice(int from, int to, QuaxelShotArgs& into)
+    {
+        into.Words.Clear()
+        into.Line = Line
+        into.Error = ""
+        int last = Math.Min(to, Count())
+        for i : from; i < last; i++ { into.Words += Words[i] }
+    }
+
+    bool Fail(string message)
+    {
+        Error = message
+        return false
+    }
+}
+
+// Where a script target is. A world target is put on screen with
+// ShotWorldToScreen; a screen target (a HUD button, an item label) is used as is.
+// Screen coordinates are window pixels, origin top left.
+QuaxelShotTarget
+{
+    bool HasScreen
+    int X
+    int Y
+    bool HasWorld
+    vec3 World
+
+    SetScreen(int x, int y)
+    {
+        HasScreen = true
+        X = x
+        Y = y
+    }
+
+    SetWorld(vec3 point)
+    {
+        HasWorld = true
+        World = point
+    }
+}
+
+// A parsed script: every line's words, kept flat.
+QuaxelShotScript
+{
+    string Path = ""
+    -string [] Words
+    -int [] Starts
+    -int [] Ends
+    -int [] Numbers
+
+    int Count() { return (int)Starts.Len }
+
+    // Line number in the file of command index.
+    int LineOf(int index) { return Numbers[index] }
+
+    Fill(int index, QuaxelShotArgs& args)
+    {
+        args.Words.Clear()
+        args.Error = ""
+        args.Line = Numbers[index]
+        for i : Starts[index]; i < Ends[index]; i++ { args.Words += Words[i] }
+    }
+
+    // Marks a command as used up (setup lines run before the world exists).
+    Remove(int index)
+    {
+        Starts -= [index]
+        Ends -= [index]
+        Numbers -= [index]
+    }
+
+    bool Load(string path)
+    {
+        file source
+        if !source.Open(path) {
+            Print("Shot script not found")
+            Print(path)
+            return false
+        }
+        Path = path
+        return Parse(source.ReadText())
+    }
+
+    // Splits text into commands. False, after printing why, on an unclosed quote.
+    bool Parse(string text)
+    {
+        Words.Clear()
+        Starts.Clear()
+        Ends.Clear()
+        Numbers.Clear()
+        long length = Length(text)
+        long i = 0
+        int line = 1
+        while i < length {
+            int start = (int)Words.Len
+            bool comment = false
+            // One line, word by word.
+            while i < length {
+                int c = (int)CodeUnitAt(text, i)
+                if c == 10 { break }
+                if c == 32 || c == 9 || c == 13 || comment {
+                    i++
+                    continue
+                }
+                if c == 35 {
+                    comment = true
+                    i++
+                    continue
+                }
+                string word = ""
+                if c == 34 {
+                    i++
+                    bool closed = false
+                    while i < length {
+                        int q = (int)CodeUnitAt(text, i)
+                        if q == 34 {
+                            closed = true
+                            i++
+                            break
+                        }
+                        if q == 10 { break }
+                        word = word + (string)char(q)
+                        i++
+                    }
+                    if !closed {
+                        Print(QuaxelShot.Where(Path, line) + "unclosed quote")
+                        return false
+                    }
+                } else {
+                    while i < length {
+                        int w = (int)CodeUnitAt(text, i)
+                        if w == 32 || w == 9 || w == 13 || w == 10 { break }
+                        word = word + (string)char(w)
+                        i++
+                    }
+                }
+                Words += word
+            }
+            if (int)Words.Len > start {
+                Starts += start
+                Ends += (int)Words.Len
+                Numbers += line
+            }
+            // Past the newline.
+            i++
+            line++
+        }
+        return true
+    }
+}
+
+// Capture settings a script carries, so one file describes the whole shot:
+//   output Renders/ducks.mp4      renders offline to this file instead of playing live
+//   resolution 1920x1080          also 720p, 1080p, 1440p, 4k
+//   fps 60                        60 or 30
+//   audio on                      the output's name with .wav; or audio <file.wav>, audio off
+// A game applies them with ApplyTo before its own command-line flags, so flags win.
+QuaxelShotSettings
+{
+    string Output = ""
+    int Width
+    int Height
+    int Fps
+    // "", "on", "off" or a .wav path.
+    string Audio = ""
+
+    // Takes one settings line. False when the line is something else; a bad
+    // value sets args.Error and still counts as taken.
+    bool Take(QuaxelShotArgs& args)
+    {
+        if args.Is(0, "output") {
+            if args.Count() != 2 { args.Fail("expected output <file.mp4>") }
+            else { Output = args.Word(1) }
+            return true
+        }
+        if args.Is(0, "resolution") {
+            int w = 0
+            int h = 0
+            if args.Count() != 2 || !QuaxelShot.ParseSize(args.Word(1), w, h) { args.Fail("expected resolution <width>x<height>, 720p, 1080p, 1440p or 4k") }
+            else {
+                Width = w
+                Height = h
+            }
+            return true
+        }
+        if args.Is(0, "fps") {
+            int fps = 0
+            if args.Count() != 2 || !args.Int(1, fps) || (fps != 30 && fps != 60) { args.Fail("expected fps 30 or fps 60") }
+            else { Fps = fps }
+            return true
+        }
+        if args.Is(0, "audio") {
+            if args.Count() != 2 { args.Fail("expected audio on, audio off or audio <file.wav>") }
+            else { Audio = args.Is(1, "on") || args.Is(1, "off") ? QuaxelShot.Lower(args.Word(1)) | args.Word(1) }
+            return true
+        }
+        return false
+    }
+
+    // Reads only the settings lines of a script. False, after printing why, when
+    // the file is missing, broken or has a bad setting.
+    bool Read(string path)
+    {
+        QuaxelShotScript script
+        if !script.Load(path) { return false }
+        QuaxelShotArgs args
+        bool ok = true
+        for i : 0; i < script.Count(); i++ {
+            script.Fill(i, args)
+            if Take(args) && Length(args.Error) > 0 {
+                Print(QuaxelShot.Where(path, args.Line) + args.Error)
+                ok = false
+            }
+        }
+        return ok
+    }
+
+    // The .wav the audio goes to, or "" for none.
+    string AudioPath()
+    {
+        if Audio == "off" || Length(Audio) == 0 { return "" }
+        if Audio == "on" { return Length(Output) > 0 ? QuaxelShot.ChangeExtension(Output, ".wav") | "" }
+        return Audio
+    }
+
+    // Puts the settings the script gave into a capture config. An output turns capture on.
+    ApplyTo(QuaxelCaptureConfig& config)
+    {
+        if Length(Output) > 0 {
+            config.Enabled = true
+            config.VideoPath = Output
+        }
+        if Width > 0 {
+            config.Width = Width
+            config.Height = Height
+        }
+        if Fps > 0 { config.Fps = Fps }
+        if Length(Audio) > 0 { config.AudioPath = AudioPath() }
+    }
+}
+
+// What a word list is, for QuaxelGameInstance.ShotValidate.
+QuaxelShotPart : int
+#@{
+    Command,
+    Target,
+    Condition
+}
+
+// Shot traces: one line per step, "<step> <part>=<value> ...", so two runs of
+// one script can be compared to show whether, and where, they drift apart.
+QuaxelShotTrace
+#{
+    // Mixes a value into a running hash (FNV-1a style).
+    uint Mix(uint hash, int value)
+    {
+        uint v = (uint)(value & 2147483647)
+        if value < 0 { v = v ^ (uint)0x80000000 }
+        return (hash ^ v) * (uint)16777619
+    }
+
+    #uint Start = 2166136261
+
+    // A position at 1/65536 of a world unit, mixed in: fine enough to catch float drift.
+    uint MixPoint(uint hash, vec3 point)
+    {
+        uint h = Mix(hash, (int)Math.Clamp(point.X * 65536.0, -2000000000.0, 2000000000.0))
+        h = Mix(h, (int)Math.Clamp(point.Y * 65536.0, -2000000000.0, 2000000000.0))
+        return Mix(h, (int)Math.Clamp(point.Z * 65536.0, -2000000000.0, 2000000000.0))
+    }
+
+    // A hash as text for a fingerprint.
+    string Text(uint hash) { return QuaxelUi.FormatInt((int)(hash & (uint)2147483647)) }
+
+    // Splits text into lines, dropping a trailing \r.
+    string [] Lines(string text)
+    {
+        string [] lines
+        string line = ""
+        long length = Length(text)
+        for i : (long)0; i < length; i++ {
+            int c = (int)CodeUnitAt(text, i)
+            if c == 10 {
+                lines += line
+                line = ""
+            } else if c != 13 {
+                line = line + (string)char(c)
+            }
+        }
+        if Length(line) > 0 { lines += line }
+        return lines
+    }
+
+    // The words of one trace line that differ from the other's, as "name: a -> b".
+    string Differences(string first, string second)
+    {
+        string [] a = Words(first)
+        string [] b = Words(second)
+        string out = ""
+        long count = Math.Max(a.Len, b.Len)
+        for i : (long)0; i < count; i++ {
+            string x = i < a.Len ? a[i] | "(none)"
+            string y = i < b.Len ? b[i] | "(none)"
+            if x != y { out = Length(out) == 0 ? x + " -> " + y | out + ", " + x + " -> " + y }
+        }
+        return out
+    }
+
+    -string [] Words(string line)
+    {
+        string [] words
+        string word = ""
+        for i : (long)0; i < Length(line); i++ {
+            int c = (int)CodeUnitAt(line, i)
+            if c == 32 {
+                if Length(word) > 0 { words += word }
+                word = ""
+            } else {
+                word = word + (string)char(c)
+            }
+        }
+        if Length(word) > 0 { words += word }
+        return words
+    }
+
+    // Compares two traces and prints the result. True when they match step for step.
+    bool Compare(string firstPath, string secondPath)
+    {
+        file a
+        file b
+        if !a.Open(firstPath) || !b.Open(secondPath) {
+            Print("A shot trace is missing; did both runs start?")
+            return false
+        }
+        string [] first = Lines(a.ReadText())
+        string [] second = Lines(b.ReadText())
+        long count = Math.Min(first.Len, second.Len)
+        for i : (long)0; i < count; i++ {
+            if first[i] == second[i] { continue }
+            Print("Not repeatable: the runs differ from step " + QuaxelUi.FormatInt((int)i) + " of " + QuaxelUi.FormatInt((int)Math.Max(first.Len, second.Len)))
+            Print("  " + Differences(first[i], second[i]))
+            Print("  run 1: " + first[i])
+            Print("  run 2: " + second[i])
+            return false
+        }
+        if first.Len != second.Len {
+            Print("Not repeatable: run 1 took " + QuaxelUi.FormatInt((int)first.Len) + " steps and run 2 took " + QuaxelUi.FormatInt((int)second.Len))
+            return false
+        }
+        Print("Repeatable: both runs matched for all " + QuaxelUi.FormatInt((int)count) + " steps")
+        return true
+    }
+}
+
+QuaxelShot
+#{
+    // Reads "1920x1080" or a name: 720p, 1080p, 1440p, 4k.
+    bool ParseSize(string text, int& width, int& height)
+    {
+        string word = Lower(text)
+        if word == "720p" {
+            width = 1280
+            height = 720
+            return true
+        }
+        if word == "1080p" {
+            width = 1920
+            height = 1080
+            return true
+        }
+        if word == "1440p" {
+            width = 2560
+            height = 1440
+            return true
+        }
+        if word == "4k" || word == "2160p" {
+            width = 3840
+            height = 2160
+            return true
+        }
+        string first = ""
+        string second = ""
+        bool split = false
+        for i : (long)0; i < Length(word); i++ {
+            int c = (int)CodeUnitAt(word, i)
+            if c == 120 && !split { split = true }
+            else if split { second = second + (string)char(c) }
+            else { first = first + (string)char(c) }
+        }
+        float w = 0.0
+        float h = 0.0
+        if !split || !ParseFloat(first, w) || !ParseFloat(second, h) { return false }
+        if w < 16.0 || h < 16.0 || w > 16384.0 || h > 16384.0 { return false }
+        width = (int)w
+        height = (int)h
+        return true
+    }
+
+    // The path with its extension (after the last dot of the file name) replaced.
+    string ChangeExtension(string path, string extension)
+    {
+        long dot = -1
+        for i : (long)0; i < Length(path); i++ {
+            int c = (int)CodeUnitAt(path, i)
+            if c == 46 { dot = i }
+            if c == 47 || c == 92 { dot = -1 }
+        }
+        if dot < 0 { return path + extension }
+        return DropTail(path, Length(path) - dot) + extension
+    }
+
+    // The folder part of a path, or "" for a bare file name.
+    string FolderOf(string path)
+    {
+        long slash = -1
+        for i : (long)0; i < Length(path); i++ {
+            int c = (int)CodeUnitAt(path, i)
+            if c == 47 || c == 92 { slash = i }
+        }
+        if slash <= 0 { return "" }
+        return DropTail(path, Length(path) - slash)
+    }
+
+    string Lower(string text)
+    {
+        string out = ""
+        long length = Length(text)
+        for i : (long)0; i < length; i++ {
+            int c = (int)CodeUnitAt(text, i)
+            if c >= 65 && c <= 90 { c += 32 }
+            out = out + (string)char(c)
+        }
+        return out
+    }
+
+    // "file.qshot:12: " for error messages.
+    string Where(string path, int line) { return path + ":" + QuaxelUi.FormatInt(line) + ": " }
+
+    // Reads "12", "-3.5" or "+0.25". A trailing % is allowed and ignored here.
+    bool ParseFloat(string text, float& value)
+    {
+        long length = Length(text)
+        if length > 0 && (int)CodeUnitAt(text, length - 1) == 37 { length-- }
+        if length == 0 { return false }
+        long i = 0
+        bool negative = false
+        int first = (int)CodeUnitAt(text, 0)
+        if first == 45 || first == 43 {
+            negative = first == 45
+            i = 1
+        }
+        double whole = 0.0
+        double scale = 0.0
+        int digits = 0
+        while i < length {
+            int c = (int)CodeUnitAt(text, i)
+            if c == 46 && scale == 0.0 {
+                scale = 1.0
+            } else if c >= 48 && c <= 57 {
+                digits++
+                if scale == 0.0 { whole = whole * 10.0 + (double)(c - 48) }
+                else {
+                    scale *= 0.1
+                    whole += (double)(c - 48) * scale
+                }
+            } else {
+                return false
+            }
+            i++
+        }
+        if digits == 0 { return false }
+        value = (float)(negative ? -whole | whole)
+        return true
+    }
+
+    bool EndsWith(string text, string tail)
+    {
+        long a = Length(text)
+        long b = Length(tail)
+        if b > a { return false }
+        for i : (long)0; i < b; i++ {
+            if CodeUnitAt(text, a - b + i) != CodeUnitAt(tail, i) { return false }
+        }
+        return true
+    }
+
+    // Drops count code units from the end.
+    string DropTail(string text, long count)
+    {
+        string out = ""
+        long keep = Length(text) - count
+        for i : (long)0; i < keep; i++ { out = out + (string)char((int)CodeUnitAt(text, i)) }
+        return out
+    }
+
+    // A duration in fixed steps: "2s", "1.5", "500ms" or "30f" (steps).
+    bool ParseSteps(string text, int& steps)
+    {
+        string word = Lower(text)
+        float amount = 0.0
+        double seconds = 0.0
+        if EndsWith(word, "ms") {
+            if !ParseFloat(DropTail(word, 2), amount) { return false }
+            seconds = (double)amount * 0.001
+        } else if EndsWith(word, "f") {
+            if !ParseFloat(DropTail(word, 1), amount) { return false }
+            steps = Math.Max(0, (int)(amount + 0.5))
+            return true
+        } else if EndsWith(word, "s") {
+            if !ParseFloat(DropTail(word, 1), amount) { return false }
+            seconds = (double)amount
+        } else {
+            if !ParseFloat(word, amount) { return false }
+            seconds = (double)amount
+        }
+        steps = Math.Max(0, (int)(seconds / Quaxel.FixedDeltaSeconds() + 0.5))
+        return true
+    }
+
+    // Key code of a key name: a letter, a digit, or space, enter, esc, shift,
+    // ctrl, alt, tab, backspace, tilde, up, down, left, right, f1..f12. -1 if unknown.
+    int KeyCode(string text)
+    {
+        string word = Lower(text)
+        if Length(word) == 1 {
+            int c = (int)CodeUnitAt(word, 0)
+            if c >= 97 && c <= 122 { return c - 32 }
+            if c >= 48 && c <= 57 { return c }
+            if c == 96 || c == 126 { return 192 }
+            return -1
+        }
+        if word == "space" { return 32 }
+        if word == "enter" || word == "return" { return 13 }
+        if word == "esc" || word == "escape" { return 27 }
+        if word == "shift" { return 16 }
+        if word == "ctrl" || word == "control" { return 17 }
+        if word == "alt" { return 18 }
+        if word == "tab" { return 9 }
+        if word == "backspace" { return 8 }
+        if word == "tilde" { return 192 }
+        if word == "left" { return 37 }
+        if word == "up" { return 38 }
+        if word == "right" { return 39 }
+        if word == "down" { return 40 }
+        // f1..f12
+        if (int)CodeUnitAt(word, 0) == 102 {
+            string digits = ""
+            for i : (long)1; i < Length(word); i++ { digits = digits + (string)char((int)CodeUnitAt(word, i)) }
+            float parsed = 0.0
+            if ParseFloat(digits, parsed) {
+                int f = (int)parsed
+                if f >= 1 && f <= 12 { return 111 + f }
+            }
+        }
+        return -1
+    }
+}
+
+QuaxelGameInstance
+{
+    // The .qshot script to direct this run, or "" for none. Read once before Prepare.
+    string ShotPath()
+    {
+        QuaxelCaptureConfig config = CaptureConfig()
+        return config.ShotPath
+    }
+
+    // A setup line such as "start marsh" or "seed 7", run when the script loads,
+    // before Prepare builds the world. Return true to take the line; it is then
+    // not run again later. Lines no hook takes here run in order during play.
+    bool ShotSetup(QuaxelShotArgs& args) { return false }
+
+    // A game command at its turn in the script, such as "spawn RoadDrake as drake".
+    // Return true when it is done, false to be called again next step.
+    // args.Fail("why") stops the shot; the default fails every command.
+    bool ShotCommand(QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        args.Fail("unknown command '" + args.Word(0) + "'")
+        return true
+    }
+
+    // Finds a target such as "drake", "drop Iron Helm" or "ui slot head" for the
+    // window size. False while it cannot be found yet (the script waits for it);
+    // args.Fail for words the game does not understand.
+    bool ShotLocate(QuaxelWorld& world, QuaxelShotArgs& args, int width, int height, QuaxelShotTarget& target)
+    {
+        return args.Fail("unknown target '" + args.Join(0, args.Count()) + "'")
+    }
+
+    // Whether a condition such as "dead drake" holds now. args.Fail for unknown words.
+    bool ShotCheck(QuaxelWorld& world, QuaxelShotArgs& args)
+    {
+        return args.Fail("unknown condition '" + args.Join(0, args.Count()) + "'")
+    }
+
+    // Puts a world point on screen, in window pixels. False when it is behind the camera.
+    bool ShotWorldToScreen(QuaxelWorld& world, vec3 point, int width, int height, int& x, int& y) { return false }
+
+    // Checks words without running them, for --check and the check before a run:
+    // a command the game handles, a target or a condition. Mirror ShotCommand,
+    // ShotLocate and ShotCheck and args.Fail with the reason; true when valid.
+    // The default knows none, so a game with shot words must override this.
+    bool ShotValidate(QuaxelShotArgs& args, QuaxelShotPart part)
+    {
+        if part == QuaxelShotPart.Command { return args.Fail("unknown command '" + args.Word(0) + "'") }
+        if part == QuaxelShotPart.Target { return args.Fail("unknown target '" + args.Join(0, args.Count()) + "'") }
+        return args.Fail("unknown condition '" + args.Join(0, args.Count()) + "'")
+    }
+
+    // A short line describing the game's state, written to the shot trace every
+    // step so two runs can be compared: "player=123 enemies=456 ...". Name the
+    // parts, so a difference says what drifted. "" writes only the director's part.
+    string ShotFingerprint(QuaxelWorld& world) { return "" }
+
+    // Moves the player toward goal for this step, as the player's own input would.
+    // Called every step while a "walk to" runs. True once within reach of goal.
+    bool ShotSteer(QuaxelWorld& world, vec3 goal, float within) { return true }
+}
+T{
+    ShotScriptSplitsWordsQuotesAndComments()
+    {
+        QuaxelShotScript script
+        T.IsTrue(script.Parse("# heading\nspawn RoadDrake as drake  # inline\n\n  mouse to drop \"Iron Helm\" over 0.5s\n"))
+        T.AreEqual(script.Count(), 2)
+        QuaxelShotArgs args
+        script.Fill(0, args)
+        T.AreEqual(args.Count(), 4)
+        T.AreEqual(args.Line, 2)
+        T.AreEqual(args.Word(3), "drake")
+        script.Fill(1, args)
+        T.AreEqual(args.Line, 4)
+        T.AreEqual(args.Word(3), "Iron Helm")
+        T.IsTrue(args.Is(0, "MOUSE"))
+        T.AreEqual(args.Find("over", 0), 4)
+        T.AreEqual(args.Join(1, 3), "to drop")
+        T.IsFalse(script.Parse("say \"open\n"))
+    }
+
+    ShotParsesNumbersDurationsAndKeys()
+    {
+        float v = 0.0
+        T.IsTrue(QuaxelShot.ParseFloat("-2.5", v))
+        T.AreEqual(v, -2.5)
+        T.IsTrue(QuaxelShot.ParseFloat("40%", v))
+        T.AreEqual(v, 40.0)
+        T.IsFalse(QuaxelShot.ParseFloat("abc", v))
+        int steps = 0
+        T.IsTrue(QuaxelShot.ParseSteps("30f", steps))
+        T.AreEqual(steps, 30)
+        T.IsTrue(QuaxelShot.ParseSteps("1s", steps))
+        T.AreEqual(steps, (int)(1.0 / Quaxel.FixedDeltaSeconds() + 0.5))
+        T.IsTrue(QuaxelShot.ParseSteps("500ms", steps))
+        T.IsFalse(QuaxelShot.ParseSteps("soon", steps))
+        T.AreEqual(QuaxelShot.KeyCode("w"), 87)
+        T.AreEqual(QuaxelShot.KeyCode("1"), 49)
+        T.AreEqual(QuaxelShot.KeyCode("Space"), 32)
+        T.AreEqual(QuaxelShot.KeyCode("F9"), 120)
+        T.AreEqual(QuaxelShot.KeyCode("nope"), -1)
+        int w = 0
+        int h = 0
+        T.IsTrue(QuaxelShot.ParseSize("1920x1080", w, h))
+        T.AreEqual(h, 1080)
+        T.IsTrue(QuaxelShot.ParseSize("4K", w, h))
+        T.AreEqual(w, 3840)
+        T.IsFalse(QuaxelShot.ParseSize("big", w, h))
+        T.AreEqual(QuaxelShot.ChangeExtension("Renders/a.b/ducks.mp4", ".wav"), "Renders/a.b/ducks.wav")
+        T.AreEqual(QuaxelShot.ChangeExtension("ducks", ".wav"), "ducks.wav")
+        T.AreEqual(QuaxelShot.FolderOf("Renders/out/ducks.mp4"), "Renders/out")
+        T.AreEqual(QuaxelShot.FolderOf("ducks.mp4"), "")
+    }
+
+    ShotTracesCompareStepByStep()
+    {
+        T.AreEqual(QuaxelShotTrace.Differences("4 line=9 enemies=12 ground=3", "4 line=9 enemies=15 ground=3"), "enemies=12 -> enemies=15")
+        T.AreNotEqual(QuaxelShotTrace.Mix(QuaxelShotTrace.Start, 5), QuaxelShotTrace.Mix(QuaxelShotTrace.Start, -5))
+        string a = ".duck/trace-a.txt"
+        string b = ".duck/trace-b.txt"
+        file one
+        T.IsTrue(one.Create(a))
+        one.Write("0 x=1\n1 x=2\n")
+        one.Close()
+        file two
+        T.IsTrue(two.Create(b))
+        // Windows line ends compare equal.
+        two.Write("0 x=1\r\n1 x=2\r\n")
+        two.Close()
+        T.IsTrue(QuaxelShotTrace.Compare(a, b))
+        T.IsTrue(two.Create(b))
+        two.Write("0 x=1\n1 x=3\n")
+        two.Close()
+        T.IsFalse(QuaxelShotTrace.Compare(a, b))
+        T.IsTrue(QuaxelFiles.Remove(a))
+        T.IsTrue(QuaxelFiles.Remove(b))
+    }
+
+    ShotSettingsReadOutputResolutionFpsAndAudio()
+    {
+        QuaxelShotScript script
+        T.IsTrue(script.Parse("output Renders/ducks.mp4\nresolution 1080p\nfps 30\naudio on\nwait 1s\n"))
+        QuaxelShotSettings settings
+        QuaxelShotArgs args
+        int taken = 0
+        for i : 0; i < script.Count(); i++ {
+            script.Fill(i, args)
+            if settings.Take(args) { taken++ }
+            T.AreEqual(args.Error, "")
+        }
+        T.AreEqual(taken, 4)
+        QuaxelCaptureConfig config
+        settings.ApplyTo(config)
+        T.IsTrue(config.Enabled)
+        T.AreEqual(config.VideoPath, "Renders/ducks.mp4")
+        T.AreEqual(config.AudioPath, "Renders/ducks.wav")
+        T.AreEqual(config.Width, 1920)
+        T.AreEqual(config.Fps, 30)
+        T.IsTrue(script.Parse("fps 24\n"))
+        script.Fill(0, args)
+        T.IsTrue(settings.Take(args))
+        T.AreNotEqual(args.Error, "")
+    }
+}

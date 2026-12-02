@@ -12,15 +12,41 @@ QuaxelPlatformBackend
     ClearRedrawHandler() {}
     bool ConsumeWindowStall() { return false }
     bool IsKeyDown(int key) { return false }
-    bool IsMouseButtonDown() { return false }
-    bool IsRightMouseButtonDown() { return false }
-    int TakeWheelNotches() { return 0 }
+    // With no real mouse, only a scripted one (QuaxelShotDirector) reports anything.
+    -bool SyntheticMouseActive
+    -int SyntheticMouseX
+    -int SyntheticMouseY
+    -bool SyntheticMouseDown
+    -bool SyntheticRightMouseDown
+    -int SyntheticWheelNotches
+
+    bool IsMouseButtonDown() { return SyntheticMouseActive && SyntheticMouseDown }
+    bool IsRightMouseButtonDown() { return SyntheticMouseActive && SyntheticRightMouseDown }
+
+    int TakeWheelNotches()
+    {
+        int n = SyntheticMouseActive ? SyntheticWheelNotches | 0
+        SyntheticWheelNotches = 0
+        return n
+    }
+
+    int PeekWheelNotches() { return SyntheticMouseActive ? SyntheticWheelNotches | 0 }
+
+    SetSyntheticMouse(bool active, int x, int y, bool leftDown, bool rightDown, int wheel)
+    {
+        SyntheticMouseActive = active
+        SyntheticMouseX = x
+        SyntheticMouseY = y
+        SyntheticMouseDown = leftDown
+        SyntheticRightMouseDown = rightDown
+        SyntheticWheelNotches = wheel
+    }
 
     bool GetMousePosition(int& x, int& y)
     {
-        x = 0
-        y = 0
-        return false
+        x = SyntheticMouseActive ? SyntheticMouseX | 0
+        y = SyntheticMouseActive ? SyntheticMouseY | 0
+        return SyntheticMouseActive
     }
 
     bool GetWindowSize(int& width, int& height)

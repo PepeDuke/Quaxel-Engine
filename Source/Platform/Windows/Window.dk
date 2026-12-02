@@ -87,6 +87,12 @@ QuaxelPlatformBackend
     -bool RightMouseDown
     // Wheel travel not yet taken, in Windows units of 120 per notch.
     -int WheelDelta
+    -bool SyntheticMouseActive
+    -int SyntheticMouseX
+    -int SyntheticMouseY
+    -bool SyntheticMouseDown
+    -bool SyntheticRightMouseDown
+    -int SyntheticWheelNotches
     -QuaxelWinKeys Keys
     -QuaxelWinRedraw Redraw
     -uint Style = 0x00CF0000 // WS_OVERLAPPEDWINDOW
@@ -103,9 +109,25 @@ QuaxelPlatformBackend
 
     bool IsKeyDown(int key) { return Keys.Down[key] }
 
-    bool IsMouseButtonDown() { return MouseDown }
+    bool IsMouseButtonDown() { return SyntheticMouseActive ? SyntheticMouseDown | MouseDown }
 
-    bool IsRightMouseButtonDown() { return RightMouseDown }
+    bool IsRightMouseButtonDown() { return SyntheticMouseActive ? SyntheticRightMouseDown | RightMouseDown }
+
+    SetSyntheticMouse(bool active, int x, int y, bool leftDown, bool rightDown, int wheel)
+    {
+        SyntheticMouseActive = active
+        SyntheticMouseX = x
+        SyntheticMouseY = y
+        SyntheticMouseDown = leftDown
+        SyntheticRightMouseDown = rightDown
+        SyntheticWheelNotches = wheel
+    }
+
+    int PeekWheelNotches()
+    {
+        if SyntheticMouseActive { return SyntheticWheelNotches }
+        return WheelDelta / 120
+    }
 
     // The signed high word of a wheel message's wParam. Decoded by hand, since a
     // cast to short traps on the negative half instead of wrapping.
@@ -118,6 +140,11 @@ QuaxelPlatformBackend
     // Whole notches turned since the last call, away from the user positive.
     int TakeWheelNotches()
     {
+        if SyntheticMouseActive {
+            int n = SyntheticWheelNotches
+            SyntheticWheelNotches = 0
+            return n
+        }
         int notches = WheelDelta / 120
         WheelDelta -= notches * 120
         return notches
@@ -125,6 +152,11 @@ QuaxelPlatformBackend
 
     bool GetMousePosition(int& x, int& y)
     {
+        if SyntheticMouseActive {
+            x = SyntheticMouseX
+            y = SyntheticMouseY
+            return true
+        }
         x = Window != null ? MouseX | 0
         y = Window != null ? MouseY | 0
         return Window != null

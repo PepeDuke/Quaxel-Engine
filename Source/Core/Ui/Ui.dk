@@ -13,6 +13,11 @@ QuaxelUi
     -bool AtlasChanged
     -int FitWidth
     -int FitHeight
+    // The scripted shot's virtual cursor, drawn over everything in window pixels.
+    -bool CursorShown
+    -int CursorX
+    -int CursorY
+    -bool CursorPressed
 
     // Scales the whole UI so at least this many UI pixels fit the window, using
     // the largest whole-number scale. Every font pixel, sprite texel and rectangle
@@ -111,6 +116,44 @@ QuaxelUi
             Canvas.Commands[i].Width *= scale
             Canvas.Commands[i].Height *= scale
             Canvas.Commands[i].Cell *= scale
+        }
+        if CursorShown { DrawCursor(scale) }
+    }
+
+    // Shows a drawn arrow cursor at a window pixel, for recordings where the
+    // mouse is virtual. Its tip is at (x, y); pressed tints it.
+    ShowCursor(bool shown, int x, int y, bool pressed)
+    {
+        CursorShown = shown
+        CursorX = x
+        CursorY = y
+        CursorPressed = pressed
+    }
+
+    // A pixel-art arrow, one texel per UI pixel so it matches the scaled UI.
+    // Row strings: 1 outline, 2 fill, anything else clear.
+    -DrawCursor(int scale)
+    {
+        string [] rows = {"1", "11", "121", "1221", "12221", "122221", "1222221", "12222221", "122222221", "1222222221", "12222211111", "1221221", "121 1221", "11  1221", "1    1221", "     1221", "      11"}
+        uint fill = CursorPressed ? (uint)0xFFFFD27A | (uint)0xFFFFFFFF
+        for r : 0; r < rows.Len; r++ {
+            long length = Length(rows[r])
+            long start = 0
+            while start < length {
+                int kind = (int)CodeUnitAt(rows[r], start)
+                long end = start + 1
+                while end < length && (int)CodeUnitAt(rows[r], end) == kind { end++ }
+                if kind == 49 || kind == 50 {
+                    QuaxelUiCommand command
+                    command.X = CursorX + (int)start * scale
+                    command.Y = CursorY + r * scale
+                    command.Width = (int)(end - start) * scale
+                    command.Height = scale
+                    command.Color = kind == 49 ? (uint)0xFF000000 | fill
+                    Canvas.Commands += command
+                }
+                start = end
+            }
         }
     }
 
