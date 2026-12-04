@@ -128,14 +128,14 @@ QuaxelShotScript
 
     bool Load(string path)
     {
-        file source
-        if !source.Open(path) {
+        string text = ""
+        if !QuaxelFiles.ReadText(path, text) {
             Print("Shot script not found")
             Print(path)
             return false
         }
         Path = path
-        return Parse(source.ReadText())
+        return Parse(text)
     }
 
     // Splits text into commands. False, after printing why, on an unclosed quote.
@@ -383,14 +383,14 @@ QuaxelShotTrace
     // Compares two traces and prints the result. True when they match step for step.
     bool Compare(string firstPath, string secondPath)
     {
-        file a
-        file b
-        if !a.Open(firstPath) || !b.Open(secondPath) {
+        string firstText = ""
+        string secondText = ""
+        if !QuaxelFiles.ReadText(firstPath, firstText) || !QuaxelFiles.ReadText(secondPath, secondText) {
             Print("A shot trace is missing; did both runs start?")
             return false
         }
-        string [] first = Lines(a.ReadText())
-        string [] second = Lines(b.ReadText())
+        string [] first = Lines(firstText)
+        string [] second = Lines(secondText)
         long count = Math.Min(first.Len, second.Len)
         for i : (long)0; i < count; i++ {
             if first[i] == second[i] { continue }

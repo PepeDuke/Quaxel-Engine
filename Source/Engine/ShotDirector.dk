@@ -56,7 +56,7 @@ QuaxelShotDirector
     // The script's capture settings (output, resolution, fps, audio).
     QuaxelShotSettings Settings
     // One fingerprint line per step, when the run asks for a trace.
-    -file Trace
+    -QuaxelFile Trace
 
     // Reads the game's script, if it names one, and runs its setup lines.
     // False, after printing why, when the script is broken.
@@ -98,7 +98,7 @@ QuaxelShotDirector
     // The state as this step begins: the script's place, the virtual mouse, and the game's own part.
     -WriteTrace(QuaxelGameInstance& game, QuaxelWorld& world)
     {
-        if !Trace.IsOpen { return }
+        if !Trace.IsOpen() { return }
         uint keys = QuaxelShotTrace.Start
         for k : 0; k < 256; k++ {
             if Keys[k] { keys = QuaxelShotTrace.Mix(keys, k) }
@@ -107,7 +107,7 @@ QuaxelShotDirector
         string line = QuaxelUi.FormatInt(TotalSteps) + " line=" + QuaxelUi.FormatInt(Index < Script.Count() ? Script.LineOf(Index) | 0) + " mouse=" + QuaxelUi.FormatInt((int)MouseX) + "," + QuaxelUi.FormatInt((int)MouseY) + "," + buttons + " keys=" + QuaxelShotTrace.Text(keys)
         string part = game.ShotFingerprint(world)
         if Length(part) > 0 { line = line + " " + part }
-        Trace.Write(line + "\n")
+        Trace.WriteText(line + "\n")
     }
 
     // Reads and checks a script without running it, for --check and the check a
@@ -199,7 +199,7 @@ QuaxelShotDirector
         LeftDown = false
         RightDown = false
         QuaxelPlatform.SetSyntheticMouse(false, 0, 0, false, false, 0)
-        if Trace.IsOpen { Trace.Close() }
+        if Trace.IsOpen() { Trace.Close() }
         if Failed { return }
         // Game time as seconds with one decimal; the text helpers only format whole numbers.
         int tenths = (int)((double)TotalSteps * Quaxel.FixedDeltaSeconds() * 10.0 + 0.5)

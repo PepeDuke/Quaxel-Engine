@@ -134,12 +134,12 @@ QuaxelMusicExport
         PutWord(header, 32, 4 | (16 << 16))
         PutWord(header, 36, 0x61746164)
         PutWord(header, 40, bytes)
-        file output
+        QuaxelFile output
         if !output.Create(path) {
             Print("Could not create " + path)
             return false
         }
-        output.Write(header)
+        output.Write(&header[0], 44)
         QuaxelWorld world()
         scene.ApplyTo(world.Music)
         world.Music.Muted = muted
@@ -162,7 +162,7 @@ QuaxelMusicExport
             }
             section = current
             world.MixAudio(block)
-            output.Write(block)
+            output.Write(&block[0], 3200)
         }
         return true
     }

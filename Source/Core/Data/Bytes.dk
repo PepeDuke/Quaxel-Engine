@@ -83,6 +83,27 @@ QuaxelFile
     long Read(void* bytes, long count) { return QuaxelStreamNative.fread(bytes, 1, count, Stream) }
     long Write(void* bytes, long count) { return QuaxelStreamNative.fwrite(bytes, 1, count, Stream) }
 
+    bool IsOpen() { return Stream != null }
+
+    // Writes Text as UTF-8. False when not all of it was written.
+    bool WriteText(string text)
+    {
+        name utf8 = (name)text
+        uint8 [4096] chunk
+        int filled = 0
+        long length = Length(utf8)
+        for i : (long)0; i < length; i++ {
+            chunk[filled] = (uint8)CodeUnitAt(utf8, i)
+            filled++
+            if filled == 4096 {
+                if Write(&chunk[0], 4096) != 4096 { return false }
+                filled = 0
+            }
+        }
+        if filled > 0 && Write(&chunk[0], filled) != (long)filled { return false }
+        return true
+    }
+
     bool Close()
     {
         if Stream == null { return true }
@@ -114,6 +135,15 @@ QuaxelFiles
             for i : 0; i < count; i++ { bytes += chunk[i] }
             count = source.Read(&chunk[0], 4096)
         }
+        return true
+    }
+
+    // The whole file as text, read as UTF-8. False when it cannot be opened.
+    bool ReadText(string path, string& text)
+    {
+        uint8 [] bytes
+        if !ReadBytes(path, bytes) { return false }
+        text = QuaxelBytes.ToText(bytes)
         return true
     }
 
