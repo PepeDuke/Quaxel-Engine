@@ -22,9 +22,12 @@ QuaxelMusicInbox
     int SettingsRevision
     float BaseTempo = 72.0
     QuaxelMusicMode Mode = QuaxelMusicMode.Major
+    QuaxelMusicEnsemble Ensemble = QuaxelMusicEnsemble.Band
+    // Where the sample banks are (QuaxelMusic.SetSampleFolder), or empty.
+    QuaxelMusicPath SampleFolder
     // See QuaxelMusicComposer.Prefer: unset instruments play as written.
-    float [14] Weights
-    bool [14] Weighted
+    float [18] Weights
+    bool [18] Weighted
     // A progression set with AddChord, which replaces the mode's own until
     // the mode changes.
     bool ChordsSet

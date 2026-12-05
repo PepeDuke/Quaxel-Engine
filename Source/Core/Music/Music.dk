@@ -71,6 +71,30 @@ QuaxelMusic
 
     QuaxelMusicMode CurrentMode() { return Inbox.Mode }
 
+    // Who plays, from the next section: the band, or the string quartet; see
+    // QuaxelMusicEnsemble.
+    SetEnsemble(QuaxelMusicEnsemble ensemble)
+    {
+        Inbox.Ensemble = ensemble
+        Inbox.SettingsRevision++
+    }
+
+    QuaxelMusicEnsemble CurrentEnsemble() { return Inbox.Ensemble }
+
+    // The folder of recorded instruments: each instrument with a sample bank
+    // there, named after it (Cello.wav, see MusicSamples.dk), plays from it,
+    // the rest stay synthesized; "" synthesizes everything. The engine loads
+    // the banks once, from the next block, so set it before Start.
+    // False, and nothing changed, for a path longer than 255 bytes.
+    bool SetSampleFolder(string folder)
+    {
+        if !Inbox.SampleFolder.Set(folder) { return false }
+        Inbox.SettingsRevision++
+        return true
+    }
+
+    string SampleFolder() { return Inbox.SampleFolder.Text() }
+
     // Forgets the progression so AddChord can build a new one. It applies from
     // the next section.
     ClearChords()

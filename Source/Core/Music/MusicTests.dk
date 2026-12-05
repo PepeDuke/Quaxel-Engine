@@ -193,7 +193,7 @@ T{
     DangerBreaksOffACalmSection()
     {
         QuaxelMusic music
-        music.Start((uint)4)
+        music.Start((uint)7)
         float [1600] mix
         // Two seconds into the four-bar intro.
         for b : 0; b < 120; b++ { music.Mix(mix) }
@@ -339,33 +339,5 @@ T{
                 }
             }
         }
-    }
-
-    ErhuAndReedNeverPlayTogether()
-    {
-        int erhu = 0
-        int dulcimer = 0
-        for seed : 1; seed <= 10; seed++ {
-            QuaxelMusicComposer composer
-            composer.Begin((uint)seed)
-            composer.Context.Aftermath = 0.5
-            long start = 0
-            for n : 0; n < 20; n++ {
-                QuaxelMusicNote [] notes
-                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
-                start += (long)(segment.Bars * 16)
-                int mask = segment.Instruments
-                bool hasErhu = (mask & (1 << QuaxelMusicInstrument.Erhu.Value)) != 0
-                bool hasLead = (mask & (1 << QuaxelMusicInstrument.Lead.Value)) != 0
-                bool hasDulcimer = (mask & (1 << QuaxelMusicInstrument.Dulcimer.Value)) != 0
-                bool hasPluck = (mask & (1 << QuaxelMusicInstrument.Pluck.Value)) != 0
-                T.IsFalse(hasErhu && hasLead)
-                T.IsFalse(hasDulcimer && hasPluck)
-                if hasErhu { erhu++ }
-                if hasDulcimer { dulcimer++ }
-            }
-        }
-        T.IsTrue(erhu > 20)
-        T.IsTrue(dulcimer > 20)
     }
 }

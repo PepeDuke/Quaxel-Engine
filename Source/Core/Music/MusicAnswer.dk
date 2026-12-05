@@ -1,0 +1,221 @@
+// Call and response between the tune and the backing. In the pause after a
+// half cadence, where the tune holds its breath on the tension, one voice of
+// the backing (now and then the erhu, else the dulcimer, the pluck or the
+// bell, whichever the section has, else now and then the bell) answers with
+// an echo of the phrase just sung: its last two or three notes in the same
+// rhythm or, where that does not fit, in quick eighths, fitted to the chord
+// there, the bell an octave up and the pluck an octave down. The erhu sings
+// only the last two, holding the second until the tune comes back: the only
+// place it plays. While the tune sings, the accompaniment makes room:
+// the bell waits, and the pluck and the dulcimer keep only their notes on the
+// beat.
+QuaxelMusicComposer
+{
+    // The voice that answers the tune this section, or -1.
+    -int Answerer = -1
+    // The answer, one entry per sixteenth note: the MIDI pitch starting there
+    // or 0, its length and velocity.
+    -int [128] EchoPitch
+    -int [128] EchoLength
+    -float [128] EchoVelocity
+    // Where the tune sounds, and where the answer does.
+    -bool [128] Sounding
+    -bool [128] EchoBusy
+
+    -int ChooseAnswerer(int mask)
+    {
+        if Carrier < 0 { return -1 }
+        // Now and then the erhu answers: a sigh of two notes, the last held
+        // and sliding, more often as grief sets in.
+        int erhu = QuaxelMusicInstrument.Erhu.Value
+        float sigh = Math.Min(0.7, 0.45 * Weight(erhu) * (1.0 + Context.Aftermath))
+        if Weight(erhu) > 0.0 && Chance01(sigh) { return erhu }
+        int bell = QuaxelMusicInstrument.Bell.Value
+        int voices = (1 << QuaxelMusicInstrument.Dulcimer.Value) | (1 << QuaxelMusicInstrument.Pluck.Value) | (1 << bell)
+        int pick = Favourite(mask & voices)
+        if pick >= 0 { return pick }
+        if Weight(bell) > 0.0 && Chance01(0.5) { return bell }
+        return -1
+    }
+
+    -ClearAnswer()
+    {
+        for s : 0; s < 128; s++ {
+            EchoPitch[s] = 0
+            Sounding[s] = false
+            EchoBusy[s] = false
+        }
+    }
+
+    // Marks where the tune sounds and writes the answer into its rests.
+    -WriteAnswer(int total, QuaxelRandom& r)
+    {
+        onsets : TuneOnsets(total)
+        for s : onsets {
+            for t : s; t < Math.Min(total, s + TuneLength[s]); t++ { Sounding[t] = true }
+        }
+        if Answerer < 0 { return }
+        int octave = Answerer == QuaxelMusicInstrument.Bell.Value ? 12 | (Answerer == QuaxelMusicInstrument.Pluck.Value ? -12 | 0)
+        for k : 0; k < onsets.Len; k++ {
+            int s = onsets[k]
+            int end = s + TuneLength[s]
+            int next = k + 1 < onsets.Len ? onsets[k + 1] | total
+            // Drawn for every note, so a returning section answers the same.
+            int wanted = 2 + r.Below(2)
+            bool sigh = Answerer == QuaxelMusicInstrument.Erhu.Value
+            if sigh { wanted = 2 }
+            // Only a pause the next phrase resolves; the silence before the
+            // next section is left empty.
+            if !TuneCadence[s] || next >= total || next - end < 4 { continue }
+            // On the eighth where the tune stops.
+            int start = end
+            if start % 2 == 1 { start++ }
+            // As many of the phrase's last notes as fit before the tune returns,
+            // in their rhythm, or else twice as fast or more, in eighths
+            // (diminution).
+            int n = Math.Min(wanted, k + 1)
+            bool quick = false
+            while n >= 2 {
+                int span = s - onsets[k - n + 1] + Math.Min(TuneLength[s], 4)
+                if start + span <= next { break }
+                n--
+            }
+            if n < 2 {
+                quick = true
+                n = Math.Min(wanted, k + 1)
+                while n >= 2 && start + 2 * n > next { n-- }
+            }
+            if n < 2 { continue }
+            int origin = onsets[k - n + 1]
+            for j : k - n + 1; j <= k; j++ {
+                int index = j - (k - n + 1)
+                int at = quick ? start + 2 * index | start + onsets[j] - origin
+                // The erhu holds its last note until the tune comes back.
+                int last = sigh ? 12 | Math.Min(Math.Max(1, TuneLength[s]), 4)
+                int length = j < k ? (quick ? 2 | onsets[j + 1] - onsets[j]) | last
+                length = Math.Max(1, Math.Min(length, next - at))
+                int chord = ChordAt(at)
+                int degree = TuneDegree[onsets[j]]
+                if !ChordHasDegree(chord, degree) { degree = NearestChordDegree(chord, degree, true) }
+                EchoPitch[at] = ScaleTone(Math.Max(0, degree)) + octave
+                EchoLength[at] = length
+                EchoVelocity[at] = j == k ? 0.5 | 0.42
+                for t : at; t < Math.Min(total, at + length); t++ { EchoBusy[t] = true }
+            }
+        }
+    }
+
+    // Whether an accompaniment note gives way: the answering voice while it
+    // answers, and under the tune the bell entirely and the pluck and the
+    // dulcimer off the beat.
+    -bool Hushed(int instrument, int step)
+    {
+        if Carrier < 0 { return false }
+        if instrument == Answerer && EchoBusy[step] { return true }
+        if !Sounding[step] { return false }
+        if instrument == QuaxelMusicInstrument.Bell.Value { return true }
+        if instrument == QuaxelMusicInstrument.Pluck.Value || instrument == QuaxelMusicInstrument.Dulcimer.Value { return step % 4 != 0 }
+        return false
+    }
+}
+T{
+    // The reed sings every tune; the erhu only answers one, in its pauses.
+    // The dulcimer and the pluck take turns.
+    ErhuOnlyAnswersTheReed()
+    {
+        int erhu = 0
+        int dulcimer = 0
+        for seed : 1; seed <= 10; seed++ {
+            QuaxelMusicComposer composer
+            composer.Begin((uint)seed)
+            composer.Context.Aftermath = 0.5
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                start += (long)(segment.Bars * 16)
+                int mask = segment.Instruments
+                bool hasErhu = (mask & (1 << QuaxelMusicInstrument.Erhu.Value)) != 0
+                bool hasLead = (mask & (1 << QuaxelMusicInstrument.Lead.Value)) != 0
+                bool hasDulcimer = (mask & (1 << QuaxelMusicInstrument.Dulcimer.Value)) != 0
+                bool hasPluck = (mask & (1 << QuaxelMusicInstrument.Pluck.Value)) != 0
+                T.IsFalse(composer.Carrier == QuaxelMusicInstrument.Erhu.Value)
+                T.IsFalse(hasDulcimer && hasPluck)
+                if hasErhu {
+                    erhu++
+                    T.IsTrue(hasLead)
+                    T.AreEqual(composer.Answerer, QuaxelMusicInstrument.Erhu.Value)
+                    for note : notes {
+                        if note.Instrument == QuaxelMusicInstrument.Erhu { T.IsTrue(composer.EchoPitch[(int)(note.Step - start) + segment.Bars * 16] > 0) }
+                    }
+                }
+                if hasDulcimer { dulcimer++ }
+            }
+        }
+        T.IsTrue(erhu > 20)
+        T.IsTrue(dulcimer > 20)
+    }
+
+    // The tune pauses only on purpose: every silence in it follows a cadence
+    // note, the tension it holds before the resolution. Each section still
+    // has its pause, and pickups lead out of some of them.
+    TheTunePausesOnlyAfterCadences()
+    {
+        int pauses = 0
+        int pickups = 0
+        int sections = 0
+        for seed : 1; seed <= 12; seed++ {
+            QuaxelMusicComposer composer
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                start += (long)(segment.Bars * 16)
+                if composer.Carrier < 0 { continue }
+                sections++
+                int total = segment.Bars * 16
+                onsets : composer.TuneOnsets(total)
+                for k : 0; k < onsets.Len; k++ {
+                    int s = onsets[k]
+                    int next = k + 1 < onsets.Len ? onsets[k + 1] | total
+                    if s + composer.TuneLength[s] >= next { continue }
+                    T.IsTrue(composer.TuneCadence[s])
+                    pauses++
+                    if next < total && !composer.TuneCadence[next] && next % (total / 4) >= total / 4 - 4 { pickups++ }
+                }
+            }
+        }
+        T.IsTrue(sections > 100)
+        T.IsTrue(pauses > sections / 2)
+        T.IsTrue(pickups > 10)
+    }
+
+    // The answer comes only in the tune's pauses, and the answering voice is
+    // part of the band that section.
+    TheBackingAnswersInTheRests()
+    {
+        int answers = 0
+        for seed : 1; seed <= 12; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(seed % 2 == 0 ? QuaxelMusicMode.Dorian | QuaxelMusicMode.Major)
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                start += (long)(segment.Bars * 16)
+                if composer.Answerer < 0 { continue }
+                T.IsTrue(composer.Carrier >= 0)
+                T.IsTrue((segment.Instruments & (1 << composer.Answerer)) != 0)
+                int total = segment.Bars * 16
+                for s : 0; s < total; s++ {
+                    if composer.EchoPitch[s] == 0 { continue }
+                    answers++
+                    for t : s; t < Math.Min(total, s + composer.EchoLength[s]); t++ { T.IsFalse(composer.Sounding[t]) }
+                }
+            }
+        }
+        T.IsTrue(answers > 30)
+    }
+}

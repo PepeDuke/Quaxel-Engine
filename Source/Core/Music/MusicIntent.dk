@@ -1,0 +1,240 @@
+// What the song is leading the listener to. Each song plans, before its first
+// note, a puzzle that its sections set up and only its climax solves:
+//
+// - The goal note. One high note, the high mediant or dominant, is the
+//   song's summit. Until its moment no tune sings it: the phrases climb to
+//   the step below and fall back, near misses the ear learns to want past.
+//   Its moment is the second or third chorus (or the chorus a big build pays
+//   off, from the second on): there it lands on a strong beat at the phrase's
+//   high point, over a chord it belongs to, held and sung out. After that
+//   the song may sing it again; nothing goes higher.
+// - The withheld cadence. Until then the chorus's idea never fully comes
+//   home: its last cadence lands on the tonic chord but sings the third or
+//   fifth on top (an imperfect cadence) and takes no leading tone. The
+//   arrival chorus closes on the tonic itself, the answer the earlier
+//   choruses only hinted at. A song does not end before its goal is reached.
+// - The rule of three. An idea heard twice is learnt; the third time it is
+//   heard (and now and then later) it is twisted: its restatement lifts a
+//   third higher, enters an eighth late, or the section's closing cadence is
+//   deceptive, the dominant falling to the submediant instead of home. The
+//   twist keeps the idea's opening, so the listener knows what is being
+//   broken. A deceptive cadence is owed a real one: no second one until a
+//   section has closed on the tonic.
+QuaxelMusicComposer
+{
+    // The song's goal note in scale degrees (see TuneHigh), the chorus it is
+    // due in, the choruses sung so far, and whether it has been reached.
+    -int GoalDegree = 9
+    -int GoalChorus = 2
+    -int ChorusesSung
+    -bool GoalReached
+    // Whether the section being written reaches the goal, and where its tune
+    // sings it, or -1.
+    -bool GoalHere
+    -int GoalStep = -1
+    // Whether the section being written holds back its closing cadence.
+    -bool Withheld
+    // How often each kind of section's idea has been sung this song, indexed
+    // by the section it belongs to (MotifSource).
+    -int [9] Heard
+    // How the section being written twists its idea: 0 not, 1 lifted, 2
+    // late, 3 a deceptive cadence; and whether a deceptive cadence still waits
+    // for a real one.
+    -int Twist
+    -bool OwedCadence
+    // The intent draws from a source of its own, seeded from Begin's seed
+    // and the song's number, so planning it changes nothing else the
+    // composer draws: the same seed writes the same sections, chords and
+    // textures as without it.
+    -uint IntentSeed
+    -uint SongsBegun
+
+    -ForgetIntent()
+    {
+        QuaxelRandom r
+        r.Begin(IntentSeed * (uint)2654435761 + SongsBegun * (uint)40503 + (uint)17)
+        SongsBegun++
+        GoalDegree = r.Unit() < 0.6 ? 9 | 11
+        GoalChorus = r.Unit() < 0.55 ? 2 | 3
+        ChorusesSung = 0
+        GoalReached = false
+        GoalHere = false
+        GoalStep = -1
+        Withheld = false
+        Twist = 0
+        OwedCadence = false
+        for i : 0; i < 9; i++ { Heard[i] = 0 }
+    }
+
+    // The submediant: the triad on the scale's sixth degree (vi or VI), where
+    // a deceptive cadence lands.
+    -int Submediant() { return 21 }
+
+    // Decides what the section does for the song's intent. Called once the
+    // tune's voice is chosen and before the tension and the harmony are
+    // planned.
+    -PlanIntent(QuaxelMusicSection section, bool open)
+    {
+        GoalHere = false
+        GoalStep = -1
+        Withheld = false
+        Twist = 0
+        if Carrier < 0 || Sparse(section) { return }
+        int source = MotifSource(section)
+        if section == QuaxelMusicSection.Chorus && !GoalReached { ChorusesSung++ }
+        // Due in the chorus, or the post-chorus or solo after it when the
+        // chorus could not land it.
+        if !GoalReached && source == QuaxelMusicSection.Chorus.Value { GoalHere = ChorusesSung >= GoalChorus || (Payoff && ChorusesSung >= 2) }
+        Withheld = !GoalReached && !GoalHere && !open && source == QuaxelMusicSection.Chorus.Value
+        Heard[source]++
+        // The arrival is its own twist.
+        if GoalHere { return }
+        QuaxelRandom r
+        r.Begin(IntentSeed * (uint)2654435761 + SongsBegun * (uint)40503 + (uint)(7919 * Heard[source] + 131 * source))
+        float roll = r.Unit()
+        if Heard[source] < 3 || (Heard[source] > 3 && roll >= 0.25) { return }
+        // The submediant must be a true triad: Dorian's is diminished.
+        bool fits = (Scale[2] - Scale[5] + 12) % 12 == 7
+        bool deceive = !open && !OwedCadence && !CustomChords && fits
+        float pick = r.Unit() * (deceive ? 1.0 | 0.7)
+        Twist = pick < 0.4 ? 1 | (pick < 0.7 ? 2 | 3)
+        if Twist == 3 { OwedCadence = true }
+    }
+
+    // After the tune: a section that closed on the tonic pays a deceptive
+    // cadence's debt, and the goal, once sung, is reached.
+    -FinishIntent(bool open)
+    {
+        if GoalHere && GoalStep >= 0 { GoalReached = true }
+        if !open && Twist != 3 { OwedCadence = false }
+    }
+
+    // The highest degree the tune may sing in this section: below the goal
+    // until it is reached, the goal after.
+    -int Ceiling() { return GoalReached ? GoalDegree | GoalDegree - 1 }
+
+    // Sings the goal note at the section's climax: on the strong beat between
+    // from and to whose chord holds it and where the line already stands
+    // highest, the later the better. The note holds half a bar; a line far
+    // below climbs to it from a third under.
+    -ReachGoal(int from, int to)
+    {
+        int best = -1
+        int bestScore = -1000
+        for s : from; s < to; s += 8 {
+            if !ChordHasDegree(ChordAt(s), GoalDegree) { continue }
+            int sounding = s
+            while sounding >= 0 && !TuneOn[sounding] { sounding-- }
+            if sounding < 0 || TuneCadence[sounding] { continue }
+            int score = 4 * TuneDegree[sounding] + s / 8
+            if score > bestScore {
+                best = s
+                bestScore = score
+            }
+        }
+        if best < 0 { return }
+        for t : best + 1; t < best + 8; t++ {
+            if TuneOn[t] && !TuneCadence[t] { TuneOn[t] = false }
+        }
+        int before = best - 1
+        while before >= 0 && !TuneOn[before] { before-- }
+        if before >= 0 && !TuneCadence[before] && GoalDegree - TuneDegree[before] > 4 { TuneDegree[before] = GoalDegree - 2 }
+        PutNote(best, 8, GoalDegree)
+        GoalStep = best
+    }
+}
+T{
+    // No tune sings the goal before its moment; there it lands on a strong
+    // beat over a chord it belongs to, and every song that reaches its
+    // second chorus with a tune gets there.
+    TheGoalNoteWaitsForItsMoment()
+    {
+        int arrivals = 0
+        int withheld = 0
+        for seed : 1; seed <= 16; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(seed % 3 == 0 ? QuaxelMusicMode.Minor | QuaxelMusicMode.Major)
+            composer.Prefer(QuaxelMusicInstrument.Erhu, 0.0)
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 30; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                int total = segment.Bars * 16
+                start += (long)total
+                if composer.Carrier < 0 { continue }
+                onsets : composer.TuneOnsets(total)
+                if composer.GoalHere && composer.GoalReached {
+                    arrivals++
+                    int s = composer.GoalStep
+                    T.AreEqual(s % 8, 0)
+                    T.AreEqual(composer.TuneDegree[s], composer.GoalDegree)
+                    T.IsTrue(composer.ChordHasDegree(composer.ChordAt(s), composer.GoalDegree))
+                    T.IsTrue(composer.TuneLength[s] >= 8)
+                    // It is the only time the section sings it.
+                    for t : onsets { T.IsTrue(t == s || composer.TuneDegree[t] < composer.GoalDegree) }
+                }
+                else if !composer.GoalReached {
+                    for t : onsets { T.IsTrue(composer.TuneDegree[t] < composer.GoalDegree) }
+                }
+                if composer.Withheld && composer.ChordAt(total - 1) == composer.Tonic() {
+                    withheld++
+                    // The chorus comes home to the tonic chord but not to the tonic.
+                    T.IsTrue(composer.Mod7(composer.TuneDegree[onsets[onsets.Len - 1]]) != 0)
+                }
+            }
+        }
+        T.IsTrue(arrivals > 10)
+        T.IsTrue(withheld > 5)
+    }
+
+    // The third hearing of an idea twists it, keeping its opening; a
+    // deceptive cadence ends on the submediant and is not followed by
+    // another before a section closes on the tonic.
+    TheThirdHearingTwists()
+    {
+        int twists = 0
+        int deceptive = 0
+        for seed : 1; seed <= 16; seed++ {
+            QuaxelMusicComposer composer
+            composer.Begin((uint)seed)
+            long start = 0
+            bool owed = false
+            for n : 0; n < 30; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                int total = segment.Bars * 16
+                start += (long)total
+                if segment.Section == QuaxelMusicSection.Intro { owed = false }
+                if composer.Twist != 0 { twists++ }
+                if composer.Twist == 3 {
+                    deceptive++
+                    T.IsFalse(owed)
+                    T.AreEqual(composer.ChordAt(total - 1), composer.Submediant())
+                    owed = true
+                }
+                else if composer.ChordAt(total - 1) == composer.Tonic() { owed = false }
+            }
+        }
+        T.IsTrue(twists > 15)
+        T.IsTrue(deceptive > 3)
+    }
+
+    // A late entry moves every note by the delay and still ends on time.
+    IdeasCanEnterLate()
+    {
+        QuaxelMusicMotif m
+        m.Span = 16
+        m.Add(0, 4)
+        m.Add(4, 4)
+        m.Add(8, 8)
+        m.Interval[1] = 1
+        m.Interval[2] = 2
+        QuaxelMusicMotif late = QuaxelMusicMotif.Delay(m, 2)
+        T.AreEqual(late.Count, 3)
+        T.AreEqual(late.Offset[0], 2)
+        T.AreEqual(late.Offset[2], 10)
+        T.AreEqual(late.Offset[2] + late.Length[2], 16)
+        T.AreEqual(late.Interval[2], 2)
+    }
+}

@@ -21,6 +21,11 @@ QuaxelMusicEngine
     // 10000 frames is a sixteenth note at 72 beats a minute.
     -int FramesPerStep = 10000
     -QuaxelMusicVoice [] Voices
+    // A recorded bank for each instrument that has one in SampleFolder (see
+    // MusicSamples.dk); the others are synthesized.
+    // One for each instrument once a folder has been named, else none.
+    -QuaxelMusicSampleBank [] Banks
+    -QuaxelMusicPath SampleFolder
     -QuaxelReverb Reverb
     -QuaxelMusicLimiter Limiter
     -uint VoiceSeed = (uint)0x2545F491
@@ -75,6 +80,12 @@ QuaxelMusicEngine
     {
         Composer.BaseTempo = inbox.BaseTempo
         if Composer.CurrentMode() != inbox.Mode { Composer.SetMode(inbox.Mode) }
+        Composer.SetEnsemble(inbox.Ensemble)
+        QuaxelMusicPath wanted = inbox.SampleFolder
+        if !SampleFolder.Same(wanted) {
+            SampleFolder = inbox.SampleFolder
+            LoadBanks(SampleFolder.Text())
+        }
         Composer.ClearPreferences()
         for i : 0; i < QuaxelMusicInstrument.Count; i++ {
             if inbox.Weighted[i] { Composer.Prefer((QuaxelMusicInstrument)i, inbox.Weights[i]) }
@@ -82,6 +93,26 @@ QuaxelMusicEngine
         if inbox.ChordsSet {
             Composer.ClearChords()
             for i : 0; i < inbox.ChordCount; i++ { Composer.AddChord(inbox.Roots[i], inbox.Thirds[i]) }
+        }
+    }
+
+    // Loads the bank of every instrument with one in the folder, named after
+    // it (Cello.wav), the second violin borrowing the violin's when it has
+    // none of its own. An empty folder plays everything synthesized. Done
+    // once when the game names the folder, never while notes are playing
+    // from the banks it replaces.
+    -LoadBanks(string folder)
+    {
+        for i : 0; i < Voices.Len; i++ {
+            if Voices[i].Sampled { Voices[i].Active = false }
+        }
+        while Banks.Len < QuaxelMusicInstrument.Count { Banks++ }
+        for instrument : QuaxelMusicInstrument {
+            int i = instrument.Value
+            Banks[i].Clear()
+            if folder == "" { continue }
+            if Banks[i].Load(folder + "/" + (string)instrument.Name + ".wav") { continue }
+            if instrument == QuaxelMusicInstrument.SecondViolin { Banks[i].Load(folder + "/Violin.wav") }
         }
     }
 
@@ -173,7 +204,7 @@ QuaxelMusicEngine
         for i : 0; i < Voices.Len; i++ {
             if !Voices[i].Active { continue }
             QuaxelMusicInstrument instrument = Voices[i].Instrument
-            if instrument == QuaxelMusicInstrument.Drone || instrument == QuaxelMusicInstrument.Pad || instrument == QuaxelMusicInstrument.Wind || instrument == QuaxelMusicInstrument.Lead || instrument == QuaxelMusicInstrument.Bass || instrument == QuaxelMusicInstrument.Erhu { Voices[i].Release(2400) }
+            if instrument == QuaxelMusicInstrument.Drone || instrument == QuaxelMusicInstrument.Pad || instrument == QuaxelMusicInstrument.Wind || instrument == QuaxelMusicInstrument.Lead || instrument == QuaxelMusicInstrument.Bass || instrument == QuaxelMusicInstrument.Erhu || instrument == QuaxelMusicInstrument.Violin || instrument == QuaxelMusicInstrument.SecondViolin || instrument == QuaxelMusicInstrument.Viola || instrument == QuaxelMusicInstrument.Cello { Voices[i].Release(2400) }
         }
         ComposeAhead(true)
     }
@@ -218,6 +249,8 @@ QuaxelMusicEngine
         if slot == Voices.Len { Voices++ }
         VoiceSeed = VoiceSeed * (uint)1664525 + (uint)1013904223
         Voices[slot].Start(note, FramesPerStep, VoiceSeed)
+        int bank = note.Instrument.Value
+        if bank < Banks.Len && Banks[bank].Loaded() { Voices[slot].UseSamples(Banks[bank].Begin(note.Pitch, note.Velocity)) }
     }
 
     // Adds a block of 800 stereo frames to the mix, in sample units.
@@ -237,7 +270,18 @@ QuaxelMusicEngine
             if StepFrame == 0 && Playing { BeginStep() }
             int count = Math.Min(800 - done, FramesPerStep - StepFrame)
             for i : 0; i < Voices.Len; i++ {
-                if Voices[i].Active { Voices[i].Render(music, send, done, count, (Muted & (1 << Voices[i].Instrument.Value)) != 0 ? 0.0 | 1.0) }
+                if !Voices[i].Active { continue }
+                int instrument = Voices[i].Instrument.Value
+                float audible = (Muted & (1 << instrument)) != 0 ? 0.0 | 1.0
+                if Voices[i].Sampled {
+                    // The bank plays from the voice's cursor; the voice shapes it.
+                    QuaxelMusicSampleCursor cursor = Voices[i].Playhead
+                    float [800] played
+                    Banks[instrument].Play(cursor, played, count)
+                    Voices[i].Playhead = cursor
+                    Voices[i].RenderSampled(played, music, send, done, count, audible)
+                }
+                else { Voices[i].Render(music, send, done, count, audible) }
             }
             done += count
             StepFrame += count

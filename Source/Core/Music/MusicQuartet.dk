@@ -1,0 +1,453 @@
+// The string quartet (QuaxelMusicEnsemble.StringQuartet): first violin,
+// second violin, viola and cello, writing parts of their own over the
+// section's harmony plan, its tune and its tension.
+//
+// - The first violin sings the tune. Where none sings it holds a high line
+//   of chord tones instead.
+// - The cello is the bass: the chord's root, now and then walking into the
+//   next one through a passing note on the last eighth. Most verses and
+//   bridges open on the lament: the bass walks down from the tonic to the
+//   fifth by step, the chords following it (i, v6, iv6, v in minor, the
+//   period's half cadence landing on the last), in the modes where that
+//   walk keeps to the scale (see LamentFits). The quiet sections stand on
+//   a pedal instead: the cello holds the tonic, or the fifth in one that
+//   leads on, while the chords change above it.
+// - The second violin and the viola fill in the chord, the third always
+//   among them, each moving to the nearest note of the next chord (voice
+//   leading), the second violin kept under the tune. How they move is the
+//   section's texture: a chorale of held chords, pulsing eighths, the
+//   second violin breaking the chord (low, high, middle, high) over the
+//   viola's held note, or an ostinato: the viola rocking between two chord
+//   tones in eighths, the same figure every half bar, under the second
+//   violin's held note. As the tension climbs, held notes are bowed again
+//   every half bar and the pulse doubles to sixteenths.
+// - The second violin answers the tune in its pauses (see MusicAnswer.dk).
+// - The quartet plays no big build (see WantsBigBuild); were one asked of
+//   it, it would end in a tremolo of the whole quartet into the pause.
+QuaxelMusicComposer
+{
+    -QuaxelMusicEnsemble Ensemble = QuaxelMusicEnsemble.Band
+    // The section's parts, voice by voice (first violin, second violin, viola,
+    // cello), 128 sixteenth notes each: the MIDI pitch starting there or 0,
+    // its length and its velocity.
+    -int [512] PartPitch
+    -int [512] PartLength
+    -float [512] PartVelocity
+    // Where each voice last was, so it reaches the next chord the shortest
+    // way, across sections too.
+    -int [4] LastPitch
+
+    // Who plays, from the next section.
+    SetEnsemble(QuaxelMusicEnsemble ensemble) { Ensemble = ensemble }
+
+    QuaxelMusicEnsemble CurrentEnsemble() { return Ensemble }
+
+    -int VoiceInstrument(int voice)
+    {
+        if voice == 0 { return QuaxelMusicInstrument.Violin.Value }
+        if voice == 1 { return QuaxelMusicInstrument.SecondViolin.Value }
+        if voice == 2 { return QuaxelMusicInstrument.Viola.Value }
+        return QuaxelMusicInstrument.Cello.Value
+    }
+
+    // The quartet voice an instrument is, or -1.
+    -int QuartetVoice(int instrument)
+    {
+        for v : 0; v < 4; v++ {
+            if VoiceInstrument(v) == instrument { return v }
+        }
+        return -1
+    }
+
+    // All four play every section. The first violin sings a tune more often
+    // than the band's melody voices do, and the second violin answers it.
+    -int ChooseQuartet(QuaxelMusicSection section)
+    {
+        int mask = 0
+        for v : 0; v < 4; v++ { mask |= 1 << VoiceInstrument(v) }
+        Carrier = Chance01(Math.Max(0.6, MelodyChance(section))) ? VoiceInstrument(0) | -1
+        Answerer = Carrier >= 0 ? VoiceInstrument(1) | -1
+        return mask
+    }
+
+    // How the inner voices move in a section, fixed for the song: 0 a chorale
+    // of held chords, 1 pulsing eighths, 2 the second violin breaking the
+    // chord, 3 the viola's ostinato. The quiet sections stay a chorale; the
+    // louder the section, the more it moves.
+    -int QuartetTexture(QuaxelMusicSection section, float energy)
+    {
+        if Sparse(section) { return 0 }
+        SeedMotif(section.Value)
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)2027)
+        float roll = r.Unit()
+        if energy < 0.4 { return roll < 0.4 ? 0 | (roll < 0.8 ? 3 | 2) }
+        if energy < 0.7 { return roll < 0.15 ? 0 | (roll < 0.55 ? 3 | (roll < 0.8 ? 2 | 1)) }
+        return roll < 0.35 ? 1 | (roll < 0.65 ? 3 | 2)
+    }
+
+    // The section's bass when it is not the chords' roots: the lament or a
+    // pedal. After PlanHarmony.
+    -PlanQuartetBass(QuaxelMusicSection section, int bars, bool open)
+    {
+        if CustomChords { return }
+        if Sparse(section) {
+            PlanPedal(bars, open)
+            return
+        }
+        if bars < 8 || !LamentFits() || MotifSource(section) == QuaxelMusicSection.Chorus.Value { return }
+        // Three verses or bridges in four open on it, the same each time.
+        SeedMotif(section.Value)
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)11)
+        if r.Unit() < 0.75 { PlanLament() }
+    }
+
+    // Whether the lament walks by step within the scale: not in Phrygian,
+    // whose fifth chord is diminished, nor in HarmonicMinor, whose raised
+    // seventh would leave the bass an augmented second to fall.
+    -bool LamentFits() { return Mode != QuaxelMusicMode.Phrygian && Mode != QuaxelMusicMode.HarmonicMinor }
+
+    // The lament over the first four bars: the bass walks down by step from
+    // the tonic to the fifth, i, v6, iv6 and v (in major I, V6, IV6, V), the
+    // last bar also the period's half cadence.
+    -PlanLament()
+    {
+        for bar : 0; bar < 4; bar++ {
+            int chord = bar == 0 ? Tonic() | (bar == 2 ? FourthChord() | FifthChord())
+            int bass = bar == 0 ? 0 | Scale[7 - bar]
+            for h : 2 * bar; h < 2 * bar + 2; h++ {
+                Plan[h] = chord
+                PlanBass[h] = bass
+            }
+        }
+    }
+
+    // The cello holds the tonic under the whole section, or the fifth when it
+    // leads on.
+    -PlanPedal(int bars, bool open)
+    {
+        for h : 0; h < bars * 2; h++ { PlanBass[h] = open ? Scale[4] | 0 }
+    }
+
+    // The pitch of a pitch class nearest to near, between low and high.
+    -int NearestPitch(int pitchClass, int near, int low, int high)
+    {
+        int best = -1
+        for p : low; p <= high; p++ {
+            if p % 12 == pitchClass && (best < 0 || Math.Abs(p - near) < Math.Abs(best - near)) { best = p }
+        }
+        return best
+    }
+
+    -bool InScale(int pitch)
+    {
+        int pc = (pitch - Key + 120) % 12
+        for d : 0; d < 7; d++ {
+            if Scale[d] == pc { return true }
+        }
+        return false
+    }
+
+    -bool InChord(int chord, int pitch)
+    {
+        int root = (Key + RootOf(chord)) % 12
+        int pc = pitch % 12
+        return pc == root || pc == (root + ThirdOf(chord)) % 12 || pc == (root + 7) % 12
+    }
+
+    // The chord tone above a pitch.
+    -int ChordToneAbove(int chord, int pitch)
+    {
+        for p : pitch + 1; p <= pitch + 12; p++ {
+            if InChord(chord, p) { return p }
+        }
+        return pitch + 12
+    }
+
+    // The chord tone below a pitch and above the floor, else the pitch.
+    -int ChordToneBelow(int chord, int pitch, int floor)
+    {
+        for p : pitch - 1; p > floor && p >= pitch - 12; p-- {
+            if InChord(chord, p) { return p }
+        }
+        return pitch
+    }
+
+    // The tune's pitch sounding at a step, or 0.
+    -int TuneAt(int step)
+    {
+        for s : step; s >= 0; s-- {
+            if TuneOn[s] { return s + TuneLength[s] > step ? TunePitch[s] | 0 }
+        }
+        return 0
+    }
+
+    // Voices a chord: the cello on the bass (BassClass); the viola and the
+    // second violin on the third and the fifth (or the root), or on the root
+    // and the fifth when the bass has the third, whichever way moves least
+    // from where they were, the second violin above the viola and under the
+    // tune; the first violin, as a descant, on a high chord tone other than
+    // the second violin's.
+    -VoiceChord(int chord, int step, bool descant, int [4]& out)
+    {
+        int root = (Key + RootOf(chord)) % 12
+        int third = (root + ThirdOf(chord)) % 12
+        int fifth = (root + 7) % 12
+        int bass = BassClass(step / 8)
+        bool inverted = bass == third
+        out[3] = NearestPitch(bass, LastPitch[3] > 0 ? LastPitch[3] | 45, 36, 55)
+        int tune = TuneAt(step)
+        int violaNear = LastPitch[2] > 0 ? LastPitch[2] | 57
+        int secondNear = LastPitch[1] > 0 ? LastPitch[1] | 64
+        int best = 100000
+        for option : 0; option < 4; option++ {
+            // Over the third in the bass the third is not doubled.
+            if inverted && option >= 2 { continue }
+            int other = option < 2 ? fifth | root
+            int both = inverted ? root | third
+            int low = option % 2 == 0 ? both | other
+            int high = option % 2 == 0 ? other | both
+            int viola = NearestPitch(low, violaNear, Math.Max(50, out[3] + 1), 67)
+            int second = NearestPitch(high, secondNear, 55, 76)
+            if second <= viola { second += 12 }
+            // Doubling the root instead of the fifth is the second choice.
+            int cost = Math.Abs(viola - violaNear) + Math.Abs(second - secondNear) + (option >= 2 ? 3 | 0)
+            if tune > 0 && second >= tune { cost += 8 }
+            if second > 79 { cost += 20 }
+            if cost < best {
+                best = cost
+                out[2] = viola
+                out[1] = second
+            }
+        }
+        out[0] = 0
+        if !descant { return }
+        int near = LastPitch[0] > 0 ? LastPitch[0] | 72
+        int bestTop = 100000
+        for k : 0; k < 3; k++ {
+            int pc = k == 0 ? third | (k == 1 ? fifth | root)
+            int p = NearestPitch(pc, near, 67, 84)
+            int cost = Math.Abs(p - near) + (pc == out[1] % 12 ? 4 | 0)
+            if cost < bestTop {
+                bestTop = cost
+                out[0] = p
+            }
+        }
+    }
+
+    -PutPart(int voice, int step, int pitch, int length, float velocity)
+    {
+        int k = voice * 128 + step
+        PartPitch[k] = pitch
+        PartLength[k] = length
+        PartVelocity[k] = velocity
+    }
+
+    // A held note: tied on from the voice's note before when that is the same
+    // pitch and the bow need not change, else bowed anew.
+    -HoldPart(int voice, int step, int pitch, int length, float velocity, bool rebow)
+    {
+        if !rebow {
+            for s : step - 1; s >= 0; s-- {
+                int k = voice * 128 + s
+                if PartPitch[k] == 0 { continue }
+                if PartPitch[k] == pitch && s + PartLength[k] == step {
+                    PartLength[k] += length
+                    return
+                }
+                break
+            }
+        }
+        PutPart(voice, step, pitch, length, velocity)
+    }
+
+    // Writes the quartet's parts for the section, after its tune.
+    -WriteQuartet(QuaxelMusicSection section, int bars, float energy)
+    {
+        for k : 0; k < 512; k++ { PartPitch[k] = 0 }
+        int total = bars * 16
+        int texture = QuartetTexture(section, energy)
+        bool descant = Carrier < 0
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)4099)
+        float level = 0.45 + 0.3 * energy
+        int [4] voiced
+        for h : 0; h < bars * 2; h++ {
+            int at = h * 8
+            int chord = Plan[h]
+            bool fresh = h == 0 || Plan[h - 1] != chord || BassClass(h - 1) != BassClass(h)
+            bool pedal = PlanBass[h] >= 0 && Sparse(section)
+            float tension = TensionAt[at]
+            // Drawn every half bar, so a returning section plays the same.
+            float walk = r.Unit()
+            // A held chord keeps its voicing.
+            if fresh { VoiceChord(chord, at, descant, voiced) }
+            for v : 0; v < 4; v++ {
+                if voiced[v] > 0 { LastPitch[v] = voiced[v] }
+            }
+            float accent = at % 16 == 0 ? 0.06 | 0.0
+            bool throb = tension > 0.75
+            // The cello: the bass, bowed again on the half bar when the parts
+            // above move; a pedal is drawn out, a new bow every two bars.
+            bool rebow = pedal ? h % 4 == 0 | (fresh || (texture != 0 && texture != 3) || throb)
+            HoldPart(3, at, voiced[3], 8, level + 0.05 + accent, rebow)
+            // Walking into the next bass note through a passing note.
+            if !pedal && h + 1 < bars * 2 && BassClass(h + 1) != BassClass(h) && walk < (texture == 0 ? 0.3 | 0.6) {
+                int target = NearestPitch(BassClass(h + 1), voiced[3], 36, 55)
+                int toward = target > voiced[3] ? -1 | 1
+                for d : 1; d <= 2; d++ {
+                    int p = target + toward * d
+                    if p >= 36 && p < voiced[2] && p != voiced[3] && Math.Abs(p - voiced[3]) <= 5 && InScale(p) {
+                        PutPart(3, at + 6, p, 2, level)
+                        break
+                    }
+                }
+            }
+            for v : 0; v < 3; v++ {
+                if voiced[v] <= 0 { continue }
+                if v == 0 || texture == 0 || (texture == 2 && v == 2) || (texture == 3 && v == 1) {
+                    HoldPart(v, at, voiced[v], 8, level - 0.05 + accent, fresh || throb)
+                }
+                else if texture == 3 {
+                    // The ostinato: the viola rocks between its note and the
+                    // chord tone above, or below where that would reach the
+                    // second violin, the same figure every half bar.
+                    int other = ChordToneAbove(chord, voiced[2])
+                    if other >= voiced[1] { other = ChordToneBelow(chord, voiced[2], voiced[3]) }
+                    for e : 0; e < 4; e++ {
+                        int p = e % 2 == 0 ? voiced[2] | other
+                        PutPart(2, at + 2 * e, p, 2, level - 0.12 + (e == 0 ? 0.06 | 0.0))
+                    }
+                }
+                else if texture == 1 {
+                    int pulse = tension > 0.8 ? 1 | 2
+                    for s : at; s < at + 8; s += pulse { PutPart(v, s, voiced[v], pulse, level - 0.1 + (s % 4 == 0 ? 0.06 | 0.0)) }
+                }
+                else {
+                    // Low, high, middle, high, in eighths.
+                    int middle = ChordToneAbove(chord, voiced[1])
+                    int top = ChordToneAbove(chord, middle)
+                    for e : 0; e < 4; e++ {
+                        int p = e == 0 ? voiced[1] | (e == 2 ? middle | top)
+                        PutPart(1, at + 2 * e, p, 2, level - 0.12 + (e == 0 ? 0.06 | 0.0))
+                    }
+                }
+            }
+        }
+        // The big build: everyone in tremolo on the dominant, growing into the
+        // grand pause.
+        if BigBuild {
+            int end = PauseFrom(bars)
+            int from = end - 8
+            VoiceChord(Plan[from / 8], from, descant, voiced)
+            for v : 0; v < 4; v++ {
+                if voiced[v] <= 0 { continue }
+                for s : from; s < end; s++ { PutPart(v, s, voiced[v], 1, 0.4 + 0.55 * (float)(s - from) / 8.0) }
+            }
+        }
+        // The second violin makes way for its answer.
+        for s : 0; s < total; s++ {
+            if EchoBusy[s] { PartPitch[128 + s] = 0 }
+        }
+        // Each player plays one note at a time: a note ends where the voice's
+        // next one starts, the second violin's where it starts to answer.
+        for v : 0; v < 4; v++ {
+            int next = total
+            for s : total - 1; s >= 0; s-- {
+                int k = v * 128 + s
+                if v == 1 && EchoBusy[s] { next = s }
+                if PartPitch[k] == 0 { continue }
+                PartLength[k] = Math.Max(1, Math.Min(PartLength[k], next - s))
+                next = s
+            }
+        }
+    }
+}
+T{
+    // The quartet plays only its four strings, keeps to the scale, writes
+    // its cello under its viola and its viola under its second violin, and
+    // never plays two notes at once on one instrument.
+    TheQuartetPlaysItsParts()
+    {
+        int notesSeen = 0
+        for seed : 1; seed <= 8; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(seed % 2 == 0 ? QuaxelMusicMode.Minor | QuaxelMusicMode.Major)
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 16; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                int quartet = 0
+                for v : 0; v < 4; v++ { quartet |= 1 << composer.VoiceInstrument(v) }
+                T.AreEqual(segment.Instruments, quartet)
+                long [18] ends
+                for note : notes {
+                    notesSeen++
+                    T.IsTrue(composer.QuartetVoice(note.Instrument.Value) >= 0)
+                    T.IsTrue(composer.InScale(note.Pitch))
+                    T.IsTrue(note.Step >= ends[note.Instrument.Value])
+                    ends[note.Instrument.Value] = note.Step + (long)note.Length
+                    if note.Instrument == QuaxelMusicInstrument.Cello { T.IsTrue(note.Pitch >= 36 && note.Pitch <= 55) }
+                }
+                int total = segment.Bars * 16
+                // Every viola note sits above the cello's note under it.
+                int cello = 0
+                for s : 0; s < total; s++ {
+                    if composer.PartPitch[384 + s] > 0 { cello = composer.PartPitch[384 + s] }
+                    if composer.PartPitch[256 + s] > 0 { T.IsTrue(composer.PartPitch[256 + s] > cello) }
+                }
+                start += (long)total
+            }
+        }
+        T.IsTrue(notesSeen > 2000)
+    }
+
+    // The lament walks the bass down by step from the tonic to the fifth over
+    // four bars, in the scale, and a quiet section stands on its pedal: the
+    // tonic, or the fifth when it leads on.
+    TheLamentWalksDownAndThePedalHolds()
+    {
+        for mode : QuaxelMusicMode {
+            QuaxelMusicComposer composer
+            composer.SetMode(mode)
+            if !composer.LamentFits() { continue }
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.Begin((uint)5)
+            composer.PlanHarmony(QuaxelMusicSection.Verse, 8, 0, false, false)
+            composer.PlanLament()
+            int previous = 100
+            for bar : 0; bar < 4; bar++ {
+                int pitch = composer.NearestPitch(composer.BassClass(2 * bar), previous - 1, 36, 60)
+                if bar > 0 { T.IsTrue(previous - pitch == 1 || previous - pitch == 2) }
+                T.IsTrue(composer.InScale(pitch))
+                // The bass is a note of the chord above it.
+                T.IsTrue(composer.InChord(composer.Plan[2 * bar], pitch))
+                previous = pitch
+            }
+            T.AreEqual(composer.Plan[6], composer.FifthChord())
+            composer.PlanHarmony(QuaxelMusicSection.Intro, 4, 0, true, false)
+            composer.PlanQuartetBass(QuaxelMusicSection.Intro, 4, true)
+            for h : 0; h < 8; h++ { T.AreEqual(composer.PlanBass[h], composer.Scale[4]) }
+        }
+    }
+
+    // The quartet never stops dead for a big build.
+    TheQuartetHasNoBigBuild()
+    {
+        for seed : 1; seed <= 8; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                T.IsFalse(composer.BigBuild)
+                start += (long)(segment.Bars * 16)
+            }
+        }
+    }
+}

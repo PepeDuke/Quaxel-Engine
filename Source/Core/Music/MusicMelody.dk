@@ -1,0 +1,1041 @@
+// The tune. The band is split in two layers. The backing (drone, pad, bass,
+// wind, metal, the drums, drips, bells and the plucked and hammered
+// accompaniment) plays short two-bar patterns that repeat and only have to
+// support. Over it one melody voice, the reed (Lead), sings a line
+// written here with the rules of melody writing, over the chords planned in
+// MusicHarmony.dk:
+//
+// - Motif. Each kind of section gets a basic idea, two bars long, written
+//   once a song, so a chorus that returns brings its tune back. A pre-chorus
+//   grows out of the verse's idea, the post-chorus and the solo out of the
+//   chorus's, the outro out of the intro's. Rhythm cells repeat inside an
+//   idea, so it has a rhythm of its own and not only a contour.
+// - Rhythm by role. A verse is rhythmic: eighths, syncopations, off-beat
+//   entries and rests, with a breath at the end of each idea. A chorus is a
+//   hook: few, long notes (halves, dotted quarters, dotted halves) sung
+//   higher. The quiet sections are long notes and space.
+// - Form. A section is a phrase of four units (Caplin's theme types). A
+//   period: basic idea, contrasting idea ending open (half cadence), basic
+//   idea again, contrasting idea ending on the tonic. A sentence: basic idea,
+//   the idea again moved up or down the scale (a sequence) or turned upside
+//   down (inversion), a continuation that fragments it and climbs, and a
+//   cadence. Quiet sections sing only the first and third units.
+// - Contour. Ideas arch, fall, rise, dip or wave. Many open with a signature
+//   leap up a fourth, fifth or sixth, which makes them recognisable. Mostly
+//   steps, some thirds, few leaps; a leap is followed by a step back the
+//   other way (gap fill). Each phrase has one high point, in its later half,
+//   and falls to its cadence. No note is sung three times running.
+// - Harmony. Notes on beats 1 and 3 are chord tones, except an appoggiatura:
+//   the note above a chord tone, sung on the beat and falling to it by step,
+//   the "sigh" that gives a line its feeling (more often on the erhu). When
+//   the note before already sings it, it is held over instead: a suspension.
+//   Between the beats a note may leave the chord as a passing or neighbour
+//   tone that resolves by step.
+// - Cadence. A phrase ends on a strong beat, approached by step: on the
+//   tonic (or its third) when it closes, often by way of a 2-1 appoggiatura
+//   or suspension, on the dominant or supertonic when it leads on.
+// - Ornament. With energy, thirds fill with passing tones and repeated notes
+//   with neighbours, differently each time a section returns. The erhu sings
+//   no sixteenths, so its slides have time to speak.
+
+// A musical idea: up to sixteen notes, each with its start and length in
+// sixteenth notes from the idea's start, and its pitch in scale steps from
+// the idea's first note.
+QuaxelMusicMotif
+{
+    int [16] Offset
+    int [16] Length
+    int [16] Interval
+    int Count
+    // In sixteenth notes.
+    int Span = 32
+
+    Add(int offset, int length)
+    {
+        if Count == 16 { return }
+        Offset[Count] = offset
+        Length[Count] = length
+        Count++
+    }
+
+    int Lowest()
+    {
+        int low = 0
+        for i : 0; i < Count; i++ { low = Math.Min(low, Interval[i]) }
+        return low
+    }
+
+    int Highest()
+    {
+        int high = 0
+        for i : 0; i < Count; i++ { high = Math.Max(high, Interval[i]) }
+        return high
+    }
+}
+#{
+    // The idea's opening: its notes that start before span, the last one kept
+    // holding to span.
+    QuaxelMusicMotif Truncate(QuaxelMusicMotif& m, int span)
+    {
+        QuaxelMusicMotif cut
+        cut.Span = span
+        for i : 0; i < m.Count; i++ {
+            if m.Offset[i] >= span { break }
+            cut.Add(m.Offset[i], Math.Min(m.Length[i], span - m.Offset[i]))
+            cut.Interval[cut.Count - 1] = m.Interval[i]
+        }
+        if cut.Count > 0 { cut.Length[cut.Count - 1] = span - cut.Offset[cut.Count - 1] }
+        return cut
+    }
+
+    // The idea upside down: every interval mirrored around its first note.
+    QuaxelMusicMotif Invert(QuaxelMusicMotif& m)
+    {
+        QuaxelMusicMotif mirrored = m
+        for i : 0; i < mirrored.Count; i++ { mirrored.Interval[i] = -m.Interval[i] }
+        return mirrored
+    }
+    // The idea entering late: its notes moved by `by` sixteenths, the ones
+    // pushed past its span dropped and the last held to it.
+    QuaxelMusicMotif Delay(QuaxelMusicMotif& m, int by)
+    {
+        QuaxelMusicMotif late = QuaxelMusicMotif.Truncate(m, m.Span - by)
+        for i : 0; i < late.Count; i++ { late.Offset[i] += by }
+        late.Span = m.Span
+        return late
+    }
+}
+
+QuaxelMusicComposer
+{
+    // The melody voice of the section being written, or -1 when none sings.
+    -int Carrier = -1
+    // Per kind of section (QuaxelMusicSection), the seed its idea and its form
+    // are written from this song, and whether it has one yet.
+    -uint [9] MotifSeeds
+    -bool [9] MotifMade
+    // The tune of the section being written, one entry per sixteenth note:
+    // whether a note starts there, its scale degree (0 is the tonic at middle
+    // C), length and velocity, and whether it ends a phrase. TunePitch is the
+    // MIDI pitch, 0 where no note starts.
+    -bool [128] TuneOn
+    -int [128] TuneDegree
+    -int [128] TuneLength
+    -float [128] TuneVelocity
+    -bool [128] TuneCadence
+    -int [128] TunePitch
+    // The tune's range in scale degrees.
+    -int TuneLow
+    -int TuneHigh
+
+    -ForgetMotifs()
+    {
+        for i : 0; i < 9; i++ { MotifMade[i] = false }
+    }
+
+    -SeedMotif(int section)
+    {
+        if MotifMade[section] { return }
+        MotifSeeds[section] = Random.Next()
+        MotifMade[section] = true
+    }
+
+    // The section whose idea a section develops.
+    -int MotifSource(QuaxelMusicSection section)
+    {
+        Switch (section)
+        {
+            case QuaxelMusicSection.PreChorus: return QuaxelMusicSection.Verse.Value
+            case QuaxelMusicSection.PostChorus, QuaxelMusicSection.Instrumental: return QuaxelMusicSection.Chorus.Value
+            case QuaxelMusicSection.Outro: return QuaxelMusicSection.Intro.Value
+            default: return section.Value
+        }
+    }
+
+    // How an idea written for a section moves: 0 a hook of long notes, 1
+    // rhythmic, 2 sparse.
+    -int StyleOf(int section)
+    {
+        Switch ((QuaxelMusicSection)section)
+        {
+            case QuaxelMusicSection.Chorus, QuaxelMusicSection.PostChorus, QuaxelMusicSection.Bridge: return 0
+            case QuaxelMusicSection.Intro, QuaxelMusicSection.Outro, QuaxelMusicSection.Breakdown: return 2
+            default: return 1
+        }
+    }
+
+    // How likely a section is to have a tune: nearly always in a chorus or a
+    // solo, rarely in the quiet sections.
+    -float MelodyChance(QuaxelMusicSection section)
+    {
+        float [9] table = {0.35, 0.85, 0.75, 0.95, 0.5, 0.8, 1.0, 0.3, 0.45}
+        return table[section.Value]
+    }
+
+    // Whether a tune sings this section, on the reed. A palette that wants
+    // neither the reed nor the erhu has no tune; one that wants them less has
+    // fewer. The erhu only answers the tune now and then (ChooseAnswerer), an
+    // accent rather than a voice.
+    -int ChooseCarrier(QuaxelMusicSection section)
+    {
+        int lead = QuaxelMusicInstrument.Lead.Value
+        int erhu = QuaxelMusicInstrument.Erhu.Value
+        float want = Math.Min(1.0, Math.Max(Weight(lead), Weight(erhu)))
+        if want <= 0.0 || !Chance01(MelodyChance(section) * want) { return -1 }
+        return Weight(lead) > 0.0 ? lead | -1
+    }
+
+    // The middle of the tune's range in a section, in scale degrees: a chorus
+    // lifts above the verse, and the quiet sections sit low.
+    -int CentreOf(QuaxelMusicSection section)
+    {
+        Switch (section)
+        {
+            case QuaxelMusicSection.Chorus, QuaxelMusicSection.Instrumental, QuaxelMusicSection.PostChorus: return 5
+            case QuaxelMusicSection.Bridge: return 4
+            case QuaxelMusicSection.Verse, QuaxelMusicSection.PreChorus: return 3
+            default: return 2
+        }
+    }
+
+    // How often a section is a sentence rather than a period: the driving
+    // sections push forward, the verse balances.
+    -float SentenceShare(QuaxelMusicSection section)
+    {
+        Switch (section)
+        {
+            case QuaxelMusicSection.PreChorus: return 0.8
+            case QuaxelMusicSection.Instrumental, QuaxelMusicSection.Bridge: return 0.7
+            case QuaxelMusicSection.Chorus: return 0.6
+            case QuaxelMusicSection.Verse: return 0.35
+            default: return 0.4
+        }
+    }
+
+    -bool Sparse(QuaxelMusicSection section)
+    {
+        return section == QuaxelMusicSection.Intro || section == QuaxelMusicSection.Outro || section == QuaxelMusicSection.Breakdown
+    }
+
+    // Writes a basic idea: a rhythm of cells in the style's vocabulary, then a
+    // contour that the pitches follow.
+    -QuaxelMusicMotif MakeMotif(QuaxelRandom& r, int style)
+    {
+        QuaxelMusicMotif m
+        m.Span = 32
+        // The rhythm fills three beats and a half; the last note holds on.
+        int end = 28
+        int at = 0
+        int last = -1
+        bool rested = true
+        while at < end && m.Count < 15 {
+            int cell = last
+            if last < 0 || r.Unit() > 0.35 { cell = PickCell(r, style, rested) }
+            int beats = CellBeats(cell)
+            int grid = beats >= 3 ? 16 | (beats == 2 ? 8 | 4)
+            if at % grid != 0 || at + 4 * beats > end || (cell == 6 && rested) { cell = 0 }
+            rested = cell == 6
+            last = cell
+            AddCell(m, cell, at)
+            at += 4 * CellBeats(cell)
+        }
+        if m.Count == 0 { m.Add(0, 8) }
+        int final = m.Offset[m.Count - 1]
+        // The idea's last note holds to its end: the line rests only where a
+        // cadence makes it (see Cadence).
+        m.Length[m.Count - 1] = 32 - final
+        ShapeMotif(m, r, style)
+        return m
+    }
+
+    // Rhythm cells, in sixteenth notes: 0 quarter, 1 two eighths, 2 dotted
+    // eighth and sixteenth, 3 two sixteenths and an eighth, 4 an eighth and
+    // two sixteenths, 5 half, 6 quarter rest, 7 four sixteenths, 8 dotted
+    // quarter and eighth, 9 eighth quarter eighth (syncopated), 10 eighth rest
+    // and eighth (an off-beat entry), 11 dotted half.
+    -int PickCell(QuaxelRandom& r, int style, bool rested)
+    {
+        float [36] table = {
+            3.0, 0.8, 0.5, 0.0, 0.0, 3.5, 0.0, 0.0, 3.0, 1.5, 0.3, 1.8,
+            2.0, 3.0, 1.5, 1.0, 1.0, 0.5, 0.0, 0.25, 1.0, 2.0, 1.0, 0.0,
+            2.0, 0.5, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 1.5, 0.0, 0.3, 2.0
+        }
+        float total = 0.0
+        for i : 0; i < 12; i++ {
+            if i == 6 && rested { continue }
+            total += table[style * 12 + i]
+        }
+        float pick = r.Unit() * total
+        for i : 0; i < 12; i++ {
+            if i == 6 && rested { continue }
+            pick -= table[style * 12 + i]
+            if pick < 0.0 { return i }
+        }
+        return 0
+    }
+
+    -int CellBeats(int cell)
+    {
+        if cell == 5 || cell == 8 || cell == 9 { return 2 }
+        if cell == 11 { return 3 }
+        return 1
+    }
+
+    -AddCell(QuaxelMusicMotif& m, int cell, int at)
+    {
+        Switch (cell)
+        {
+            case 1:
+                m.Add(at, 2)
+                m.Add(at + 2, 2)
+                break
+            case 2:
+                m.Add(at, 3)
+                m.Add(at + 3, 1)
+                break
+            case 3:
+                m.Add(at, 1)
+                m.Add(at + 1, 1)
+                m.Add(at + 2, 2)
+                break
+            case 4:
+                m.Add(at, 2)
+                m.Add(at + 2, 1)
+                m.Add(at + 3, 1)
+                break
+            case 5:
+                m.Add(at, 8)
+                break
+            case 6:
+                break
+            case 7:
+                for i : 0; i < 4; i++ { m.Add(at + i, 1) }
+                break
+            case 8:
+                m.Add(at, 6)
+                m.Add(at + 6, 2)
+                break
+            case 9:
+                m.Add(at, 2)
+                m.Add(at + 2, 4)
+                m.Add(at + 6, 2)
+                break
+            case 10:
+                m.Add(at + 2, 2)
+                break
+            case 11:
+                m.Add(at, 12)
+                break
+            default:
+                m.Add(at, 4)
+                break
+        }
+    }
+
+    // Gives an idea's notes their intervals along a contour: an arch, a fall,
+    // a rise, a dip or a wave, a few scale steps high, often opened by a
+    // signature leap up.
+    -ShapeMotif(QuaxelMusicMotif& m, QuaxelRandom& r, int style)
+    {
+        float [5] weights = {3.0, 3.0, 1.5, 1.5, 1.0}
+        float pick = r.Unit() * 10.0
+        int contour = 0
+        for i : 0; i < 5; i++ {
+            contour = i
+            pick -= weights[i]
+            if pick < 0.0 { break }
+        }
+        float height = (float)(style == 0 ? 3 + r.Below(3) | 2 + r.Below(style == 2 ? 2 | 3))
+        bool signature = m.Count > 2 && r.Unit() < (style == 0 ? 0.6 | 0.35)
+        int repeats = 0
+        m.Interval[0] = 0
+        for i : 1; i < m.Count; i++ {
+            if i == 1 && signature {
+                // A fourth, fifth or sixth up.
+                m.Interval[1] = 3 + r.Below(3)
+                continue
+            }
+            float t = (float)m.Offset[i] / (float)m.Span
+            float shape = Math.Sin(3.14159265 * t)
+            if contour == 1 { shape = -t }
+            else if contour == 2 { shape = t }
+            else if contour == 3 { shape = -Math.Sin(3.14159265 * t) }
+            else if contour == 4 { shape = 0.6 * Math.Sin(6.2831853 * t) }
+            int target = (int)(height * shape + 0.5)
+            int previous = m.Interval[i - 1]
+            int lastMove = i >= 2 ? previous - m.Interval[i - 2] | 0
+            int move = 0
+            int diff = target - previous
+            if Math.Abs(lastMove) >= 3 && r.Unit() < 0.85 {
+                // Gap fill: after a leap, a step back the other way.
+                move = lastMove > 0 ? -1 | 1
+            }
+            else if diff == 0 {
+                // On target: a neighbour step away, or now and then a repeat.
+                if repeats == 0 && r.Unit() < 0.15 { move = 0 }
+                else { move = r.Unit() < 0.5 ? 1 | -1 }
+            }
+            else if Math.Abs(diff) == 1 { move = diff }
+            else {
+                float roll = r.Unit()
+                int sign = diff > 0 ? 1 | -1
+                if roll < 0.6 { move = sign }
+                else if roll < 0.9 { move = 2 * sign }
+                // A leap, larger going up than down.
+                else { move = sign > 0 ? Math.Min(diff, 4) | Math.Max(diff, -3) }
+            }
+            repeats = move == 0 ? repeats + 1 | 0
+            m.Interval[i] = Math.Clamp(previous + move, -5, 7)
+        }
+    }
+
+    // Writes the section's tune over the planned chords into TunePitch,
+    // TuneLength and TuneVelocity. A closing tune ends on the tonic; one
+    // leading into a bigger section ends open.
+    -WriteTune(QuaxelMusicSection section, int bars, float energy, bool open, bool sentence)
+    {
+        for s : 0; s < 128; s++ {
+            TuneOn[s] = false
+            TuneCadence[s] = false
+            TunePitch[s] = 0
+        }
+        ClearAnswer()
+        if Carrier < 0 { return }
+        int total = bars * 16
+        int unit = total / 4
+        bool slow = Carrier == QuaxelMusicInstrument.Erhu.Value
+        TuneLow = slow ? 1 | 0
+        // Below the song's goal until it is reached (see MusicIntent.dk).
+        TuneHigh = Ceiling()
+        int source = MotifSource(section)
+        SeedMotif(source)
+        SeedMotif(section.Value)
+        QuaxelRandom ideaRandom
+        ideaRandom.Begin(MotifSeeds[source])
+        QuaxelMusicMotif whole = MakeMotif(ideaRandom, StyleOf(source))
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)1013)
+        QuaxelMusicMotif wholeContrast = MakeMotif(r, StyleOf(section.Value))
+        QuaxelMusicMotif idea = QuaxelMusicMotif.Truncate(whole, unit)
+        QuaxelMusicMotif contrast = QuaxelMusicMotif.Truncate(wholeContrast, unit)
+        int centre = CentreOf(section)
+        // The big build climbs a step higher than the section otherwise would.
+        int peak = Math.Min(TuneHigh, centre + 4 + (energy > 0.7 ? 1 | 0) + (BigBuild ? 1 | 0))
+        int below = peak - 1
+        if Sparse(section) {
+            // Only the first and third units sing, the second time closing.
+            PlaceIdea(idea, 0, centre, TuneLow, below)
+            Cadence(0, unit, true, false)
+            PlaceIdea(idea, 2 * unit, centre + (r.Unit() < 0.4 ? 1 | 0), TuneLow, peak)
+            Cadence(2 * unit, unit, open, true)
+        }
+        else if sentence {
+            PlaceIdea(idea, 0, centre, TuneLow, below)
+            float roll = r.Unit()
+            int last = centre
+            if roll < 0.25 {
+                QuaxelMusicMotif mirrored = QuaxelMusicMotif.Invert(idea)
+                last = PlaceIdea(mirrored, unit, centre, TuneLow, below)
+            }
+            else {
+                int shift = roll < 0.6 ? 1 | (roll < 0.8 ? 2 | -1)
+                // The twist: the sequence leaps a fourth instead of a step,
+                // or comes in an eighth late.
+                if Twist == 1 { shift = 3 }
+                if Twist == 2 {
+                    QuaxelMusicMotif late = QuaxelMusicMotif.Delay(idea, 2)
+                    last = PlaceIdea(late, unit, centre + shift, TuneLow, below)
+                }
+                else { last = PlaceIdea(idea, unit, centre + shift, TuneLow, Twist == 1 ? peak | below) }
+            }
+            // The continuation: the idea's first half twice, climbing to the
+            // phrase's high point.
+            QuaxelMusicMotif fragment = QuaxelMusicMotif.Truncate(idea, unit / 2)
+            int top = peak - fragment.Highest()
+            PlaceIdea(fragment, 2 * unit, top - 1, TuneLow, below)
+            last = PlaceIdea(fragment, 2 * unit + unit / 2, top, TuneLow, peak)
+            PlaceIdea(contrast, 3 * unit, last + r.Below(3) - 1, TuneLow, below)
+            Cadence(3 * unit, unit, open, true)
+            if GoalHere { ReachGoal(2 * unit, Arrival(3 * unit, unit) - 8) }
+        }
+        else {
+            PlaceIdea(idea, 0, centre, TuneLow, below)
+            PlaceIdea(contrast, unit, centre + r.Below(3) - 1, TuneLow, below)
+            Cadence(unit, unit, true, false)
+            // The consequent restates the idea, now and then a step higher, and
+            // its contrasting idea reaches the high point before closing.
+            int again = centre + (r.Unit() < 0.3 ? 1 | 0)
+            // The twist: the restatement lifted a third, or entering late.
+            if Twist == 1 { PlaceIdea(idea, 2 * unit, again + 2, TuneLow, peak) }
+            else if Twist == 2 {
+                QuaxelMusicMotif late = QuaxelMusicMotif.Delay(idea, 2)
+                PlaceIdea(late, 2 * unit, again, TuneLow, below)
+            }
+            else { PlaceIdea(idea, 2 * unit, again, TuneLow, below) }
+            PlaceIdea(contrast, 3 * unit, peak - contrast.Highest(), TuneLow, peak)
+            Cadence(3 * unit, unit, open, true)
+            if GoalHere { ReachGoal(2 * unit + unit / 2, Arrival(3 * unit, unit) - 8) }
+        }
+        // Where the climax has no chord that holds the goal, any strong beat
+        // of the later phrases will do.
+        if GoalHere && GoalStep < 0 && !Sparse(section) { ReachGoal(unit, Arrival(3 * unit, unit) - 8) }
+        // Pickups lead into the later phrases now and then.
+        AddPickups(total, unit, r, StyleOf(section.Value) == 1 ? 0.5 | 0.35)
+        // On the payoff the tune comes in on the downbeat.
+        if Payoff && !TuneOn[0] {
+            int first = 0
+            while first < total && !TuneOn[first] { first++ }
+            if first < total {
+                PutNote(0, first + TuneLength[first], TuneDegree[first])
+                TuneOn[first] = false
+            }
+        }
+        if slow { DropSixteenths(total) }
+        FitToChords(total)
+        BreakRepeats(total)
+        Expressive(total, r, slow)
+        BreakRepeats(total)
+        // Ornaments fill a rhythmic line; a hook keeps its long notes. Both
+        // fill in as the tension rises (see Ornament).
+        float fill = energy * (StyleOf(section.Value) == 0 ? 0.2 | 0.6) + (section == QuaxelMusicSection.Instrumental ? 0.3 | 0.0)
+        if !slow { Ornament(total, Math.Clamp(fill, 0.0, 0.9)) }
+        Finish(total, energy, sentence ? 2 * unit | 3 * unit)
+        WriteAnswer(total, r)
+    }
+
+    // Leads out of a cadence's pause into the next phrase now and then: two
+    // eighths climbing by step, one eighth a step away, or a fourth below (the
+    // dominant's leap to the tonic).
+    -AddPickups(int total, int unit, QuaxelRandom& r, float chance)
+    {
+        for u : 1; u < 4; u++ {
+            int at = u * unit
+            // Drawn for every phrase, so a returning section sings the same.
+            float roll = r.Unit()
+            int kind = r.Below(3)
+            if roll >= chance { continue }
+            int first = at
+            while first < total && !TuneOn[first] { first++ }
+            if first >= total || first > at + 4 { continue }
+            int previous = at - 1
+            while previous >= 0 && !TuneOn[previous] { previous-- }
+            if previous < 0 || !TuneCadence[previous] || previous + TuneLength[previous] > at - 4 { continue }
+            int degree = TuneDegree[first]
+            if kind == 0 && degree - 2 >= TuneLow {
+                PutNote(at - 4, 2, degree - 2)
+                PutNote(at - 2, 2, degree - 1)
+            }
+            else if kind == 1 { PutNote(at - 2, 2, degree - 1 >= TuneLow ? degree - 1 | degree + 1) }
+            else if degree - 3 >= TuneLow { PutNote(at - 2, 2, degree - 3) }
+        }
+    }
+
+    -PutNote(int s, int length, int degree)
+    {
+        TuneOn[s] = true
+        TuneDegree[s] = degree
+        TuneLength[s] = length
+        TuneCadence[s] = false
+    }
+
+    // Puts an idea at step `at` of the section starting from scale degree
+    // `start`, moved as a whole to fit between low and high, and gives the
+    // degree of its last note.
+    -int PlaceIdea(QuaxelMusicMotif& m, int at, int start, int low, int high)
+    {
+        int first = Math.Clamp(start, low - m.Lowest(), Math.Max(low - m.Lowest(), high - m.Highest()))
+        int degree = first
+        for i : 0; i < m.Count; i++ {
+            int s = at + m.Offset[i]
+            if s >= 128 { break }
+            degree = first + m.Interval[i]
+            // Past the range the line turns back, keeping its steps small.
+            if degree > high { degree = Math.Max(low, 2 * high - degree) }
+            if degree < low { degree = Math.Min(high, 2 * low - degree) }
+            TuneOn[s] = true
+            TuneDegree[s] = degree
+            TuneLength[s] = m.Length[i]
+            TuneCadence[s] = false
+        }
+        return degree
+    }
+
+    // Ends the unit at `at` on a cadence: its last note moves to the arrival
+    // (see Arrival), lands on a stable tone of the chord there and is
+    // approached by step.
+    -Cadence(int at, int unit, bool open, bool last)
+    {
+        int arrival = Arrival(at, unit)
+        for s : arrival; s < at + unit; s++ { TuneOn[s] = false }
+        int before = arrival - 1
+        while before >= at && !TuneOn[before] { before-- }
+        int from = before >= at ? TuneDegree[before] | TuneDegree[Math.Max(0, at)]
+        int chord = ChordAt(arrival)
+        // Closing: the tonic, else its third or fifth. Open: the dominant or
+        // supertonic, else any chord tone but the tonic.
+        int [4] closing = {0, 2, 4, 6}
+        int [4] opening = {4, 1, 6, 2}
+        // A chorus holding back its full close sings the third or fifth.
+        bool held = last && !open && Withheld
+        if held { closing = {2, 4, 0, 6} }
+        int target = NearestChordDegree(chord, from, true)
+        for k : 0; k < 4; k++ {
+            int wanted = open ? opening[k] | closing[k]
+            int candidate = NearestOfClass(wanted, from)
+            if ChordHasDegree(chord, candidate) {
+                target = candidate
+                break
+            }
+        }
+        TuneOn[arrival] = true
+        TuneDegree[arrival] = target
+        // The pauses of the tune are here and nowhere else. A cadence that
+        // closes the section comes home and holds to its end. One left open,
+        // the half cadence inside a section or the dominant a section stops
+        // on before a bigger one, holds half a bar (a beat in a one-bar unit)
+        // and then the tune falls silent on the tension, for the next phrase
+        // or section to resolve.
+        bool home = last && !open
+        TuneLength[arrival] = home ? at + unit - arrival | (unit >= 32 ? 8 | 4)
+        TuneCadence[arrival] = true
+        // A note on a strong beat is no approach: it keeps to the chord.
+        if before < at || before % 8 == 0 { return }
+        // The approach: a step from above, or the leading tone below the tonic
+        // where the mode has one.
+        bool leading = !open && !held && Mod7(target) == 0 && Scale[6] == 11 && Random.Unit() < 0.35
+        int approach = leading ? target - 1 | target + 1
+        // At the edge of the range it comes from the other side.
+        if approach > TuneHigh || approach < TuneLow { approach = 2 * target - approach }
+        if approach >= TuneLow && approach <= TuneHigh { TuneDegree[before] = approach }
+        TuneCadence[before] = true
+        // It leads into the arrival without a gap; before the section comes
+        // home, now and then it is held short instead, the breath before the
+        // resolution.
+        int lead = arrival - before
+        TuneLength[before] = home && lead >= 4 && Random.Unit() < 0.5 ? lead / 2 | lead
+    }
+
+    // The degree of a scale class (0 to 6) nearest to a degree, in range.
+    -int NearestOfClass(int wanted, int near)
+    {
+        int best = -1
+        for octave : 0; octave < 3; octave++ {
+            int degree = wanted + 7 * octave
+            if degree < TuneLow || degree > TuneHigh { continue }
+            if best < 0 || Math.Abs(degree - near) < Math.Abs(best - near) { best = degree }
+        }
+        return best < 0 ? Math.Clamp(wanted, TuneLow, TuneHigh) | best
+    }
+
+    -int Mod7(int degree) { return (degree % 7 + 7) % 7 }
+
+    // Whether a scale degree is a tone of a chord.
+    -bool ChordHasDegree(int chord, int degree)
+    {
+        int relative = (Scale[Mod7(degree)] - RootOf(chord) + 12) % 12
+        return relative == 0 || relative == ThirdOf(chord) || relative == 7
+    }
+
+    // The chord tone nearest a degree within the tune's range, trying above
+    // first when up is set; the degree itself when none is near.
+    -int NearestChordDegree(int chord, int degree, bool up)
+    {
+        for distance : 0; distance < 5; distance++ {
+            int first = up ? degree + distance | degree - distance
+            int second = up ? degree - distance | degree + distance
+            if first >= TuneLow && first <= TuneHigh && ChordHasDegree(chord, first) { return first }
+            if second >= TuneLow && second <= TuneHigh && ChordHasDegree(chord, second) { return second }
+        }
+        return degree
+    }
+
+    // Where notes start, in order.
+    -int [] TuneOnsets(int total)
+    {
+        int [] onsets
+        for s : 0; s < total; s++ {
+            if TuneOn[s] { onsets += s }
+        }
+        return onsets
+    }
+
+    // The erhu sings no sixteenths: a note off the eighth-note grid goes, and
+    // the note before holds through.
+    -DropSixteenths(int total)
+    {
+        int previous = -1
+        for s : 0; s < total; s++ {
+            if !TuneOn[s] { continue }
+            if s % 2 == 1 && !TuneCadence[s] && previous >= 0 {
+                TuneOn[s] = false
+                TuneLength[previous] = Math.Max(TuneLength[previous], s + TuneLength[s] - previous)
+                continue
+            }
+            previous = s
+        }
+    }
+
+    // Beats 1 and 3, and every held note, sound a chord tone. Any other note
+    // may leave the chord as a passing or neighbour tone, resolving by step.
+    // Back to front, so the note a tone resolves to is already settled.
+    -FitToChords(int total)
+    {
+        onsets : TuneOnsets(total)
+        for k : (int)onsets.Len - 1; k >= 0; k-- {
+            int s = onsets[k]
+            int degree = TuneDegree[s]
+            int chord = ChordAt(s)
+            if ChordHasDegree(chord, degree) { continue }
+            int next = k + 1 < onsets.Len ? TuneDegree[onsets[k + 1]] | degree
+            int gap = k + 1 < onsets.Len ? onsets[k + 1] - s | 16
+            bool resolves = Math.Abs(next - degree) == 1 && ChordHasDegree(ChordAt(s + gap), next)
+            bool strong = s % 8 == 0
+            // The step into a cadence may be held: it is the approach.
+            bool approach = TuneCadence[s] && k + 1 < onsets.Len && TuneCadence[onsets[k + 1]]
+            if strong || (gap >= 4 && !approach) || !resolves {
+                // Onto a chord tone, but not the one the note before sings:
+                // snapping neighbours onto the same tone would only repeat it.
+                int before = k > 0 ? TuneDegree[onsets[k - 1]] | -100
+                int snapped = NearestChordDegree(chord, degree, next > degree)
+                int other = NearestChordDegree(chord, degree, next <= degree)
+                if snapped == before && other != before && Math.Abs(other - degree) <= 2 { snapped = other }
+                // Nor one that would leap more than a sixth from the note before.
+                if before != -100 && other != before && Math.Abs(snapped - before) > 5 && Math.Abs(other - before) < Math.Abs(snapped - before) { snapped = other }
+                // Or to the note after: then it snaps toward that one.
+                if k + 1 < onsets.Len && Math.Abs(snapped - next) > 5 {
+                    int toward = next > degree ? 1 | -1
+                    for d : 1; d <= 2; d++ {
+                        int candidate = degree + toward * d
+                        if candidate >= TuneLow && candidate <= TuneHigh && candidate != before && ChordHasDegree(chord, candidate) {
+                            snapped = candidate
+                            break
+                        }
+                    }
+                }
+                TuneDegree[s] = snapped
+            }
+        }
+    }
+
+    // No note three times running: the middle one of three moves to the note
+    // above (a neighbour) between the beats, or to another chord tone on one.
+    -BreakRepeats(int total)
+    {
+        onsets : TuneOnsets(total)
+        for k : 1; k + 1 < onsets.Len; k++ {
+            int s = onsets[k]
+            int degree = TuneDegree[s]
+            if TuneDegree[onsets[k - 1]] != degree || TuneDegree[onsets[k + 1]] != degree { continue }
+            // A cadence's arrival on the beat stays; the weak note after it
+            // moves instead, a step from the note it leads into.
+            if TuneCadence[s] && s % 8 == 0 {
+                int third = onsets[k + 1]
+                if third % 8 == 0 || TuneCadence[third] || k + 2 >= onsets.Len { continue }
+                int lead = TuneDegree[onsets[k + 2]]
+                int step = lead + 1 != degree && lead + 1 <= TuneHigh ? lead + 1 | lead - 1
+                if step != degree && step >= TuneLow { TuneDegree[third] = step }
+                continue
+            }
+            if s % 8 != 0 {
+                // At the ceiling the neighbour is the note below.
+                TuneDegree[s] = degree + 1 <= TuneHigh ? degree + 1 | degree - 1
+                continue
+            }
+            int chord = ChordAt(s)
+            int [6] tries = {2, -2, 1, -1, 3, -3}
+            for t : tries {
+                int candidate = degree + t
+                if candidate >= TuneLow && candidate <= TuneHigh && ChordHasDegree(chord, candidate) {
+                    TuneDegree[s] = candidate
+                    break
+                }
+            }
+        }
+    }
+
+    // Appoggiaturas and suspensions: on a strong beat, a chord tone with time
+    // to spare is now and then sung from the note above, which falls to it by
+    // step halfway through. Where the note before is already that note, it is
+    // held over the beat instead. A phrase's closing note gets one most often,
+    // and the rest more often the higher the tension.
+    -Expressive(int total, QuaxelRandom& r, bool slow)
+    {
+        float chance = slow ? 0.35 | 0.2
+        onsets : TuneOnsets(total)
+        for k : 0; k < onsets.Len; k++ {
+            int s = onsets[k]
+            int next = k + 1 < onsets.Len ? onsets[k + 1] | total
+            int room = Math.Min(next - s, Math.Max(1, TuneLength[s]))
+            // Drawn for every note, so a returning section sings the same.
+            float roll = r.Unit()
+            if s % 8 != 0 || room < 4 { continue }
+            int degree = TuneDegree[s]
+            int upper = degree + 1
+            int chord = ChordAt(s)
+            if upper > TuneHigh || !ChordHasDegree(chord, degree) || ChordHasDegree(chord, upper) || ChordAt(s + room / 2) != chord { continue }
+            bool arrival = TuneCadence[s] && room >= 8
+            // More of them as the tension rises.
+            if roll >= (arrival ? 0.45 | chance * (0.5 + TensionAt[s])) { continue }
+            int before = k > 0 ? onsets[k - 1] | -1
+            // A passing tone before this note resolves to it; it stays put,
+            // unless the passing tone is the note above, which then holds.
+            bool suspended = before >= 0 && TuneDegree[before] == upper
+            if before >= 0 && !suspended && !ChordHasDegree(ChordAt(before), TuneDegree[before]) { continue }
+            int half = room >= 8 ? 4 | 2
+            TuneOn[s + half] = true
+            TuneDegree[s + half] = degree
+            TuneCadence[s + half] = TuneCadence[s]
+            TuneLength[s + half] = Math.Max(1, TuneLength[s] - half)
+            TuneDegree[s] = upper
+            TuneLength[s] = half
+            TuneCadence[s] = false
+            if suspended {
+                TuneOn[s] = false
+                TuneLength[before] = s + half - before
+            }
+        }
+    }
+
+    // Fills thirds with passing tones and repeated notes with upper
+    // neighbours, on weak steps, with the given chance, scaled by the
+    // tension there: a building line fills in, a released one thins out.
+    -Ornament(int total, float chance)
+    {
+        onsets : TuneOnsets(total)
+        for k : 0; k + 1 < onsets.Len; k++ {
+            int a = onsets[k]
+            int b = onsets[k + 1]
+            // Only where the note sounds through: a rest stays a rest.
+            // A passing tone resolves to the next note; nothing comes between.
+            // The goal note rings untouched.
+            if a == GoalStep || !ChordHasDegree(ChordAt(a), TuneDegree[a]) { continue }
+            if b - a < 4 || TuneLength[a] < b - a - 2 || TuneCadence[b] || !Chance01(Math.Min(0.95, chance * (0.4 + 1.2 * TensionAt[a]))) { continue }
+            int mid = a + (b - a) / 2
+            if mid % 2 == 1 { mid-- }
+            if mid <= a || mid % 8 == 0 { continue }
+            int da = TuneDegree[a]
+            int db = TuneDegree[b]
+            int degree = -100
+            if Math.Abs(db - da) == 2 { degree = (da + db) / 2 }
+            else if da == db && da + 1 <= TuneHigh { degree = da + 1 }
+            if degree == -100 { continue }
+            TuneOn[mid] = true
+            TuneDegree[mid] = degree
+            TuneLength[mid] = b - mid
+            TuneCadence[mid] = false
+        }
+    }
+
+    // Lengths, dynamics and pitches. Every note runs into the next one
+    // (legato) but a cadence's, which keeps the length Cadence gave it, pause
+    // and all. Long notes and the high point sing out; the off-beats are
+    // lighter.
+    -Finish(int total, float energy, int climaxAt)
+    {
+        onsets : TuneOnsets(total)
+        for k : 0; k < onsets.Len; k++ {
+            int s = onsets[k]
+            int next = k + 1 < onsets.Len ? onsets[k + 1] | total
+            int gap = next - s
+            int length = TuneCadence[s] ? Math.Min(gap, Math.Max(1, TuneLength[s])) | gap
+            TuneLength[s] = Math.Max(1, Math.Min(length, 32))
+            float velocity = 0.5 + 0.3 * energy
+            if s % 16 == 0 { velocity += 0.15 }
+            else if s % 8 == 0 { velocity += 0.08 }
+            else if s % 2 == 1 { velocity -= 0.08 }
+            if TuneLength[s] >= 6 { velocity += 0.05 }
+            if s >= climaxAt && s < climaxAt + total / 4 { velocity += 0.08 }
+            // Louder as the tension builds; the payoff's first bar rings out.
+            velocity += 0.25 * (TensionAt[s] - 0.5)
+            if Payoff && s < 16 { velocity += 0.12 }
+            // The goal, at last, sung out.
+            if s == GoalStep { velocity += 0.15 }
+            TuneVelocity[s] = Math.Clamp(velocity, 0.2, 1.0)
+            TunePitch[s] = ScaleTone(Math.Max(0, TuneDegree[s]))
+        }
+    }
+}
+T{
+    // The tune keeps to the rules it is written by, in every mode: chord
+    // tones on beats 1 and 3 unless an appoggiatura falls by step to one,
+    // other notes resolving by step, mostly steps, leaps turning back and no
+    // note three times running.
+    TuneFollowsTheRules()
+    {
+        int moves = 0
+        int small = 0
+        int leaps = 0
+        int turned = 0
+        int tunes = 0
+        int sighs = 0
+        for mode : QuaxelMusicMode {
+            for seed : 1; seed <= 6; seed++ {
+                QuaxelMusicComposer composer
+                composer.SetMode(mode)
+                composer.Begin((uint)seed)
+                long start = 0
+                for n : 0; n < 24; n++ {
+                    composer.Context.Danger = n % 6 == 0 ? 0.8 | 0.0
+                    QuaxelMusicNote [] notes
+                    QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                    start += (long)(segment.Bars * 16)
+                    if composer.Carrier < 0 { continue }
+                    tunes++
+                    onsets : composer.TuneOnsets(segment.Bars * 16)
+                    for k : 0; k < onsets.Len; k++ {
+                        int s = onsets[k]
+                        int degree = composer.TuneDegree[s]
+                        bool chordTone = composer.ChordHasDegree(composer.ChordAt(s), degree)
+                        if k + 1 >= onsets.Len {
+                            T.IsTrue(chordTone)
+                            continue
+                        }
+                        int after = onsets[k + 1]
+                        int next = composer.TuneDegree[after]
+                        if !chordTone {
+                            T.IsTrue(Math.Abs(next - degree) == 1)
+                            if s % 8 == 0 {
+                                // An appoggiatura: falls by step to a chord tone soon after.
+                                T.AreEqual(next, degree - 1)
+                                T.IsTrue(after - s <= 4)
+                                T.IsTrue(composer.ChordHasDegree(composer.ChordAt(after), next))
+                                sighs++
+                            }
+                        }
+                        if k >= 1 && k + 1 < onsets.Len { T.IsFalse(composer.TuneDegree[onsets[k - 1]] == degree && next == degree) }
+                        int move = next - degree
+                        moves++
+                        if Math.Abs(move) <= 1 { small++ }
+                        if Math.Abs(move) >= 3 && k + 2 < onsets.Len {
+                            leaps++
+                            int then = composer.TuneDegree[onsets[k + 2]] - next
+                            if then == 0 || (then > 0) != (move > 0) { turned++ }
+                        }
+                    }
+                }
+            }
+        }
+        T.IsTrue(tunes > 60)
+        T.IsTrue(sighs > 20)
+        // Mostly steps and repeats.
+        T.IsTrue(small * 2 > moves)
+        T.IsTrue(leaps * 4 < moves)
+        // Most leaps turn back or rest.
+        T.IsTrue(turned * 3 > leaps * 2)
+    }
+
+    // A closing section's tune ends on the tonic over the tonic chord.
+    ClosingTunesComeHome()
+    {
+        int closed = 0
+        for seed : 1; seed <= 10; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(seed % 2 == 0 ? QuaxelMusicMode.Minor | QuaxelMusicMode.Major)
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                start += (long)(segment.Bars * 16)
+                int total = segment.Bars * 16
+                if composer.Carrier < 0 || composer.Sparse(segment.Section) || composer.Withheld || composer.ChordAt(total - 1) != composer.Tonic() { continue }
+                onsets : composer.TuneOnsets(total)
+                T.AreEqual(composer.Mod7(composer.TuneDegree[onsets[onsets.Len - 1]]), 0)
+                closed++
+            }
+        }
+        T.IsTrue(closed > 20)
+    }
+
+    // The chorus is a hook of long notes, the verse rhythmic.
+    ChorusSingsLongerNotesThanTheVerse()
+    {
+        int chorusNotes = 0
+        int chorusSteps = 0
+        int verseNotes = 0
+        int verseSteps = 0
+        for seed : 1; seed <= 12; seed++ {
+            QuaxelMusicComposer composer
+            composer.Prefer(QuaxelMusicInstrument.Erhu, 0.0)
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                start += (long)(segment.Bars * 16)
+                if composer.Carrier < 0 { continue }
+                bool chorus = segment.Section == QuaxelMusicSection.Chorus
+                if !chorus && segment.Section != QuaxelMusicSection.Verse { continue }
+                onsets : composer.TuneOnsets(segment.Bars * 16)
+                for s : onsets {
+                    if chorus {
+                        chorusNotes++
+                        chorusSteps += composer.TuneLength[s]
+                    }
+                    else {
+                        verseNotes++
+                        verseSteps += composer.TuneLength[s]
+                    }
+                }
+            }
+        }
+        T.IsTrue(chorusNotes > 50 && verseNotes > 50)
+        // Average length, compared without dividing: chorus at least 1.3 times the verse.
+        T.IsTrue(chorusSteps * verseNotes * 10 > verseSteps * chorusNotes * 13)
+    }
+
+    // A chorus that comes back sings its tune again: the same notes, give or
+    // take ornaments, when it returns over the same chords.
+    ChorusBringsItsTuneBack()
+    {
+        int same = 0
+        int compared = 0
+        for seed : 1; seed <= 8; seed++ {
+            QuaxelMusicComposer composer
+            composer.Prefer(QuaxelMusicInstrument.Erhu, 0.0)
+            composer.Begin((uint)seed)
+            int [128] first
+            bool heard = false
+            long start = 0
+            for n : 0; n < 40; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                start += (long)(segment.Bars * 16)
+                if segment.Section != QuaxelMusicSection.Chorus || composer.Carrier < 0 { continue }
+                if !heard {
+                    for s : 0; s < 128; s++ { first[s] = composer.TunePitch[s] }
+                    heard = true
+                    continue
+                }
+                for s : 0; s < 128; s += 8 {
+                    if first[s] > 0 && composer.TunePitch[s] > 0 {
+                        compared++
+                        if first[s] == composer.TunePitch[s] { same++ }
+                    }
+                }
+                break
+            }
+        }
+        T.IsTrue(compared > 15)
+        T.IsTrue(same * 3 > compared * 2)
+    }
+
+    // Each kind of section has its own idea, and a returning one keeps it.
+    IdeasAreKeptPerSong()
+    {
+        QuaxelMusicComposer composer
+        composer.Begin((uint)3)
+        QuaxelRandom a
+        QuaxelRandom b
+        composer.SeedMotif(QuaxelMusicSection.Chorus.Value)
+        uint seed = composer.MotifSeeds[QuaxelMusicSection.Chorus.Value]
+        composer.SeedMotif(QuaxelMusicSection.Chorus.Value)
+        T.IsTrue(seed == composer.MotifSeeds[QuaxelMusicSection.Chorus.Value])
+        a.Begin(seed)
+        b.Begin(seed)
+        QuaxelMusicMotif one = composer.MakeMotif(a, 0)
+        QuaxelMusicMotif two = composer.MakeMotif(b, 0)
+        T.AreEqual(one.Count, two.Count)
+        for i : 0; i < one.Count; i++ { T.AreEqual(one.Interval[i], two.Interval[i]) }
+    }
+}

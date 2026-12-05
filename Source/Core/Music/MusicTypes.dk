@@ -38,7 +38,27 @@ QuaxelMusicInstrument : int
     Erhu,
     // Struck strings in pairs, ringing without dampers: shimmering arpeggios
     // and tremolos.
-    Dulcimer
+    Dulcimer,
+    // The string quartet (see QuaxelMusicEnsemble): bowed strings with a
+    // body, vibrato that blooms as a note is held and a touch of bow.
+    // The first violin sings the tune, or a high line when there is none.
+    Violin,
+    // The second violin: an inner voice, and the tune's answer.
+    SecondViolin,
+    // The viola: the inner voice below it.
+    Viola,
+    // The cello: the bass line.
+    Cello
+}
+
+// Who plays the music. The band draws from every instrument but the
+// quartet's, as the palette and the surroundings weigh them; the string
+// quartet is only its four bowed strings, writing parts of its own over the
+// same harmony, tune and tension.
+QuaxelMusicEnsemble : int
+#@{
+    Band,
+    StringQuartet
 }
 
 // What surrounds the listener, each value from 0 to 1. The music smooths

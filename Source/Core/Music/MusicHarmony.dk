@@ -1,0 +1,231 @@
+// The harmony a section is written over, planned half a bar at a time before
+// any note is placed, so the backing and the tune agree on it.
+//
+// - The verse and the quiet sections use the song's progression, one chord a
+//   bar. The chorus (and the post-chorus and solo that grow out of it) has a
+//   progression of its own, so it arrives somewhere new.
+// - Phrases end in cadences, where the chords move twice a bar: a closing
+//   section goes predominant, dominant, then tonic for its last bar; a
+//   section that leads into a bigger one stops open on the dominant; a period
+//   also pauses on the dominant halfway. Each mode cadences in its own way,
+//   always within its scale: Major and HarmonicMinor IV/iv V I, natural Minor
+//   bVI bVII i (the epic Aeolian cadence), Dorian bVII IV i (its raised sixth
+//   in the IV), Phrygian bvii bII i (the Phrygian cadence).
+//
+// A chord is an id: 0 to 7 the song's progression (Roots, Thirds), 8 to 15
+// the chorus's, then the mode's predominant, dominant and tonic, then the
+// triads on the scale's fifth and fourth degrees (the lament's, see
+// MusicQuartet.dk), then the triad on its sixth (a deceptive cadence's).
+//
+// The quartet's cello may play another note of the chord than its root, or a
+// pedal under it: PlanBass, in semitones above the key, or -1 for the root.
+QuaxelMusicComposer
+{
+    -int [8] ChorusRoots
+    -int [8] ChorusThirds
+    -int ChorusCount
+    -int [3] CadenceRoots
+    -int [3] CadenceThirds
+    // True once AddChord has set the progression from outside: the chorus
+    // then keeps to it too, and a new song does not replace it.
+    -bool CustomChords
+    // The chord id of each half bar of the section being written.
+    -int [16] Plan
+    // The bass of each half bar, in semitones above the key, or -1 for the
+    // chord's root.
+    -int [16] PlanBass
+
+    -int RootOf(int chord)
+    {
+        if chord < 8 { return Roots[chord] }
+        if chord < 16 { return ChorusRoots[chord - 8] }
+        if chord < 19 { return CadenceRoots[chord - 16] }
+        return Scale[ScaleChordDegree(chord)]
+    }
+
+    -int ThirdOf(int chord)
+    {
+        if chord < 8 { return Thirds[chord] }
+        if chord < 16 { return ChorusThirds[chord - 8] }
+        if chord < 19 { return CadenceThirds[chord - 16] }
+        int d = ScaleChordDegree(chord)
+        return (Scale[(d + 2) % 7] - Scale[d] + 12) % 12
+    }
+
+    // The scale degree (0 the tonic) a scale chord stands on.
+    -int ScaleChordDegree(int chord) { return chord == 19 ? 4 | (chord == 20 ? 3 | 5) }
+
+    -int Predominant() { return 16 }
+    // The triads on the scale's fifth degree (v or V) and fourth (iv or IV).
+    -int FifthChord() { return 19 }
+    -int FourthChord() { return 20 }
+    -int Dominant() { return 17 }
+    -int Tonic() { return 18 }
+
+    -ChorusChords(int r1, int t1, int r2, int t2, int r3, int t3, int r4, int t4)
+    {
+        ChorusRoots[0] = r1
+        ChorusThirds[0] = t1
+        ChorusRoots[1] = r2
+        ChorusThirds[1] = t2
+        ChorusRoots[2] = r3
+        ChorusThirds[2] = t3
+        ChorusRoots[3] = r4
+        ChorusThirds[3] = t4
+        ChorusCount = 4
+    }
+
+    -CadenceChords(int pre, int preThird, int dominant, int dominantThird, int tonicThird)
+    {
+        CadenceRoots[0] = pre
+        CadenceThirds[0] = preThird
+        CadenceRoots[1] = dominant
+        CadenceThirds[1] = dominantThird
+        CadenceRoots[2] = 0
+        CadenceThirds[2] = tonicThird
+    }
+
+    // The chorus's progression and the cadence chords of the mode, every
+    // chord within its scale.
+    -PickChorusAndCadence()
+    {
+        int pick = Random.Below(3)
+        Switch (Mode)
+        {
+            case QuaxelMusicMode.Dorian:
+                if pick == 0 { ChorusChords(3, 4, 10, 4, 5, 4, 0, 3) }
+                else if pick == 1 { ChorusChords(10, 4, 5, 4, 0, 3, 3, 4) }
+                else { ChorusChords(5, 4, 3, 4, 10, 4, 0, 3) }
+                CadenceChords(10, 4, 5, 4, 3)
+                break
+            case QuaxelMusicMode.Minor:
+                if pick == 0 { ChorusChords(8, 4, 3, 4, 10, 4, 0, 3) }
+                else if pick == 1 { ChorusChords(5, 3, 8, 4, 3, 4, 10, 4) }
+                else { ChorusChords(3, 4, 10, 4, 8, 4, 0, 3) }
+                CadenceChords(8, 4, 10, 4, 3)
+                break
+            case QuaxelMusicMode.Phrygian:
+                if pick == 0 { ChorusChords(8, 4, 1, 4, 3, 4, 0, 3) }
+                else if pick == 1 { ChorusChords(1, 4, 3, 4, 5, 3, 1, 4) }
+                else { ChorusChords(5, 3, 1, 4, 8, 4, 0, 3) }
+                CadenceChords(10, 3, 1, 4, 3)
+                break
+            case QuaxelMusicMode.HarmonicMinor:
+                if pick == 0 { ChorusChords(8, 4, 5, 3, 7, 4, 0, 3) }
+                else if pick == 1 { ChorusChords(5, 3, 0, 3, 8, 4, 7, 4) }
+                else { ChorusChords(0, 3, 5, 3, 8, 4, 7, 4) }
+                CadenceChords(5, 3, 7, 4, 3)
+                break
+            default:
+                if pick == 0 { ChorusChords(5, 4, 7, 4, 0, 4, 9, 3) }
+                else if pick == 1 { ChorusChords(9, 3, 5, 4, 0, 4, 7, 4) }
+                else { ChorusChords(0, 4, 5, 4, 9, 3, 7, 4) }
+                // ii or IV before V.
+                if Random.Below(2) == 0 { CadenceChords(5, 4, 7, 4, 4) }
+                else { CadenceChords(2, 3, 7, 4, 4) }
+                break
+        }
+    }
+
+    // Whether a section's tune is a sentence rather than a period, fixed for
+    // the song so the harmony and the tune agree.
+    -bool SentenceForm(QuaxelMusicSection section)
+    {
+        SeedMotif(section.Value)
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)7)
+        return r.Unit() < SentenceShare(section)
+    }
+
+    // Where a unit's cadence arrives: the last bar's downbeat of a two-bar
+    // unit, beat 3 of a one-bar one.
+    -int Arrival(int at, int unit) { return at + (unit >= 32 ? unit - 16 | unit / 2) }
+
+    // Plans the section's chords half a bar at a time.
+    -PlanHarmony(QuaxelMusicSection section, int bars, int rotation, bool open, bool sentence)
+    {
+        bool chorusChords = !CustomChords && ChorusCount > 0 && MotifSource(section) == QuaxelMusicSection.Chorus.Value
+        int halves = bars * 2
+        for h : 0; h < 16; h++ { PlanBass[h] = -1 }
+        for h : 0; h < 16; h++ {
+            int bar = Math.Min(h, halves - 1) / 2
+            Plan[h] = chorusChords ? 8 + (bar + rotation) % ChorusCount | (bar + rotation) % ChordCount
+        }
+        if CustomChords { return }
+        int unit = bars * 4
+        // A quiet section's first statement pauses open.
+        if Sparse(section) {
+            int pause = Arrival(0, unit) / 8
+            for h : pause; h < unit / 8; h++ { Plan[h] = Dominant() }
+        }
+        // A period pauses on the dominant halfway.
+        else if !sentence {
+            int middle = Arrival(unit, unit) / 8
+            for h : middle; h < (2 * unit) / 8; h++ { Plan[h] = Dominant() }
+            Plan[middle - 1] = Predominant()
+        }
+        int end = Arrival(3 * unit, unit) / 8
+        // A deceptive cadence falls to the submediant (see MusicIntent.dk).
+        for h : end; h < halves; h++ { Plan[h] = open ? Dominant() | (Twist == 3 ? Submediant() | Tonic()) }
+        Plan[end - 1] = open ? Predominant() | Dominant()
+        if !open { Plan[end - 2] = Predominant() }
+    }
+
+    -int ChordAt(int step) { return Plan[Math.Clamp(step / 8, 0, 15)] }
+
+    // The pitch class (0 to 11) of the bass in a half bar.
+    -int BassClass(int half)
+    {
+        int h = Math.Clamp(half, 0, 15)
+        int offset = PlanBass[h] >= 0 ? PlanBass[h] | RootOf(Plan[h])
+        return (Key + offset) % 12
+    }
+
+    // The first step after `step` where the chord changes, or total.
+    -int ChordSpanEnd(int step, int total)
+    {
+        int h = step / 8
+        int e = h + 1
+        while e * 8 < total && Plan[e] == Plan[h] { e++ }
+        return Math.Min(total, e * 8)
+    }
+}
+T{
+    // A closing section comes home: predominant, dominant, tonic. One that
+    // leads on ends on the dominant, and the chorus has chords of its own.
+    SectionsCadence()
+    {
+        for mode : QuaxelMusicMode {
+            QuaxelMusicComposer composer
+            composer.SetMode(mode)
+            composer.Begin((uint)9)
+            composer.PlanHarmony(QuaxelMusicSection.Verse, 8, 0, false, true)
+            T.AreEqual(composer.Plan[15], composer.Tonic())
+            T.AreEqual(composer.Plan[13], composer.Dominant())
+            T.AreEqual(composer.Plan[12], composer.Predominant())
+            T.IsTrue(composer.Plan[0] < 8)
+            T.AreEqual(composer.RootOf(composer.Tonic()), 0)
+            composer.PlanHarmony(QuaxelMusicSection.Chorus, 8, 0, true, false)
+            T.AreEqual(composer.Plan[15], composer.Dominant())
+            // The period's half cadence.
+            T.AreEqual(composer.Plan[6], composer.Dominant())
+            T.IsTrue(composer.Plan[0] >= 8 && composer.Plan[0] < 16)
+            composer.PlanHarmony(QuaxelMusicSection.Intro, 4, 0, false, false)
+            T.AreEqual(composer.Plan[7], composer.Tonic())
+            T.AreEqual(composer.Plan[6], composer.Dominant())
+            T.AreEqual(composer.ChordSpanEnd(56, 64), 64)
+        }
+    }
+
+    // A progression set from outside is kept everywhere.
+    CustomChordsAreKept()
+    {
+        QuaxelMusicComposer composer
+        composer.Begin((uint)2)
+        composer.ClearChords()
+        composer.AddChord(2, 3)
+        composer.AddChord(7, 4)
+        composer.PlanHarmony(QuaxelMusicSection.Chorus, 8, 0, false, true)
+        for h : 0; h < 16; h++ { T.IsTrue(composer.Plan[h] < 2) }
+    }
+}

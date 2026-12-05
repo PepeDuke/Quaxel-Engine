@@ -1,0 +1,129 @@
+// The tension the music builds and releases, from 0 (at rest) to 1 (at its
+// height), planned for every sixteenth note of a section before the tune is
+// written, and carried from one section to the next.
+//
+// - Each phrase builds a little and lets go where it lands: the small
+//   payoffs.
+// - A section that closes arcs up to its high point and comes back down; one
+//   that leads on keeps climbing, faster as it goes.
+// - The big build: a section leading into the chorus climbs all the way, the
+//   tune reaching its top and landing on the dominant over a drum roll, then
+//   the whole band stops (the grand pause) and the chorus pays it off on its
+//   first downbeat, everyone at once.
+//
+// The tune reads the tension: more passing notes, appoggiaturas and
+// suspensions and more volume as it rises, and the backing swells with it.
+QuaxelMusicComposer
+{
+    // Where the song's tension stands at the end of the last section.
+    -float Tension = 0.3
+    // The tension of each sixteenth note of the section being written.
+    -float [128] TensionAt
+    // Whether the section being written ends on the big build, and whether it
+    // starts on the payoff of one.
+    -bool BigBuild
+    -bool Payoff
+
+    -ForgetTension()
+    {
+        Tension = 0.3
+        BigBuild = false
+        Payoff = false
+    }
+
+    // Whether the section leads into the chorus with the big build: always
+    // from a pre-chorus, else now and then.
+    -bool WantsBigBuild(QuaxelMusicSection section, QuaxelMusicSection next, bool open)
+    {
+        // A string quartet is chamber music: it rises and falls with its
+        // phrases but never stops dead for a chorus.
+        if !open || next != QuaxelMusicSection.Chorus || Sparse(section) || Ensemble == QuaxelMusicEnsemble.StringQuartet { return false }
+        return section == QuaxelMusicSection.PreChorus || Random.Unit() < 0.5
+    }
+
+    // Where the grand pause starts: the last half bar of an eight-bar section,
+    // the last beat of a four-bar one. The tune's dominant ends there.
+    -int PauseFrom(int bars) { return bars * 16 - (bars >= 8 ? 8 | 4) }
+
+    // Plans the section's tension. A payoff starts it at rest; otherwise it
+    // starts where the song stands.
+    -PlanTension(int bars, bool open)
+    {
+        int total = bars * 16
+        int unit = total / 4
+        float from = Payoff ? 0.15 | Math.Clamp(Tension, 0.1, 0.8)
+        float to = BigBuild ? 1.0 | (open ? 0.75 | 0.2)
+        float peak = Math.Clamp(from + 0.35, 0.6, 0.85)
+        // The section that reaches the song's goal climbs highest.
+        if GoalHere { peak = 0.95 }
+        for s : 0; s < 128; s++ {
+            float x = (float)Math.Min(s, total - 1) / (float)total
+            float level = 0.0
+            if open { level = from + (to - from) * x * x }
+            else if x < 0.7 { level = from + (peak - from) * x / 0.7 }
+            else { level = peak + (to - peak) * (x - 0.7) / 0.3 }
+            // Each phrase builds for three quarters of its length and lets go
+            // as it lands.
+            float phase = (float)(s % unit) / (float)unit
+            float wave = phase < 0.75 ? phase / 0.75 | (1.0 - phase) / 0.25
+            // The big build never lets go: the grand pause and the chorus do.
+            if BigBuild && s >= 3 * unit { wave = 1.0 }
+            TensionAt[s] = Math.Clamp(level + 0.2 * (wave - 0.5), 0.0, 1.0)
+        }
+        Tension = to
+    }
+}
+T{
+    // A build climbs to the top and the chorus after it starts at rest; a
+    // closing section comes down from its high point.
+    TensionBuildsAndLetsGo()
+    {
+        QuaxelMusicComposer composer
+        composer.Begin((uint)3)
+        composer.BigBuild = true
+        composer.PlanTension(4, true)
+        T.IsTrue(composer.TensionAt[60] > 0.95)
+        T.IsTrue(composer.TensionAt[8] < composer.TensionAt[40])
+        composer.Payoff = true
+        composer.BigBuild = false
+        composer.PlanTension(8, false)
+        T.IsTrue(composer.TensionAt[0] < 0.2)
+        float high = 0.0
+        for s : 0; s < 128; s++ { high = Math.Max(high, composer.TensionAt[s]) }
+        T.IsTrue(high > 0.6)
+        T.IsTrue(composer.TensionAt[127] < high - 0.2)
+    }
+
+    // The big build stops the whole band for the grand pause, and the chorus
+    // after it comes in on its first downbeat.
+    TheBigBuildPausesThenPaysOff()
+    {
+        int builds = 0
+        int payoffs = 0
+        for seed : 1; seed <= 16; seed++ {
+            QuaxelMusicComposer composer
+            composer.Begin((uint)seed)
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                int total = segment.Bars * 16
+                if composer.BigBuild {
+                    builds++
+                    long pause = start + (long)composer.PauseFrom(segment.Bars)
+                    for note : notes { T.IsTrue(note.Step + (long)note.Length <= pause) }
+                }
+                if composer.Payoff {
+                    T.AreEqual(segment.Section, QuaxelMusicSection.Chorus)
+                    if composer.Carrier >= 0 {
+                        payoffs++
+                        T.IsTrue(composer.TuneOn[0])
+                    }
+                }
+                start += (long)total
+            }
+        }
+        T.IsTrue(builds > 10)
+        T.IsTrue(payoffs > 5)
+    }
+}
