@@ -220,6 +220,22 @@ T{
         T.IsTrue(deceptive > 3)
     }
 
+    // A piece can open straight into a section; the song after its outro
+    // still begins with an intro.
+    PiecesCanSkipTheIntro()
+    {
+        QuaxelMusicComposer composer
+        composer.SetOpening(QuaxelMusicSection.Chorus)
+        composer.Begin((uint)5)
+        QuaxelMusicNote [] notes
+        QuaxelMusicSegment first = composer.ComposeNext(0, notes, false)
+        T.AreEqual(first.Section, QuaxelMusicSection.Chorus)
+        QuaxelMusicComposer plain
+        plain.Begin((uint)5)
+        QuaxelMusicSegment opening = plain.ComposeNext(0, notes, false)
+        T.AreEqual(opening.Section, QuaxelMusicSection.Intro)
+    }
+
     // A late entry moves every note by the delay and still ends on time.
     IdeasCanEnterLate()
     {

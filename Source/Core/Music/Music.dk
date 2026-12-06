@@ -81,6 +81,17 @@ QuaxelMusic
 
     QuaxelMusicEnsemble CurrentEnsemble() { return Inbox.Ensemble }
 
+    // The section the music opens with at Start: the intro's slow wind-up by
+    // default, or straight into another, as a title screen's theme. Songs
+    // after the first still begin with an intro. Set it before Start.
+    SetOpening(QuaxelMusicSection section)
+    {
+        Inbox.Opening = section
+        Inbox.SettingsRevision++
+    }
+
+    QuaxelMusicSection CurrentOpening() { return Inbox.Opening }
+
     // The folder of recorded instruments: each instrument with a sample bank
     // there, named after it (Cello.wav, see MusicSamples.dk), plays from it,
     // the rest stay synthesized; "" synthesizes everything. The engine loads

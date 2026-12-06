@@ -24,6 +24,9 @@ QuaxelTerrainPlacement
     int FootTop
     int FootWide
     int FootDeep
+    // The volume shown in its place instead of Volume, as a game shows the
+    // stump of a prop that was broken, or -1 for Volume itself.
+    int ShownVolume = -1
 }
 
 // One resident slot of terrain data and its render node.
@@ -39,6 +42,8 @@ QuaxelTerrainChunk
     QuaxelTerrainKind [] Kinds
     int [] Surfaces
     int [] PlacementNodes
+    // The index in Placements of each node in PlacementNodes.
+    int [] PlacementIndexes
     // Kept to draw the chunk again from another view (see ViewFrom): full
     // heights, open ground's floor plus the lip (or -1), and the color inputs.
     int [] Raw
@@ -612,6 +617,7 @@ QuaxelTerrain
         for chunk : Chunks {
             for n : 0; n < chunk.PlacementNodes.Len; n++ { world.DestroyNode(chunk.PlacementNodes[n]) }
             chunk.PlacementNodes.Clear()
+            chunk.PlacementIndexes.Clear()
             chunk.Valid = false
         }
         BuildPhase = 0
@@ -662,6 +668,15 @@ QuaxelTerrain
     bool IsReadyWithin(vec3 focus, int radius)
     {
         if BuildPhase != 0 { return false }
+        return HasChunksWithin(focus, radius)
+    }
+
+    // Whether every chunk within Radius chunks of a point stands built, while
+    // streaming goes on elsewhere: a chunk being built is not counted until it
+    // is done, so what stands there holds still. For things that must keep
+    // going as the player walks and new ground streams in.
+    bool HasChunksWithin(vec3 focus, int radius)
+    {
         int centerX = ChunkOf(focus.X)
         int centerZ = ChunkOf(focus.Z)
         for z : centerZ - radius; z <= centerZ + radius; z++ {
@@ -731,8 +746,8 @@ QuaxelTerrain
         int bestX = 0
         int bestZ = 0
         int best = 1000000
-        for z : CenterZ - ResidentRadius; z <= CenterZ + ResidentRadius; z++ {
-            for x : CenterX - ResidentRadius; x <= CenterX + ResidentRadius; x++ {
+        for z : ResidentLow(CenterZ, ViewForward.Z); z <= ResidentHigh(CenterZ, ViewForward.Z); z++ {
+            for x : ResidentLow(CenterX, ViewForward.X); x <= ResidentHigh(CenterX, ViewForward.X); x++ {
                 if FindChunk(x, z) >= 0 { continue }
                 int dx = x - CenterX
                 int dz = z - CenterZ
@@ -1057,13 +1072,23 @@ QuaxelTerrain
         }
     }
 
+    // The resident window along one axis: ResidentRadius chunks each way, and
+    // CameraSideChunks more on the side the camera looks from. Tall ground
+    // there rises into the bottom of the screen from beyond the plain radius,
+    // and would otherwise pop in late.
+    -int ResidentLow(int center, float forward) { return center - ResidentRadius - (forward > 0.1 ? CameraSideChunks | 0) }
+    -int ResidentHigh(int center, float forward) { return center + ResidentRadius + (forward < -0.1 ? CameraSideChunks | 0) }
+
+    -bool IsResident(int x, int z)
+    {
+        return x >= ResidentLow(CenterX, ViewForward.X) && x <= ResidentHigh(CenterX, ViewForward.X) && z >= ResidentLow(CenterZ, ViewForward.Z) && z <= ResidentHigh(CenterZ, ViewForward.Z)
+    }
+
     -int FreeSlot()
     {
         for i : 0; i < Chunks.Len; i++ {
             if !Chunks[i].Valid { return i }
-            int dx = Math.Abs(Chunks[i].X - CenterX)
-            int dz = Math.Abs(Chunks[i].Z - CenterZ)
-            if dx > ResidentRadius || dz > ResidentRadius { return i }
+            if !IsResident(Chunks[i].X, Chunks[i].Z) { return i }
         }
         return -1
     }
@@ -1073,9 +1098,7 @@ QuaxelTerrain
     // no longer wanted: the player turned back while it was being built.
     -bool ClaimSlot(QuaxelWorld& world)
     {
-        int dx = Math.Abs(BuildChunkX - CenterX)
-        int dz = Math.Abs(BuildChunkZ - CenterZ)
-        if dx > ResidentRadius || dz > ResidentRadius { return false }
+        if !IsResident(BuildChunkX, BuildChunkZ) { return false }
         BuildSlot = FreeSlot()
         if BuildSlot < 0 { return false }
         // The slot held a chunk out of range. It stops answering queries, and
@@ -1143,6 +1166,7 @@ QuaxelTerrain
         BuildSlot = -1
         for n : 0; n < Chunks[slot].PlacementNodes.Len; n++ { world.DestroyNode(Chunks[slot].PlacementNodes[n]) }
         Chunks[slot].PlacementNodes.Clear()
+        Chunks[slot].PlacementIndexes.Clear()
         Chunks[slot].Valid = true
         Chunks[slot].Viewed = false
         Chunks[slot].X = BuildChunkX
@@ -1443,9 +1467,58 @@ QuaxelTerrain
                 (float)column * Cell,
                 (float)(Placements[i].Base - SpawnLevel) * Cell + (float)Placements[i].Height * 0.5 * Cell,
                 (float)row * Cell), vec3(Placements[i].VoxelSize, Placements[i].VoxelSize, Placements[i].VoxelSize)))
-            if !world.AttachVoxels(node, Placements[i].Volume) { return false }
-            Animate(world, node, Placements[i].Volume, Placements[i].Column, Placements[i].Row)
+            bool replaced = Placements[i].ShownVolume >= 0
+            if !world.AttachVoxels(node, replaced ? Placements[i].ShownVolume | Placements[i].Volume) { return false }
+            // A replaced prop, such as a stump, holds still.
+            if !replaced { Animate(world, node, Placements[i].Volume, Placements[i].Column, Placements[i].Row) }
             Chunks[slot].PlacementNodes += node
+            Chunks[slot].PlacementIndexes += i
+        }
+        return true
+    }
+
+    // The nearest prop placement within radius of a point whose own volume is
+    // one of volumes and which still shows it, among the chunks built now.
+    // Gives its index in Placements and its node, or -1 and 0.
+    int FindPlacement(QuaxelWorld& world, float x, float z, float radius, int []& volumes, int& node)
+    {
+        int best = -1
+        float nearest = radius
+        node = 0
+        for chunk : Chunks {
+            if !chunk.Valid { continue }
+            for n : 0; n < chunk.PlacementNodes.Len; n++ {
+                int i = chunk.PlacementIndexes[n]
+                if !Placements[i].Prop || Placements[i].ShownVolume >= 0 { continue }
+                bool wanted = false
+                for volume : volumes { if volume == Placements[i].Volume { wanted = true } }
+                if !wanted { continue }
+                vec3 at = world.GetPosition(chunk.PlacementNodes[n])
+                float distance = Math.Hypot(at.X - x, at.Z - z)
+                if distance > nearest { continue }
+                nearest = distance
+                best = i
+                node = chunk.PlacementNodes[n]
+            }
+        }
+        return best
+    }
+
+    QuaxelTerrainPlacement PlacementAt(int i) { return Placements[i] }
+
+    // Shows another volume in a placement's place, now and whenever its chunk
+    // is built again on this layout, and stops its animation. The volume
+    // should share the placement's size, so it sits where the old one stood.
+    bool ReplacePlacement(QuaxelWorld& world, int i, int volume)
+    {
+        if i < 0 || i >= Placements.Len { return false }
+        Placements[i].ShownVolume = volume
+        for chunk : Chunks {
+            for n : 0; n < chunk.PlacementIndexes.Len; n++ {
+                if chunk.PlacementIndexes[n] != i { continue }
+                world.StopClip(chunk.PlacementNodes[n])
+                if !world.AttachVoxels(chunk.PlacementNodes[n], volume) { return false }
+            }
         }
         return true
     }
@@ -1618,7 +1691,10 @@ QuaxelTerrain
     // Writing a column's voxels costs about this many field columns of budget.
     #int VoxelColumnCost = 3
     #int ResidentRadius = 2
-    #int ResidentChunks = 25
+    // Extra chunks kept toward the camera; see ResidentLow.
+    #int CameraSideChunks = 1
+    // Enough for the window with its camera-side row and column: 6 by 6.
+    #int ResidentChunks = 36
     // How far from what a camera looks at the terrain is drawn for its view,
     // in world units. A shot shows less than this around its target: its frame
     // is at most about 8 units from it on the ground.

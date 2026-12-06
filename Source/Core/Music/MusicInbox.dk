@@ -23,6 +23,7 @@ QuaxelMusicInbox
     float BaseTempo = 72.0
     QuaxelMusicMode Mode = QuaxelMusicMode.Major
     QuaxelMusicEnsemble Ensemble = QuaxelMusicEnsemble.Band
+    QuaxelMusicSection Opening = QuaxelMusicSection.Intro
     // Where the sample banks are (QuaxelMusic.SetSampleFolder), or empty.
     QuaxelMusicPath SampleFolder
     // See QuaxelMusicComposer.Prefer: unset instruments play as written.

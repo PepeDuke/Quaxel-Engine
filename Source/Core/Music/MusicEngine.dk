@@ -63,7 +63,7 @@ QuaxelMusicEngine
     QuaxelMusicStatus Publish()
     {
         QuaxelMusicStatus status
-        status.Section = Segments.Len == 0 ? QuaxelMusicSection.Intro | Segments[0].Section
+        status.Section = Segments.Len == 0 ? Composer.Upcoming() | Segments[0].Section
         status.Next = Segments.Len < 2 ? Composer.Upcoming() | Segments[1].Section
         status.Instruments = Segments.Len == 0 ? 0 | Segments[0].Instruments
         status.Energy = Segments.Len == 0 ? 0.0 | Segments[0].Energy
@@ -81,6 +81,7 @@ QuaxelMusicEngine
         Composer.BaseTempo = inbox.BaseTempo
         if Composer.CurrentMode() != inbox.Mode { Composer.SetMode(inbox.Mode) }
         Composer.SetEnsemble(inbox.Ensemble)
+        Composer.SetOpening(inbox.Opening)
         QuaxelMusicPath wanted = inbox.SampleFolder
         if !SampleFolder.Same(wanted) {
             SampleFolder = inbox.SampleFolder

@@ -23,6 +23,9 @@ QuaxelMusicComposer
     -QuaxelMusicContext PendingContext
     // Sections composed since the current song's intro.
     -int SectionsInSong
+    // The section a piece opens with: the intro's slow wind-up, or straight
+    // into another (see SetOpening).
+    -QuaxelMusicSection Opening = QuaxelMusicSection.Intro
     // The instruments the last composed section used.
     -int LastInstruments
     // One pattern per section and instrument, at section * 12 + instrument.
@@ -214,7 +217,7 @@ QuaxelMusicComposer
     // The section the composer has chosen to come after the last composed one.
     QuaxelMusicSection Upcoming()
     {
-        if Pending < 0 { return QuaxelMusicSection.Intro }
+        if Pending < 0 { return History[0] < 0 ? Opening | QuaxelMusicSection.Intro }
         return (QuaxelMusicSection)Pending
     }
 
@@ -242,11 +245,18 @@ QuaxelMusicComposer
         return Compose((QuaxelMusicSection)section, (QuaxelMusicSection)Pending, start, notes)
     }
 
+    // The section the next piece (from Begin) opens with, the intro unless set:
+    // a title screen may want its theme at once. Songs after the first, which
+    // follow an outro, still begin with an intro.
+    SetOpening(QuaxelMusicSection section) { Opening = section }
+
+    QuaxelMusicSection CurrentOpening() { return Opening }
+
     // Picks what follows History[0], weighing the usual song forms against
     // what the last three sections already did.
     QuaxelMusicSection ChooseNext()
     {
-        if History[0] < 0 { return QuaxelMusicSection.Intro }
+        if History[0] < 0 { return Opening }
         float [9] weights
         BaseWeights((QuaxelMusicSection)History[0], weights)
         float total = 0.0
