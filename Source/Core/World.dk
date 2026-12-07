@@ -151,6 +151,10 @@ QuaxelNode
     QuaxelAnimator Animator
     string Socket
     bool SocketMissing
+    // Optional local offset applied in the parent socket's frame before aligning
+    // the follower's grip (e.g. rotating an upper body on a waist socket).
+    vec3 SocketOffsetPosition
+    quat SocketOffsetRotation
     // Explicitly hidden from rendering and shadows (also hides descendants).
     bool Hidden
     // This node and its descendants let effect particles pass through.
@@ -246,6 +250,9 @@ QuaxelWorld
         Nodes[id - 1].Parent = parent
         if Has(id, QuaxelComponents.SocketFollower) { Nodes[id - 1].Mask -= QuaxelComponents.SocketFollower }
         Nodes[id - 1].SocketMissing = false
+        Nodes[id - 1].SocketOffsetPosition = vec3(0.0, 0.0, 0.0)
+        quat identity
+        Nodes[id - 1].SocketOffsetRotation = identity
         return true
     }
 
@@ -545,6 +552,51 @@ QuaxelWorld
         return true
     }
 
+    // Normalized [0, 1) playback phase of a node's current clip.
+    float CurrentClipPhase(int id)
+    {
+        if !Has(id, QuaxelComponents.Animator) { return 0.0 }
+        QuaxelAnimator animator = Nodes[id - 1].Animator
+        return Animations[animator.Animation].NormalizedTime(animator)
+    }
+
+    // Plays clipName starting at normalized phase in [0, 1), preserving stride
+    // cadence across locomotion transitions. No-op if clipName is already playing.
+    bool PlayClipAtPhase(int id, string clipName, float phase)
+    {
+        if !Has(id, QuaxelComponents.Animator) { return false }
+        QuaxelAnimator animator = Nodes[id - 1].Animator
+        int clip = Animations[animator.Animation].FindClip(clipName)
+        if clip < 0 || Animations[animator.Animation].FrameCount(clip) == 0 { return false }
+        if animator.Playing && animator.Clip == clip { return true }
+        animator.Clip = clip
+        animator.Frame = 0
+        animator.Elapsed = 0.0
+        animator.Playing = true
+        animator.Entered = true
+        Animations[animator.Animation].SeekNormalized(animator, phase)
+        Nodes[id - 1].Animator = animator
+        Nodes[id - 1].Volume = Animations[animator.Animation].FrameVolume(clip, animator.Frame)
+        return true
+    }
+
+    // Starts clipName from frame 0 even if that clip is already playing.
+    bool RestartClip(int id, string clipName)
+    {
+        if !Has(id, QuaxelComponents.Animator) { return false }
+        QuaxelAnimator animator = Nodes[id - 1].Animator
+        int clip = Animations[animator.Animation].FindClip(clipName)
+        if clip < 0 || Animations[animator.Animation].FrameCount(clip) == 0 { return false }
+        animator.Clip = clip
+        animator.Frame = 0
+        animator.Elapsed = 0.0
+        animator.Playing = true
+        animator.Entered = false
+        Nodes[id - 1].Animator = animator
+        Nodes[id - 1].Volume = Animations[animator.Animation].FrameVolume(clip, 0)
+        return true
+    }
+
     // Holds the current frame. The next PlayClip starts from the beginning.
     bool StopClip(int id)
     {
@@ -635,9 +687,38 @@ QuaxelWorld
             AttachTransform(id, QuaxelTransform.Make(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)))
         }
         Nodes[id - 1].Socket = socket
+        Nodes[id - 1].SocketOffsetPosition = vec3(0.0, 0.0, 0.0)
+        quat identity
+        Nodes[id - 1].SocketOffsetRotation = identity
         Nodes[id - 1].Mask |= QuaxelComponents.SocketFollower
         FollowSocket(id)
         return true
+    }
+
+    // Sets a local position and rotation offset on a socket follower in the
+    // parent socket's space, applied before aligning the follower's grip.
+    bool SetSocketOffset(int id, vec3 position, quat rotation)
+    {
+        if !Has(id, QuaxelComponents.SocketFollower) { return false }
+        Nodes[id - 1].SocketOffsetPosition = position
+        Nodes[id - 1].SocketOffsetRotation = rotation
+        FollowSocket(id)
+        return true
+    }
+
+    bool SetSocketRotation(int id, quat rotation)
+    {
+        if !Has(id, QuaxelComponents.SocketFollower) { return false }
+        Nodes[id - 1].SocketOffsetRotation = rotation
+        FollowSocket(id)
+        return true
+    }
+
+    quat GetSocketRotation(int id)
+    {
+        quat identity
+        if !Exists(id) { return identity }
+        return Nodes[id - 1].SocketOffsetRotation
     }
 
     -bool OffersSocket(int id, string socket)
@@ -662,12 +743,13 @@ QuaxelWorld
         QuaxelVoxelSocket socket = Volumes[parentVolume].SocketAt(index)
         QuaxelTransform transform = Nodes[id - 1].Transform
         vec3 gripOffset = vec3(0.0, 0.0, 0.0)
-        quat rotation = socket.Rotation
+        quat baseRotation = socket.Rotation * Nodes[id - 1].SocketOffsetRotation
+        quat rotation = baseRotation
         if Has(id, QuaxelComponents.Voxels) {
             int grip = Volumes[Nodes[id - 1].Volume].FindSocket("grip")
             if grip >= 0 {
                 QuaxelVoxelSocket held = Volumes[Nodes[id - 1].Volume].SocketAt(grip)
-                rotation = socket.Rotation * held.Rotation.Inverse()
+                rotation = baseRotation * held.Rotation.Inverse()
                 gripOffset = vec3(
                     held.Position.X * transform.Scale.X,
                     held.Position.Y * transform.Scale.Y,
@@ -677,7 +759,7 @@ QuaxelWorld
         transform.Rotation = rotation
         transform.FacingX = 0.0
         transform.FacingZ = 1.0
-        transform.Position = socket.Position - rotation.Rotate(gripOffset)
+        transform.Position = socket.Position + socket.Rotation.Rotate(Nodes[id - 1].SocketOffsetPosition) - rotation.Rotate(gripOffset)
         Nodes[id - 1].Transform = transform
     }
 
@@ -1097,6 +1179,68 @@ T{
         world.SetActiveCamera(id)
         world.DestroyNode(id)
         T.AreEqual(world.ActiveCamera, 0)
+    }
+
+    SocketRotationOffsetRotatesChildAndChainedFollowerAroundGrip()
+    {
+        QuaxelWorld world()
+        int lowerVol = world.CreateVolume(3, 3, 3)
+        world.AddSocket(lowerVol, "waist", 1.0, 2.0, 1.0, QuaxelRotation.FromDegrees(0.0, 0.0, 0.0))
+        int lower = world.CreateNode()
+        world.AttachTransform(lower, QuaxelTransform.Make(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)))
+        world.AttachVoxels(lower, lowerVol)
+
+        int upperVol = world.CreateVolume(3, 5, 3)
+        // Grip at bottom-center (1, 0, 1) -> 2 units below center. Hand forward along +Z at (1, 2, 2).
+        world.AddSocket(upperVol, "grip", 1.0, 0.0, 1.0, QuaxelRotation.FromDegrees(0.0, 0.0, 0.0))
+        world.AddSocket(upperVol, "hand", 1.0, 2.0, 2.0, QuaxelRotation.FromDegrees(0.0, 0.0, 0.0))
+        int upper = world.CreateNode()
+        world.AttachVoxels(upper, upperVol)
+        T.IsTrue(world.AttachToSocket(upper, lower, "waist"))
+
+        int weaponVol = world.CreateVolume(1, 1, 1)
+        int weapon = world.CreateNode()
+        world.AttachVoxels(weapon, weaponVol)
+        T.IsTrue(world.AttachToSocket(weapon, upper, "hand"))
+
+        // Rotate upper body +90 deg yaw (+Z turns to +X) around the waist grip.
+        T.IsTrue(world.SetSocketRotation(upper, QuaxelRotation.FromDegrees(90.0, 0.0, 0.0)))
+        world.UpdateSockets()
+        vec3 handPos = world.WorldPosition(weapon)
+        // Lower waist is at (0, 1, 0); upper center is 2 above at (0, 3, 0); hand was +1 along +Z, now +1 along +X.
+        T.IsTrue(Math.Abs(handPos.X - 1.0) < 0.0001)
+        T.IsTrue(Math.Abs(handPos.Y - 3.0) < 0.0001)
+        T.IsTrue(Math.Abs(handPos.Z) < 0.0001)
+    }
+
+    PlayClipAtPhasePreservesNormalizedStrideAndRestartResets()
+    {
+        QuaxelWorld world()
+        int anim = world.CreateAnimation()
+        world.AddAnimationClip(anim, "walk", true)
+        int v0 = world.CreateVolume(1, 1, 1)
+        int v1 = world.CreateVolume(1, 1, 1)
+        int v2 = world.CreateVolume(1, 1, 1)
+        int v3 = world.CreateVolume(1, 1, 1)
+        world.AddAnimationFrame(anim, v0, 250)
+        world.AddAnimationFrame(anim, v1, 250)
+        world.AddAnimationClip(anim, "run", true)
+        world.AddAnimationFrame(anim, v2, 100)
+        world.AddAnimationFrame(anim, v3, 100)
+        int node = world.CreateNode()
+        world.AttachAnimator(node, anim)
+        world.PlayClip(node, "walk")
+        world.AdvanceAnimations(0.375)
+        float phase = world.CurrentClipPhase(node)
+        T.IsTrue(Math.Abs(phase - 0.75) < 0.001)
+        T.IsTrue(world.PlayClipAtPhase(node, "run", phase))
+        T.AreEqual(world.CurrentClipName(node), "run")
+        QuaxelAnimator afterRun = world.GetAnimator(node)
+        T.AreEqual(afterRun.Frame, 1)
+        T.IsTrue(Math.Abs(world.CurrentClipPhase(node) - 0.75) < 0.001)
+        T.IsTrue(world.RestartClip(node, "run"))
+        QuaxelAnimator restarted = world.GetAnimator(node)
+        T.AreEqual(restarted.Frame, 0)
     }
 }
 

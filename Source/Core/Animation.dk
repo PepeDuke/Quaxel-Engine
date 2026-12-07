@@ -122,6 +122,62 @@ QuaxelVoxelAnimation
 
     string ClipName(int clip) { return Clips[clip].Name }
 
+    bool IsLooping(int clip) { return Clips[clip].Looping }
+
+    // Total playback duration of a clip in seconds.
+    float ClipDuration(int clip)
+    {
+        if clip < 0 || clip >= Clips.Len { return 0.0 }
+        QuaxelVoxelClip target = Clips[clip]
+        float total = 0.0
+        for i : 0; i < target.FrameCount; i++ { total += Frames[target.FirstFrame + i].Seconds }
+        return total
+    }
+
+    // Current playback position as a normalized fraction in [0, 1).
+    float NormalizedTime(QuaxelAnimator& animator)
+    {
+        if animator.Clip < 0 || animator.Clip >= Clips.Len { return 0.0 }
+        float total = ClipDuration(animator.Clip)
+        if total <= 0.0 { return 0.0 }
+        QuaxelVoxelClip target = Clips[animator.Clip]
+        float spent = 0.0
+        for i : 0; i < animator.Frame && i < target.FrameCount; i++ { spent += Frames[target.FirstFrame + i].Seconds }
+        spent += Math.Max(0.0, animator.Elapsed)
+        return Math.Clamp(spent / total, 0.0, 0.999999)
+    }
+
+    // Positions the animator at normalized phase in [0, 1) without triggering past calls.
+    SeekNormalized(QuaxelAnimator& animator, float phase)
+    {
+        if animator.Clip < 0 || animator.Clip >= Clips.Len { return }
+        QuaxelVoxelClip target = Clips[animator.Clip]
+        if target.FrameCount <= 0 { return }
+        float total = ClipDuration(animator.Clip)
+        if total <= 0.0 {
+            animator.Frame = 0
+            animator.Elapsed = 0.0
+            return
+        }
+        float normalized = phase
+        if target.Looping {
+            normalized = Math.Mod(normalized, 1.0)
+            if normalized < 0.0 { normalized += 1.0 }
+        } else {
+            normalized = Math.Clamp(normalized, 0.0, 0.999999)
+        }
+        float remaining = normalized * total
+        for i : 0; i < target.FrameCount; i++ {
+            float held = Frames[target.FirstFrame + i].Seconds
+            if remaining < held || i + 1 == target.FrameCount {
+                animator.Frame = i
+                animator.Elapsed = Math.Min(remaining, held)
+                return
+            }
+            remaining -= held
+        }
+    }
+
     // A clip that plays once stops on its last frame.
     Advance(QuaxelAnimator& animator, float deltaSeconds)
     {
@@ -251,6 +307,28 @@ T{
         animator.Speed = 0.0
         animation.Advance(animator, 10.0)
         T.AreEqual(animator.Frame, 1)
+    }
+
+    NormalizedTimeAndSeekPreservePhaseAcrossUnevenFrames()
+    {
+        QuaxelVoxelAnimation animation()
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 200)
+        animation.AddFrame(1, 300)
+        animation.AddFrame(2, 500)
+        T.IsTrue(Math.Abs(animation.ClipDuration(0) - 1.0) < 0.0001)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animation.Advance(animator, 0.35)
+        T.AreEqual(animator.Frame, 1)
+        T.IsTrue(Math.Abs(animation.NormalizedTime(animator) - 0.35) < 0.001)
+        animation.SeekNormalized(animator, 0.75)
+        T.AreEqual(animator.Frame, 2)
+        T.IsTrue(Math.Abs(animator.Elapsed - 0.25) < 0.001)
+        // Wrapping a looping phase past 1.0 lands cleanly in the clip.
+        animation.SeekNormalized(animator, 1.1)
+        T.AreEqual(animator.Frame, 0)
+        T.IsTrue(Math.Abs(animator.Elapsed - 0.1) < 0.001)
     }
 }
 

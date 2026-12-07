@@ -1,0 +1,232 @@
+// Reusable horizontal angle math and a data-driven 2D locomotion blendspace
+// for flipbook voxel rigs. Games register named clips at 2D points in local
+// velocity space (X = strafe left/right, Y = forward/back), and the blendspace
+// smoothly damps the 2D vector, selects the active clip with hysteresis, and
+// scales playback speed to match movement velocity.
+QuaxelAngle
+#{
+    #float Pi = 3.14159265
+    #float TwoPi = 6.28318531
+    #float DegToRad = 0.0174532925
+    #float RadToDeg = 57.2957795
+
+    // Wraps an angle in radians to (-Pi, Pi].
+    float Wrap(float radians)
+    {
+        float a = Math.Mod(radians + Pi, TwoPi)
+        if a < 0.0 { a += TwoPi }
+        return a - Pi
+    }
+
+    // Signed horizontal angle in radians from `from` to `to` on XZ.
+    // Positive turns +Z toward +X (character's left in Quaxel's right-handed space).
+    float SignedAngleXZ(vec3 from, vec3 to)
+    {
+        float fLen = Math.Hypot(from.X, from.Z)
+        float tLen = Math.Hypot(to.X, to.Z)
+        if fLen <= 0.0001 || tLen <= 0.0001 { return 0.0 }
+        float fx = from.X / fLen
+        float fz = from.Z / fLen
+        float tx = to.X / tLen
+        float tz = to.Z / tLen
+        float dotLeft = tx * fz - tz * fx
+        float dotForward = tx * fx + tz * fz
+        return Math.Atan2(dotLeft, dotForward)
+    }
+
+    // Rotates a unit XZ vector left (+radians) or right (-radians).
+    vec3 TurnLeftXZ(vec3 v, float radians)
+    {
+        float c = Math.Cos(radians)
+        float s = Math.Sin(radians)
+        return Math.Normalize(vec3(v.X * c + v.Z * s, 0.0, v.Z * c - v.X * s))
+    }
+
+    // Unit XZ vector perpendicular to forward, pointing to its left (+X when forward is +Z).
+    vec3 LeftOfXZ(vec3 forward)
+    {
+        return Math.Normalize(vec3(forward.Z, 0.0, -forward.X))
+    }
+
+    float MoveTowards(float current, float target, float maxDelta)
+    {
+        float diff = target - current
+        if Math.Abs(diff) <= maxDelta { return target }
+        return current + (diff > 0.0 ? maxDelta | -maxDelta)
+    }
+
+    // Frame-rate independent exponential smoothing toward target.
+    float Damp(float current, float target, float rate, float deltaSeconds)
+    {
+        if rate <= 0.0 || deltaSeconds <= 0.0 { return current }
+        float alpha = 1.0 - Math.Exp(-rate * deltaSeconds)
+        return Math.Lerp(current, target, alpha)
+    }
+
+    float DampAngle(float current, float target, float rate, float deltaSeconds)
+    {
+        float diff = Wrap(target - current)
+        return Wrap(current + diff * (1.0 - Math.Exp(-Math.Max(0.0, rate) * Math.Max(0.0, deltaSeconds))))
+    }
+
+    // Moves a unit XZ facing toward targetDir by at most maxRadians.
+    vec3 RotateTowardXZ(vec3 current, vec3 targetDir, float maxRadians)
+    {
+        float diff = SignedAngleXZ(current, targetDir)
+        if Math.Abs(diff) <= maxRadians { return Math.Normalize(vec3(targetDir.X, 0.0, targetDir.Z)) }
+        float step = diff > 0.0 ? maxRadians | -maxRadians
+        return TurnLeftXZ(current, step)
+    }
+}
+
+// One clip placed in 2D local locomotion space.
+// Point.X = strafe (+1 left, -1 right), Point.Y = forward (+1 forward, -1 back).
+QuaxelBlendSample2D
+{
+    string Clip
+    vec2 Point
+    // World speed at which this clip plays at 1.0x. Zero keeps 1.0x (e.g. idle).
+    float ReferenceSpeed
+    float MinSpeedScale = 0.45
+    float MaxSpeedScale = 2.5
+    // True for cyclic gait clips whose normalized stride phase should carry over.
+    bool SyncPhase = true
+}
+
+// Smoothly damps a 2D locomotion vector and selects the nearest registered clip
+// with hysteresis and velocity-matched playback speed.
+QuaxelBlendSpace2D
+{
+    QuaxelBlendSample2D [] Samples
+    // Exponential damping rate for CurrentParam toward the incoming 2D vector.
+    float ParamSmoothRate = 14.0
+    // Distance advantage given to the currently active sample to prevent boundary jitter.
+    float Hysteresis = 0.14
+    vec2 CurrentParam
+    int ActiveSample = -1
+
+    Clear()
+    {
+        Samples.Clear()
+        ActiveSample = -1
+        CurrentParam = vec2(0.0, 0.0)
+    }
+
+    int Count() { return (int)Samples.Len }
+
+    bool AddSample(string clip, vec2 point, float referenceSpeed, bool syncPhase)
+    {
+        if Length(clip) == 0 { return false }
+        QuaxelBlendSample2D sample
+        sample.Clip = clip
+        sample.Point = point
+        sample.ReferenceSpeed = referenceSpeed
+        sample.SyncPhase = syncPhase
+        Samples += sample
+        return true
+    }
+
+    bool AddSampleScaled(string clip, vec2 point, float referenceSpeed, float minScale, float maxScale, bool syncPhase)
+    {
+        if !AddSample(clip, point, referenceSpeed, syncPhase) { return false }
+        Samples[(int)Samples.Len - 1].MinSpeedScale = minScale
+        Samples[(int)Samples.Len - 1].MaxSpeedScale = maxScale
+        return true
+    }
+
+    Reset(vec2 initialParam)
+    {
+        CurrentParam = initialParam
+        ActiveSample = -1
+    }
+
+    // Damps CurrentParam toward targetParam and writes the selected clip name,
+    // velocity-scaled animation speed, and whether stride phase should sync.
+    bool Evaluate(vec2 targetParam, float speed, float deltaSeconds, string& outClip, float& outSpeedScale, bool& outSyncPhase)
+    {
+        if Samples.Len == 0 { return false }
+        if deltaSeconds > 0.0 {
+            CurrentParam.X = QuaxelAngle.Damp(CurrentParam.X, targetParam.X, ParamSmoothRate, deltaSeconds)
+            CurrentParam.Y = QuaxelAngle.Damp(CurrentParam.Y, targetParam.Y, ParamSmoothRate, deltaSeconds)
+        } else {
+            CurrentParam = targetParam
+        }
+        int best = 0
+        float bestScore = 1000000.0
+        for i : 0; i < (int)Samples.Len; i++ {
+            float dx = CurrentParam.X - Samples[i].Point.X
+            float dy = CurrentParam.Y - Samples[i].Point.Y
+            float dist = Math.Hypot(dx, dy)
+            if i == ActiveSample { dist = Math.Max(0.0, dist - Hysteresis) }
+            if dist < bestScore {
+                bestScore = dist
+                best = i
+            }
+        }
+        ActiveSample = best
+        QuaxelBlendSample2D picked = Samples[best]
+        outClip = picked.Clip
+        outSyncPhase = picked.SyncPhase
+        if picked.ReferenceSpeed > 0.01 {
+            outSpeedScale = Math.Clamp(speed / picked.ReferenceSpeed, picked.MinSpeedScale, picked.MaxSpeedScale)
+        } else {
+            outSpeedScale = 1.0
+        }
+        return true
+    }
+}
+T{
+    AngleHelpersFollowRightHandLeftConvention()
+    {
+        vec3 fwd = vec3(0.0, 0.0, 1.0)
+        vec3 left = vec3(1.0, 0.0, 0.0)
+        vec3 right = vec3(-1.0, 0.0, 0.0)
+        vec3 back = vec3(0.0, 0.0, -1.0)
+        T.IsTrue(Math.Abs(QuaxelAngle.SignedAngleXZ(fwd, left) - QuaxelAngle.Pi * 0.5) < 0.001)
+        T.IsTrue(Math.Abs(QuaxelAngle.SignedAngleXZ(fwd, right) + QuaxelAngle.Pi * 0.5) < 0.001)
+        T.IsTrue(Math.Abs(Math.Abs(QuaxelAngle.SignedAngleXZ(fwd, back)) - QuaxelAngle.Pi) < 0.001)
+        vec3 turned = QuaxelAngle.TurnLeftXZ(fwd, QuaxelAngle.Pi * 0.5)
+        T.IsTrue(turned.Dot(left) > 0.999)
+        vec3 stepped = QuaxelAngle.RotateTowardXZ(fwd, left, 0.25)
+        T.IsTrue(Math.Abs(QuaxelAngle.SignedAngleXZ(fwd, stepped) - 0.25) < 0.001)
+    }
+
+    BlendSpaceSelects2DDirectionSpeedTiersAndHysteresis()
+    {
+        QuaxelBlendSpace2D space
+        space.ParamSmoothRate = 40.0
+        space.Hysteresis = 0.12
+        T.IsTrue(space.AddSample("idle", vec2(0.0, 0.0), 0.0, false))
+        T.IsTrue(space.AddSample("walk", vec2(0.0, 0.45), 2.0, true))
+        T.IsTrue(space.AddSample("run", vec2(0.0, 1.0), 4.0, true))
+        T.IsTrue(space.AddSample("strafe_l", vec2(0.9, 0.0), 3.4, true))
+        T.IsTrue(space.AddSample("strafe_r", vec2(-0.9, 0.0), 3.4, true))
+        T.IsTrue(space.AddSample("walk_back", vec2(0.0, -0.9), 3.0, true))
+
+        string clip = ""
+        float scale = 1.0
+        bool sync = false
+        T.IsTrue(space.Evaluate(vec2(0.0, 0.0), 0.0, 0.0, clip, scale, sync))
+        T.AreEqual(clip, "idle")
+        T.AreEqual(scale, 1.0)
+        T.IsFalse(sync)
+
+        // Full speed forward selects run at 1.0x speed.
+        T.IsTrue(space.Evaluate(vec2(0.0, 1.0), 4.0, 0.0, clip, scale, sync))
+        T.AreEqual(clip, "run")
+        T.IsTrue(Math.Abs(scale - 1.0) < 0.01)
+        T.IsTrue(sync)
+
+        // Slight wobble across the walk/run midpoint stays on run due to hysteresis.
+        T.IsTrue(space.Evaluate(vec2(0.0, 0.7), 2.8, 0.0, clip, scale, sync))
+        T.AreEqual(clip, "run")
+
+        // Moving cleanly left selects strafe_l, right selects strafe_r, backward selects walk_back.
+        T.IsTrue(space.Evaluate(vec2(0.9, 0.0), 3.4, 0.0, clip, scale, sync))
+        T.AreEqual(clip, "strafe_l")
+        T.IsTrue(space.Evaluate(vec2(-0.9, 0.0), 3.4, 0.0, clip, scale, sync))
+        T.AreEqual(clip, "strafe_r")
+        T.IsTrue(space.Evaluate(vec2(0.0, -0.9), 3.0, 0.0, clip, scale, sync))
+        T.AreEqual(clip, "walk_back")
+    }
+}
