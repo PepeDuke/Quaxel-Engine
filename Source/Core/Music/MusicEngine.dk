@@ -18,8 +18,11 @@ QuaxelMusicEngine
     // Sixteenth notes since the music started, and frames into the current one.
     -long Step
     -int StepFrame
-    // 10000 frames is a sixteenth note at 72 beats a minute.
+    // 10000 frames is a sixteenth note at 72 beats a minute. FramesPerStep
+    // is the step playing, BaseFramesPerStep the section's tempo before a
+    // ritardando broadens it.
     -int FramesPerStep = 10000
+    -int BaseFramesPerStep = 10000
     -QuaxelMusicVoice [] Voices
     // A recorded bank for each instrument that has one in SampleFolder (see
     // MusicSamples.dk); the others are synthesized.
@@ -35,8 +38,9 @@ QuaxelMusicEngine
     // Grief from deaths, fading over about a minute; it adds to the game's
     // own Aftermath.
     -float Grief
-    // The inbox's Starts and SettingsRevision already acted on.
+    // The inbox's Starts, Finales and SettingsRevision already acted on.
     -int StartsSeen
+    -int FinalesSeen
     -int SettingsSeen
 
     // Takes what the game has asked for since the last block: levels and
@@ -55,6 +59,10 @@ QuaxelMusicEngine
         if inbox.Starts != StartsSeen {
             StartsSeen = inbox.Starts
             Start(inbox.Seed, inbox.StartContext)
+        }
+        if inbox.Finales != FinalesSeen {
+            FinalesSeen = inbox.Finales
+            PlayFinale()
         }
         if !inbox.WantPlaying { Playing = false }
     }
@@ -158,7 +166,53 @@ QuaxelMusicEngine
 
     -ApplyTempo(float beatsPerMinute)
     {
-        FramesPerStep = (int)(48000.0 * 60.0 / (beatsPerMinute * 4.0) + 0.5)
+        BaseFramesPerStep = (int)(48000.0 * 60.0 / (beatsPerMinute * 4.0) + 0.5)
+        FramesPerStep = BaseFramesPerStep
+    }
+
+    // How much longer a step lasts than the section's tempo gives it: 1, or
+    // up to 1.2 as the section's ritardando broadens towards its end.
+    -float Broadening(long step)
+    {
+        for segment : Segments {
+            long end = segment.StartStep + (long)(segment.Bars * 16)
+            if step < segment.StartStep || step >= end { continue }
+            long into = step - (end - (long)segment.Broaden)
+            if segment.Broaden <= 0 || into < 0 { return 1.0 }
+            return 1.0 + 0.2 * (float)(into + 1) / (float)segment.Broaden
+        }
+        return 1.0
+    }
+
+    -int FramesOfStep(long step)
+    {
+        float broadening = Broadening(step)
+        return broadening == 1.0 ? BaseFramesPerStep | (int)((float)BaseFramesPerStep * broadening + 0.5)
+    }
+
+    // Frames from the start of a step for a number of steps, as they will
+    // play, ritardando and all.
+    -int FramesFor(long step, int steps)
+    {
+        int frames = 0
+        for s : 0; s < steps; s++ { frames += FramesOfStep(step + (long)s) }
+        return frames
+    }
+
+    // The last blow (QuaxelMusic.Finale): notes still to come are dropped,
+    // held ones let go, and the composer's closing chord sounds at once.
+    // Nothing more is written until the next Start.
+    -PlayFinale()
+    {
+        if !Playing { return }
+        while Notes.Len > NextNote { Notes-- }
+        for i : 0; i < Voices.Len; i++ {
+            if Voices[i].Active { Voices[i].Release(4800) }
+        }
+        QuaxelMusicNote [] last
+        Composer.Finale(Step, last)
+        for note : last { StartVoice(note) }
+        Playing = false
     }
 
     // Moves the smoothed surroundings towards the reported ones. Danger rises
@@ -201,6 +255,7 @@ QuaxelMusicEngine
     -BreakOff()
     {
         Segments[0].Bars = (int)((Step - Segments[0].StartStep) / 16)
+        Segments[0].Broaden = 0
         while Notes.Len > NextNote { Notes-- }
         for i : 0; i < Voices.Len; i++ {
             if !Voices[i].Active { continue }
@@ -221,6 +276,7 @@ QuaxelMusicEngine
             ApplyTempo(Segments[0].Tempo)
         }
         if Segments.Len == 1 && Step >= Segments[0].StartStep + (long)(Segments[0].Bars * 16 - 16) { ComposeAhead(false) }
+        FramesPerStep = FramesOfStep(Step)
         while NextNote < Notes.Len && Notes[NextNote].Step <= Step {
             if Notes[NextNote].Step == Step { StartVoice(Notes[NextNote]) }
             NextNote++
@@ -233,10 +289,17 @@ QuaxelMusicEngine
         bool restrike = note.Instrument == QuaxelMusicInstrument.Pluck || note.Instrument == QuaxelMusicInstrument.Dulcimer
         int active = 0
         int quietest = -1
+        // A bowed string's note that ends where this one starts, at another
+        // pitch: the bow carries on into this one (legato) where the
+        // composer slurs it, or, left to the player, when it is a quarter
+        // note or longer; quicker notes take a bow of their own.
+        bool slurred = note.Bow == QuaxelMusicBow.Slur || (note.Bow == QuaxelMusicBow.Auto && note.Length >= 4)
+        int before = -1
         for i : 0; i < Voices.Len; i++ {
             if !Voices[i].Active { continue }
             active++
             if restrike && Voices[i].Instrument == note.Instrument && Voices[i].Pitch == note.Pitch { Voices[i].FadeOut(240) }
+            if Voices[i].Instrument == note.Instrument && Voices[i].Bowed() && Voices[i].Pitch != note.Pitch && Voices[i].EndStep == note.Step && slurred { before = i }
             if quietest < 0 || Voices[i].Loudness() < Voices[quietest].Loudness() { quietest = i }
         }
         // Crowded: the quietest voice fades out quickly to make room.
@@ -250,8 +313,28 @@ QuaxelMusicEngine
         if slot == Voices.Len { Voices++ }
         VoiceSeed = VoiceSeed * (uint)1664525 + (uint)1013904223
         Voices[slot].Start(note, FramesPerStep, VoiceSeed)
+        Voices[slot].EndStep = note.Step + (long)note.Length
+        Voices[slot].Wait = (int)(Math.Clamp(note.Late, 0.0, 0.25) * 48000.0)
+        // A bowed note lasts as its steps will play, through a ritardando.
+        if Voices[slot].Bowed() { Voices[slot].Hold = FramesFor(note.Step, note.Length) }
         int bank = note.Instrument.Value
-        if bank < Banks.Len && Banks[bank].Loaded() { Voices[slot].UseSamples(Banks[bank].Begin(note.Pitch, note.Velocity)) }
+        if bank < Banks.Len && Banks[bank].Loaded() { Voices[slot].UseSamples(Banks[bank].BeginTake(note.Pitch, note.Velocity, note.Take)) }
+        if before >= 0 && before != slot && Voices[before].Active {
+            // Past the recording's bite, 80 ms in, but not past its loop.
+            int skip = 0
+            if Voices[slot].Sampled {
+                QuaxelMusicSampleZone zone = Banks[bank].Zones[Voices[slot].Playhead.Zone]
+                skip = (int)(0.08 * (float)Banks[bank].Rate)
+                skip = Math.Min(skip, zone.LoopEnd > 0 ? zone.LoopStart | zone.Length / 4)
+            }
+            // Left to the player it slides over a step to a fourth; else
+            // where the composer asks.
+            bool glide = note.Bow == QuaxelMusicBow.Auto ? Math.Abs(note.Pitch - Voices[before].Pitch) <= 5 | note.Glide
+            Voices[slot].Join(Voices[before].Pitch, skip, glide)
+            // The note before hands over within 80 ms of this one starting,
+            // instead of ringing on.
+            Voices[before].FadeOut(3840 + Voices[slot].Wait)
+        }
     }
 
     // Adds a block of 800 stereo frames to the mix, in sample units.
@@ -274,15 +357,19 @@ QuaxelMusicEngine
                 if !Voices[i].Active { continue }
                 int instrument = Voices[i].Instrument.Value
                 float audible = (Muted & (1 << instrument)) != 0 ? 0.0 | 1.0
+                // A note that starts late sounds from part way into the block.
+                int wait = Math.Min(Voices[i].Wait, count)
+                Voices[i].Wait -= wait
+                if wait == count { continue }
                 if Voices[i].Sampled {
                     // The bank plays from the voice's cursor; the voice shapes it.
                     QuaxelMusicSampleCursor cursor = Voices[i].Playhead
                     float [800] played
-                    Banks[instrument].Play(cursor, played, count)
+                    Banks[instrument].Play(cursor, played, count - wait)
                     Voices[i].Playhead = cursor
-                    Voices[i].RenderSampled(played, music, send, done, count, audible)
+                    Voices[i].RenderSampled(played, music, send, done + wait, count - wait, audible)
                 }
-                else { Voices[i].Render(music, send, done, count, audible) }
+                else { Voices[i].Render(music, send, done + wait, count - wait, audible) }
             }
             done += count
             StepFrame += count
@@ -297,5 +384,30 @@ QuaxelMusicEngine
         Limiter.Process(music)
         float volume = Math.Clamp(Volume, 0.0, 1.0)
         for i : 0; i < 1600; i++ { mix[i] += music[i] * volume }
+    }
+}
+T{
+    // A section's ritardando lengthens its last steps, up to a fifth, and
+    // the next section is back in tempo; one without keeps its tempo.
+    TheRitardandoBroadensTheEnd()
+    {
+        QuaxelMusicEngine engine
+        engine.ApplyTempo(72.0)
+        QuaxelMusicSegment closing
+        closing.Bars = 4
+        closing.Broaden = 8
+        engine.Segments += closing
+        QuaxelMusicSegment after
+        after.StartStep = 64
+        after.Bars = 4
+        engine.Segments += after
+        int base = engine.BaseFramesPerStep
+        T.AreEqual(engine.FramesOfStep(55), base)
+        T.IsTrue(engine.FramesOfStep(56) > base)
+        T.IsTrue(engine.FramesOfStep(60) > engine.FramesOfStep(56))
+        T.AreEqual(engine.FramesOfStep(63), (int)((float)base * 1.2 + 0.5))
+        T.AreEqual(engine.FramesOfStep(64), base)
+        T.AreEqual(engine.FramesFor(0, 4), 4 * base)
+        T.IsTrue(engine.FramesFor(60, 4) > 4 * base)
     }
 }

@@ -124,6 +124,17 @@ QuaxelMusicComposer
     -float [128] TuneVelocity
     -bool [128] TuneCadence
     -int [128] TunePitch
+    // What each note of the tune is for, kept as it is written so its
+    // phrasing can follow its meaning (see MusicPhrasing.dk): the arrival of
+    // a cadence, and whether that cadence closes; the dissonance of an
+    // appoggiatura or suspension (a sigh) and the note it resolves to; a
+    // pickup into a phrase; a passing or neighbour tone added as ornament.
+    -bool [128] TuneArrival
+    -bool [128] TuneCloses
+    -bool [128] TuneSigh
+    -bool [128] TuneResolve
+    -bool [128] TunePickup
+    -bool [128] TunePassing
     // The tune's range in scale degrees.
     -int TuneLow
     -int TuneHigh
@@ -398,6 +409,7 @@ QuaxelMusicComposer
             TuneOn[s] = false
             TuneCadence[s] = false
             TunePitch[s] = 0
+            ClearRoles(s)
         }
         ClearAnswer()
         if Carrier < 0 { return }
@@ -500,6 +512,7 @@ QuaxelMusicComposer
         float fill = energy * (StyleOf(section.Value) == 0 ? 0.2 | 0.6) + (section == QuaxelMusicSection.Instrumental ? 0.3 | 0.0)
         if !slow { Ornament(total, Math.Clamp(fill, 0.0, 0.9)) }
         Finish(total, energy, sentence ? 2 * unit | 3 * unit)
+        if Ensemble != QuaxelMusicEnsemble.Band { Phrase(total, energy) }
         WriteAnswer(total, r)
     }
 
@@ -524,14 +537,33 @@ QuaxelMusicComposer
             if kind == 0 && degree - 2 >= TuneLow {
                 PutNote(at - 4, 2, degree - 2)
                 PutNote(at - 2, 2, degree - 1)
+                TunePickup[at - 4] = true
+                TunePickup[at - 2] = true
             }
-            else if kind == 1 { PutNote(at - 2, 2, degree - 1 >= TuneLow ? degree - 1 | degree + 1) }
-            else if degree - 3 >= TuneLow { PutNote(at - 2, 2, degree - 3) }
+            else if kind == 1 {
+                PutNote(at - 2, 2, degree - 1 >= TuneLow ? degree - 1 | degree + 1)
+                TunePickup[at - 2] = true
+            }
+            else if degree - 3 >= TuneLow {
+                PutNote(at - 2, 2, degree - 3)
+                TunePickup[at - 2] = true
+            }
         }
+    }
+
+    -ClearRoles(int s)
+    {
+        TuneArrival[s] = false
+        TuneCloses[s] = false
+        TuneSigh[s] = false
+        TuneResolve[s] = false
+        TunePickup[s] = false
+        TunePassing[s] = false
     }
 
     -PutNote(int s, int length, int degree)
     {
+        ClearRoles(s)
         TuneOn[s] = true
         TuneDegree[s] = degree
         TuneLength[s] = length
@@ -552,6 +584,7 @@ QuaxelMusicComposer
             // Past the range the line turns back, keeping its steps small.
             if degree > high { degree = Math.Max(low, 2 * high - degree) }
             if degree < low { degree = Math.Min(high, 2 * low - degree) }
+            ClearRoles(s)
             TuneOn[s] = true
             TuneDegree[s] = degree
             TuneLength[s] = m.Length[i]
@@ -587,8 +620,11 @@ QuaxelMusicComposer
                 break
             }
         }
+        ClearRoles(arrival)
         TuneOn[arrival] = true
         TuneDegree[arrival] = target
+        TuneArrival[arrival] = true
+        TuneCloses[arrival] = !open
         // The pauses of the tune are here and nowhere else. A cadence that
         // closes the section comes home and holds to its end. One left open,
         // the half cadence inside a section or the dominant a section stops
@@ -786,12 +822,24 @@ QuaxelMusicComposer
             TuneDegree[s + half] = degree
             TuneCadence[s + half] = TuneCadence[s]
             TuneLength[s + half] = Math.Max(1, TuneLength[s] - half)
+            // The note it was keeps its part (a cadence's arrival lands on
+            // the resolution) and resolves the sigh before it.
+            TuneArrival[s + half] = TuneArrival[s]
+            TuneCloses[s + half] = TuneCloses[s]
+            TuneSigh[s + half] = false
+            TunePickup[s + half] = false
+            TunePassing[s + half] = false
+            TuneResolve[s + half] = true
             TuneDegree[s] = upper
             TuneLength[s] = half
             TuneCadence[s] = false
+            ClearRoles(s)
+            TuneSigh[s] = true
             if suspended {
                 TuneOn[s] = false
+                TuneSigh[s] = false
                 TuneLength[before] = s + half - before
+                TuneSigh[before] = true
             }
         }
     }
@@ -819,10 +867,12 @@ QuaxelMusicComposer
             if Math.Abs(db - da) == 2 { degree = (da + db) / 2 }
             else if da == db && da + 1 <= TuneHigh { degree = da + 1 }
             if degree == -100 { continue }
+            ClearRoles(mid)
             TuneOn[mid] = true
             TuneDegree[mid] = degree
             TuneLength[mid] = b - mid
             TuneCadence[mid] = false
+            TunePassing[mid] = true
         }
     }
 

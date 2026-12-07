@@ -54,11 +54,14 @@ QuaxelMusicInstrument : int
 // Who plays the music. The band draws from every instrument but the
 // quartet's, as the palette and the surroundings weigh them; the string
 // quartet is only its four bowed strings, writing parts of its own over the
-// same harmony, tune and tension.
+// same harmony, tune and tension. The battle band is for a fight with a
+// boss: war drums and the Spanish guitar, writing parts of their own too
+// (see MusicBattle.dk), where the palette's weights do not matter either.
 QuaxelMusicEnsemble : int
 #@{
     Band,
-    StringQuartet
+    StringQuartet,
+    Battle
 }
 
 // What surrounds the listener, each value from 0 to 1. The music smooths
@@ -94,6 +97,58 @@ QuaxelMusicNote
     // From 0 to 1.
     float Velocity
     QuaxelMusicInstrument Instrument
+    // How long after its step it starts, in seconds: a player's touch, never
+    // quite on the grid, and the composer's lean into a note that matters.
+    float Late
+    // How its loudness moves while it sounds, and whether the bow carries on
+    // from the note before; see QuaxelMusicShape and QuaxelMusicBow. Only the
+    // bowed strings act on them.
+    QuaxelMusicShape Shape
+    QuaxelMusicBow Bow
+    // On a joined note: slides into it from the note before (portamento).
+    bool Glide
+    // A plucked note damped by the palm: dark, and cut short.
+    bool Damped
+    // Moves the note from its instrument's place in the stereo field, from
+    // -1 (further left) to 1; 0 leaves it where the instrument sits.
+    float Spread
+    // How loud the part plays against the instrument's usual balance in the
+    // band: the battle band's guitars stand out over its drums.
+    float Level = 1.0
+    // Which recording plays it, where a bank has one take of each note: 0
+    // its own, 1 the neighbouring note's below and 2 the one's above,
+    // retuned and a few cents apart, so a note struck again and again does
+    // not sound the same recording every time. See QuaxelMusicSampleBank.
+    int Take
+}
+
+// How a note's loudness moves while it sounds, as the composer means it.
+QuaxelMusicShape : int
+#@{
+    // As the instrument plays by itself: a bowed note held over half a
+    // second swells and fades a little, more the longer it is.
+    Natural,
+    // Held level.
+    Even,
+    // Grows to its middle and fades again (messa di voce): a note that is
+    // the point of its phrase.
+    Swell,
+    // Grows through its length, leaning into the note after.
+    Grow,
+    // Starts full and dies away: a sigh, or the landing of a phrase.
+    Fade
+}
+
+// How the bow takes a note.
+QuaxelMusicBow : int
+#@{
+    // The player decides: a quarter note or longer that starts as the note
+    // before ends, at another pitch, is joined to it.
+    Auto,
+    // Joined to the note before without a new bite (legato).
+    Slur,
+    // A bow of its own, biting in: the start of a phrase, a stress.
+    Fresh
 }
 
 // A section placed on the timeline.
@@ -110,6 +165,10 @@ QuaxelMusicSegment
     float Tempo
     // The surroundings the section was written for.
     QuaxelMusicContext Context
+    // Over its last this many sixteenth notes the tempo broadens, up to a
+    // fifth slower, as a section that closes comes to rest (a ritardando);
+    // the next section starts back in tempo. 0 for none.
+    int Broaden
 }
 
 // Two bars of one instrument's part, in sixteenth notes. A section repeats it

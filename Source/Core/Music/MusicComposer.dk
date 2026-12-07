@@ -15,6 +15,9 @@ QuaxelMusicComposer
     // Beats a minute with no danger or aftermath.
     float BaseTempo = 72.0
     -QuaxelRandom Random
+    // The quartet's touch (see Lean), drawn apart from Random so it changes
+    // nothing else the composer writes.
+    -QuaxelRandom Touch
     // The latest sections as QuaxelMusicSection values, newest first; -1 when unset.
     -int [3] History
     // The section chosen to follow the one composed last, or -1, and the
@@ -55,6 +58,8 @@ QuaxelMusicComposer
         for i : 0; i < 3; i++ { History[i] = -1 }
         Pending = -1
         LastInstruments = 0
+        for i : 0; i < 9; i++ { QuartetHeard[i] = 0 }
+        LastTexture = -1
         Key = 0
         UseScale()
         PickProgression()
@@ -491,6 +496,7 @@ QuaxelMusicComposer
     -int ChooseInstruments(QuaxelMusicSection section)
     {
         if Ensemble == QuaxelMusicEnsemble.StringQuartet { return ChooseQuartet(section) }
+        if Ensemble == QuaxelMusicEnsemble.Battle { return ChooseBattle(section) }
         int mask = 0
         for i : 0; i < QuaxelMusicInstrument.Count; i++ {
             float chance = Math.Clamp(Chance(section, i) * ContextScale(i) * Weight(i), 0.0, 1.0)
@@ -810,6 +816,15 @@ QuaxelMusicComposer
         return pitch
     }
 
+    // The quartet's touch on an accompanying note just written: players
+    // never quite agree, so each starts up to 12 ms late. The tune is timed
+    // by its phrasing instead (PhraseNote). The band keeps to the grid.
+    -Lean(QuaxelMusicNote []& notes)
+    {
+        if Ensemble != QuaxelMusicEnsemble.StringQuartet || notes.Len == 0 { return }
+        notes[notes.Len - 1].Late = Touch.Unit() * 0.012
+    }
+
     -Emit(QuaxelMusicNote []& notes, long step, int length, int pitch, float velocity, int instrument)
     {
         QuaxelMusicNote note
@@ -861,6 +876,10 @@ QuaxelMusicComposer
         WriteTune(section, segment.Bars, segment.Energy, rising, sentence)
         FinishIntent(rising)
         if Ensemble == QuaxelMusicEnsemble.StringQuartet { WriteQuartet(section, segment.Bars, segment.Energy) }
+        // The quartet comes to rest at the end of a section that closes,
+        // more slowly into a quiet one or the end of the song.
+        segment.Broaden = Ensemble == QuaxelMusicEnsemble.StringQuartet && !rising ? (falling ? 16 | 8) | 0
+        Touch.Begin(IntentSeed * (uint)2246822519 + (uint)start)
         // The drum that plays the roll, or -1.
         int roll = -1
         if (segment.Instruments & (1 << QuaxelMusicInstrument.FrameDrum.Value)) != 0 { roll = QuaxelMusicInstrument.FrameDrum.Value }
@@ -870,6 +889,8 @@ QuaxelMusicComposer
         // a bigger section.
         int pauseFrom = BigBuild ? PauseFrom(segment.Bars) | totalSteps
         int rollFrom = BigBuild ? pauseFrom - 8 | (rising ? totalSteps - 4 | totalSteps)
+        bool battle = Ensemble == QuaxelMusicEnsemble.Battle
+        if battle { WriteBattle(section, segment.Bars, segment.Energy, rising, pauseFrom, segment.Tempo) }
         for bar : 0; bar < segment.Bars; bar++ {
             bool lastBar = bar == segment.Bars - 1
             for step : 0; step < 16; step++ {
@@ -886,6 +907,11 @@ QuaxelMusicComposer
                 // the payoff.
                 float swell = (0.85 + 0.3 * TensionAt[here]) * (Payoff && here == 0 ? 1.3 | 1.0)
                 bool change = here % 8 == 0 && here > 0 && ChordAt(here - 8) != chord
+                // The battle band plays its own parts (MusicBattle.dk).
+                if battle {
+                    PlayBattle(notes, at, here, totalSteps, until, chord, span, change, loudness, segment.Instruments)
+                    continue
+                }
                 for i : 0; i < QuaxelMusicInstrument.Count; i++ {
                     if (segment.Instruments & (1 << i)) == 0 { continue }
                     if i == Carrier {
@@ -893,6 +919,7 @@ QuaxelMusicComposer
                         if TunePitch[s] > 0 {
                             float sung = TuneVelocity[s] * loudness * Random.Range(0.92, 1.0)
                             Emit(notes, at, Math.Min(Math.Min(TuneLength[s], totalSteps - s + 2), until), TunePitch[s], sung, i)
+                            PhraseNote(notes, s)
                         }
                         continue
                     }
@@ -901,14 +928,22 @@ QuaxelMusicComposer
                     // The answer to the tune, sung in its rests.
                     if i == Answerer && EchoPitch[here] > 0 {
                         Emit(notes, at, Math.Min(EchoLength[here], until), EchoPitch[here], EchoVelocity[here] * loudness * Random.Range(0.92, 1.0), i)
+                        Lean(notes)
                     }
                     // The erhu plays nothing but its answer.
                     if i == QuaxelMusicInstrument.Erhu.Value { continue }
-                    // The quartet plays the parts WriteQuartet wrote.
+                    // The quartet plays the parts WriteQuartet wrote, its
+                    // phrases rising and falling with the tension twice as
+                    // far as the band's backing does.
                     int voice = QuartetVoice(i)
                     if voice >= 0 {
                         int k = voice * 128 + here
-                        if PartPitch[k] > 0 { Emit(notes, at, Math.Min(PartLength[k], until), PartPitch[k], PartVelocity[k] * loudness * swell * Random.Range(0.92, 1.0), i) }
+                        // Under a tune they swell less, so it stays on top.
+                        float phrase = Carrier >= 0 ? 0.8 + 0.4 * TensionAt[here] | 0.7 + 0.6 * TensionAt[here]
+                        if PartPitch[k] > 0 {
+                            Emit(notes, at, Math.Min(PartLength[k], until), PartPitch[k], PartVelocity[k] * loudness * phrase * Random.Range(0.92, 1.0), i)
+                            Lean(notes)
+                        }
                         continue
                     }
                     int hit = parts[i].Hits[ps]

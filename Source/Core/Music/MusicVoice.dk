@@ -20,6 +20,18 @@ QuaxelMusicVoice
     int Age
     // Frames the note is held before it releases.
     int Hold
+    // The step the note was written to end on, where a note joined to it
+    // starts (see QuaxelMusicEngine.StartVoice).
+    long EndStep
+    // Frames to wait before the note sounds (QuaxelMusicNote.Late).
+    int Wait
+    // How its loudness moves while it sounds (QuaxelMusicNote.Shape).
+    QuaxelMusicShape Shape
+    // Damped by the palm (QuaxelMusicNote.Damped): played through a dark
+    // filter and let go quickly.
+    bool Damped
+    // The note's QuaxelMusicNote.Level.
+    -float PartLevel = 1.0
     // Output level in sample units, and the stereo position from -1 to 1.
     float Gain
     float Pan
@@ -75,6 +87,9 @@ QuaxelMusicVoice
     -float Band3
     -float Low4
     -float Band4
+    // A recorded bowed note's tone filter: soft notes and the quiet ends of
+    // a swell sound darker, as a lighter bow draws fewer overtones.
+    -float Tone
 
     Start(QuaxelMusicNote note, int framesPerStep, uint seed)
     {
@@ -86,6 +101,10 @@ QuaxelMusicVoice
         Sampled = false
         Age = 0
         Hold = note.Length * framesPerStep
+        EndStep = 0
+        Wait = 0
+        Shape = note.Shape
+        Tone = 0.0
         Level = 0.0
         FadeLeft = 0
         FadeTotal = 0
@@ -263,6 +282,9 @@ QuaxelMusicVoice
                 Hold = 4800
                 break
         }
+        Pan = Math.Clamp(Pan + note.Spread, -1.0, 1.0)
+        Damped = note.Damped
+        PartLevel = note.Level
         Gain *= 32767.0 * Velocity
         AttackRate = 1.0 - Math.Exp(-1.0 / (attack * 48000.0))
         ReleaseRate = 1.0 - Math.Exp(-1.0 / (release * 48000.0))
@@ -274,12 +296,15 @@ QuaxelMusicVoice
     // Plays the note from a bank from here on. The recording has its own
     // attack, so the envelope only opens quickly; the release is the
     // instrument's. Its level follows the velocity gently, since the bank's
-    // dynamic layers already sound softer or louder.
+    // dynamic layers already sound softer or louder. The quartet's strings
+    // have only two or three layers, so their level follows it more steeply,
+    // the same at a middling 0.6, or a phrase's swell would not be heard.
     UseSamples(QuaxelMusicSampleCursor cursor)
     {
         Sampled = true
         Playhead = cursor
-        Gain = 32767.0 * 0.56 * SampleBalance() * (0.45 + 0.55 * Velocity)
+        float touch = Bowed() ? 1.5 * (0.25 + 0.75 * Velocity * Velocity) | 0.45 + 0.55 * Velocity
+        Gain = 32767.0 * 0.56 * SampleBalance() * touch
         AttackRate = 1.0 - Math.Exp(-1.0 / (0.008 * 48000.0))
         // A recorded hit rings out to its end; the synthesized one is cut
         // short by its envelope.
@@ -316,6 +341,50 @@ QuaxelMusicVoice
         }
     }
 
+    // The quartet's four bowed strings.
+    bool Bowed()
+    {
+        return Instrument == QuaxelMusicInstrument.Violin || Instrument == QuaxelMusicInstrument.SecondViolin || Instrument == QuaxelMusicInstrument.Viola || Instrument == QuaxelMusicInstrument.Cello
+    }
+
+    // A note the bow carries on from the one before without a new bite: it
+    // skips the first frames of the recording, where the bow bites, and
+    // fades in as the note before fades out. Gliding, over a fifth at most,
+    // it slides in from a third of the way back towards that note.
+    Join(int fromPitch, int skip, bool glide)
+    {
+        AttackRate = 1.0 - Math.Exp(-1.0 / (0.05 * 48000.0))
+        if !Sampled { return }
+        Playhead.Frame = Math.Max(0, skip)
+        int gap = Pitch - fromPitch
+        if glide && gap != 0 && Math.Abs(gap) <= 7 {
+            Playhead.Bend = 1.0 - Math.Pow(2.0, -0.35 * (float)gap / 12.0)
+            Playhead.BendKeep = Math.Exp(-1.0 / (0.06 * 48000.0))
+        }
+    }
+
+    // How a bowed note's level moves over its length, as its Shape says.
+    // Natural: held over half a second, it swells and fades again (messa di
+    // voce), more the longer it is: from 0.85 to 1.15 of its level at the
+    // full depth, which a note of a second and a half reaches. Swell goes
+    // further, from 0.82 to 1.18; Grow climbs from 0.8 to 1.15; Fade starts
+    // at 1.12 and falls quickest at first, to 0.75. Every other instrument
+    // keeps its level.
+    -float Swell()
+    {
+        if !Bowed() || Shape == QuaxelMusicShape.Even { return 1.0 }
+        if Shape != QuaxelMusicShape.Natural {
+            float t = Math.Clamp((float)Age / (float)Math.Max(1, Hold), 0.0, 1.0)
+            if Shape == QuaxelMusicShape.Swell { return 0.82 + 0.36 * 4.0 * t * (1.0 - t) }
+            if Shape == QuaxelMusicShape.Grow { return 0.8 + 0.35 * t }
+            return 1.12 - 0.37 * Math.Sqrt(t)
+        }
+        if Hold < 24000 { return 1.0 }
+        float depth = 0.3 * Math.Clamp((float)(Hold - 24000) / 48000.0, 0.0, 1.0)
+        float x = Math.Clamp((float)Age / (float)Hold, 0.0, 1.0)
+        return 1.0 - 0.5 * depth + depth * 4.0 * x * (1.0 - x)
+    }
+
     // The percussion, whose recordings are single hits.
     -bool Struck()
     {
@@ -327,7 +396,26 @@ QuaxelMusicVoice
     RenderSampled(float [800]& played, float [1600]& mix, float [800]& send, int from, int count, float volume)
     {
         float [800] out
-        for i : 0; i < count; i++ { out[i] = played[i] * Envelope() }
+        bool bowed = Bowed()
+        // Opens from 2.5 kHz for the softest bow to past 14 kHz for the
+        // loudest, set once a block. A damped string sounds below 1.6 kHz.
+        float colour = 1.0
+        if Damped {
+            bowed = true
+            colour = 1.0 - Math.Exp(-6.2831853 * 1600.0 / 48000.0)
+        }
+        else if bowed {
+            float bow = Math.Clamp(Velocity * Swell(), 0.0, 1.0)
+            colour = 1.0 - Math.Exp(-6.2831853 * (2500.0 + 12000.0 * bow * bow) / 48000.0)
+        }
+        for i : 0; i < count; i++ {
+            float sound = played[i]
+            if bowed {
+                Tone += colour * (sound - Tone)
+                sound = Tone
+            }
+            out[i] = sound * Swell() * Envelope()
+        }
         Output(out, mix, send, from, count, volume)
         // A recording without a loop has ended.
         if !Playhead.Playing { FadeOut(240) }
@@ -578,7 +666,7 @@ QuaxelMusicVoice
     // place, fading if it is ending, and ends the voice once it is silent.
     -Output(float [800]& out, float [1600]& mix, float [800]& send, int from, int count, float volume)
     {
-        float gain = Gain * volume
+        float gain = Gain * volume * PartLevel
         float left = gain * Math.Sqrt(0.5 * (1.0 - Pan))
         float right = gain * Math.Sqrt(0.5 * (1.0 + Pan))
         float wet = gain * Send
@@ -791,7 +879,7 @@ QuaxelMusicVoice
             Drift += 0.0002 * (noise - Drift)
             float depth = Math.Clamp((seconds - 0.18) / 0.4, 0.0, 1.0) * VibratoDepth
             float f = Frequency * (1.0 + depth * Turn(Wrap(VibratoRate * seconds)) + 0.25 * Drift)
-            float env = Envelope() * (1.0 + 2.0 * Drift)
+            float env = Swell() * Envelope() * (1.0 + 2.0 * Drift)
             float soft = Filter(Saw(0, f), TopC, 1.3)
             Smooth += BowLow * (soft - Smooth)
             float tone = Smooth
@@ -851,5 +939,94 @@ QuaxelMusicVoice
             out[i] = shaped * 2.2 * DecayA * (1.0 - DecayB)
         }
         Level = DecayA
+    }
+}
+T{
+    // A bowed note held a while swells to its middle and fades again; a short
+    // one, and a note of another instrument, keep their level.
+    ALongBowedNoteSwells()
+    {
+        QuaxelMusicNote note
+        note.Instrument = QuaxelMusicInstrument.Violin
+        note.Pitch = 69
+        note.Velocity = 0.6
+        // Two seconds at 6000 frames a sixteenth.
+        note.Length = 16
+        QuaxelMusicVoice voice
+        voice.Start(note, 6000, (uint)1)
+        float start = voice.Swell()
+        T.IsTrue(start < 0.9)
+        voice.Age = voice.Hold / 2
+        T.IsTrue(voice.Swell() > 1.1)
+        voice.Age = voice.Hold
+        T.AreEqual(voice.Swell(), start)
+        note.Length = 2
+        voice.Start(note, 6000, (uint)1)
+        T.AreEqual(voice.Swell(), 1.0)
+        note.Length = 16
+        note.Instrument = QuaxelMusicInstrument.Pad
+        voice.Start(note, 6000, (uint)1)
+        T.AreEqual(voice.Swell(), 1.0)
+    }
+
+    // A note shaped by the composer: a fade dies away from full, a growing
+    // note climbs, a swell peaks in its middle, and an even one holds level,
+    // short notes as much as long ones.
+    TheComposerShapesANote()
+    {
+        QuaxelMusicNote note
+        note.Instrument = QuaxelMusicInstrument.Violin
+        note.Pitch = 72
+        note.Velocity = 0.6
+        note.Length = 4
+        QuaxelMusicVoice voice
+        note.Shape = QuaxelMusicShape.Fade
+        voice.Start(note, 6000, (uint)1)
+        float early = voice.Swell()
+        voice.Age = voice.Hold
+        T.IsTrue(early > 1.05 && voice.Swell() < 0.8)
+        note.Shape = QuaxelMusicShape.Grow
+        voice.Start(note, 6000, (uint)1)
+        early = voice.Swell()
+        voice.Age = voice.Hold
+        T.IsTrue(voice.Swell() > early + 0.3)
+        note.Shape = QuaxelMusicShape.Swell
+        voice.Start(note, 6000, (uint)1)
+        early = voice.Swell()
+        voice.Age = voice.Hold / 2
+        T.IsTrue(voice.Swell() > early + 0.3)
+        note.Shape = QuaxelMusicShape.Even
+        voice.Start(note, 6000, (uint)1)
+        voice.Age = voice.Hold / 2
+        T.AreEqual(voice.Swell(), 1.0)
+    }
+
+    // A joined note starts past the bow's bite and slides in from the note
+    // before: from below when it rises, from above when it falls, and not at
+    // all over a leap wider than a fourth.
+    AJoinedNoteSlidesIn()
+    {
+        QuaxelMusicNote note
+        note.Instrument = QuaxelMusicInstrument.Viola
+        note.Pitch = 62
+        note.Velocity = 0.6
+        note.Length = 8
+        QuaxelMusicSampleCursor cursor
+        cursor.Playing = true
+        cursor.Rate = 1.0
+        QuaxelMusicVoice voice
+        voice.Start(note, 6000, (uint)1)
+        voice.UseSamples(cursor)
+        voice.Join(60, 3840, true)
+        T.AreEqual(voice.Playhead.Frame, 3840)
+        T.IsTrue(voice.Playhead.Bend > 0.0)
+        voice.Start(note, 6000, (uint)1)
+        voice.UseSamples(cursor)
+        voice.Join(64, 3840, true)
+        T.IsTrue(voice.Playhead.Bend < 0.0)
+        voice.Start(note, 6000, (uint)1)
+        voice.UseSamples(cursor)
+        voice.Join(50, 3840, true)
+        T.AreEqual(voice.Playhead.Bend, 0.0)
     }
 }

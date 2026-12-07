@@ -227,7 +227,14 @@ QuaxelMusicSampleBank
     // loud as its velocity (0 to 1), or the loudest layer there is; where no
     // zone plays the pitch, the one recorded nearest it. Several takes of the
     // same notes and layer play in turn (round robin).
-    QuaxelMusicSampleCursor Begin(int pitch, float velocity)
+    QuaxelMusicSampleCursor Begin(int pitch, float velocity) { return BeginTake(pitch, velocity, 0) }
+
+    // Begin, from another take where a note has only one recording (see
+    // QuaxelMusicNote.Take): take 1 borrows the nearest recording below
+    // the note's own, take 2 the nearest above, within three semitones of
+    // the note, retuned to it and 4 or 3 cents off. Without such a neighbour
+    // the note's own plays.
+    QuaxelMusicSampleCursor BeginTake(int pitch, float velocity, int take)
     {
         QuaxelMusicSampleCursor cursor
         if Zones.Len == 0 { return cursor }
@@ -268,13 +275,29 @@ QuaxelMusicSampleBank
                 }
             }
         }
+        float cents = 0.0
+        if take > 0 && best >= 0 && Zones[best].Root >= 0 {
+            int own = Zones[best].Root
+            int borrowed = -1
+            for z : 0; z < Zones.Len; z++ {
+                int root = Zones[z].Root
+                if root < 0 || Zones[z].Velocity != Zones[best].Velocity || Math.Abs(root - pitch) > 3 { continue }
+                bool side = take == 1 ? root < own | root > own
+                if !side { continue }
+                if borrowed < 0 || Math.Abs(root - own) < Math.Abs(Zones[borrowed].Root - own) { borrowed = z }
+            }
+            if borrowed >= 0 {
+                best = borrowed
+                cents = take == 1 ? 4.0 | -3.0
+            }
+        }
         cursor.Playing = true
         cursor.Zone = best
         cursor.Frame = 0
         cursor.Phase = 0.0
         // A drum hit (root -1) plays at its recorded speed.
         int root = Zones[best].Root < 0 ? pitch | Zones[best].Root
-        cursor.Rate = Math.Pow(2.0, (float)(pitch - root) / 12.0) * (float)Rate / 48000.0
+        cursor.Rate = Math.Pow(2.0, ((float)(pitch - root) + cents / 100.0) / 12.0) * (float)Rate / 48000.0
         return cursor
     }
 
@@ -335,6 +358,41 @@ QuaxelMusicSampleBank
     }
 }
 T{
+    // A bank with one take of each note: another take of a note borrows a
+    // neighbour's recording, below or above, retuned to it; a note with no
+    // neighbour near enough plays its own.
+    TakesBorrowTheNeighbours()
+    {
+        QuaxelMusicSampleBank bank
+        bank.Rate = 48000
+        int [3] roots = {50, 52, 60}
+        for k : 0; k < 3; k++ {
+            QuaxelMusicSampleZone zone
+            zone.Root = roots[k]
+            zone.Low = roots[k]
+            zone.High = roots[k] + 1
+            zone.Velocity = 127
+            zone.Start = (int)bank.Data.Len
+            zone.Length = 100
+            for f : 0; f < 100; f++ { bank.Data += (int16)0 }
+            bank.Zones += zone
+        }
+        QuaxelMusicSampleCursor own = bank.BeginTake(52, 0.8, 0)
+        T.AreEqual(own.Zone, 1)
+        QuaxelMusicSampleCursor below = bank.BeginTake(52, 0.8, 1)
+        T.AreEqual(below.Zone, 0)
+        // Two semitones up, near enough: a whole tone faster, give or take cents.
+        T.IsTrue(Math.Abs(below.Rate - Math.Pow(2.0, 2.0 / 12.0)) < 0.01)
+        T.IsTrue(below.Rate != Math.Pow(2.0, 2.0 / 12.0))
+        // Nothing above 52 within three semitones: its own.
+        QuaxelMusicSampleCursor none = bank.BeginTake(52, 0.8, 2)
+        T.AreEqual(none.Zone, 1)
+        QuaxelMusicSampleCursor above = bank.BeginTake(50, 0.8, 2)
+        T.AreEqual(above.Zone, 1)
+        QuaxelMusicSampleCursor far = bank.BeginTake(60, 0.8, 1)
+        T.AreEqual(far.Zone, 2)
+    }
+
     // A bank of two dynamics of one note: written out and read back the same,
     // each velocity finds its layer, a note an octave up plays twice as fast,
     // a looped note sounds on and an unlooped one ends.

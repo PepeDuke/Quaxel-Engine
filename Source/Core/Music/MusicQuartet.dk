@@ -36,6 +36,16 @@ QuaxelMusicComposer
     // Where each voice last was, so it reaches the next chord the shortest
     // way, across sections too.
     -int [4] LastPitch
+    // Each voice's note for each half bar of the section, 16 a voice, voiced
+    // before any part is written so a voice can lead into its next note.
+    -int [64] Voicing
+    // How often the quartet has played each kind of section this piece, so a
+    // section that returns can move differently.
+    -int [9] QuartetHeard
+    // The texture of the section before, or -1, and the one each kind of
+    // section settled on the first time it played.
+    -int LastTexture = -1
+    -int [9] SectionTexture
 
     // Who plays, from the next section.
     SetEnsemble(QuaxelMusicEnsemble ensemble) { Ensemble = ensemble }
@@ -70,10 +80,10 @@ QuaxelMusicComposer
         return mask
     }
 
-    // How the inner voices move in a section, fixed for the song: 0 a chorale
-    // of held chords, 1 pulsing eighths, 2 the second violin breaking the
-    // chord, 3 the viola's ostinato. The quiet sections stay a chorale; the
-    // louder the section, the more it moves.
+    // How the inner voices move in a section: 0 a chorale of held chords, 1
+    // pulsing eighths, 2 the second violin breaking the chord, 3 the viola's
+    // ostinato. The quiet sections stay a chorale; the louder the section,
+    // the more it moves.
     -int QuartetTexture(QuaxelMusicSection section, float energy)
     {
         if Sparse(section) { return 0 }
@@ -262,52 +272,239 @@ QuaxelMusicComposer
         PutPart(voice, step, pitch, length, velocity)
     }
 
-    // Writes the quartet's parts for the section, after its tune.
+    // Whether the tune starts a note inside a half bar, after its first step:
+    // then the voices under it hold and leave it the foreground. They move
+    // where it holds a note or rests, answering it.
+    -bool TuneMovesIn(int at)
+    {
+        for s : at + 1; s < at + 8; s++ {
+            if TuneOn[s] { return true }
+        }
+        return false
+    }
+
+    // Whether a voice holds its note through the half bar in the texture,
+    // rather than playing the texture's figure.
+    -bool HeldIn(int texture, int voice)
+    {
+        return voice == 0 || texture == 0 || (texture == 2 && voice == 2) || (texture == 3 && voice == 1)
+    }
+
+    // The scale tone between two pitches, nearest the middle of them, or 0
+    // when none lies between.
+    -int PassingTone(int from, int to)
+    {
+        int best = 0
+        for p : Math.Min(from, to) + 1; p < Math.Max(from, to); p++ {
+            if InScale(p) && (best == 0 || Math.Abs(2 * p - from - to) < Math.Abs(2 * best - from - to)) { best = p }
+        }
+        return best
+    }
+
+    // The scale tone a step above a pitch, or below it.
+    -int ScaleStep(int pitch, bool up)
+    {
+        for d : 1; d <= 2; d++ {
+            int p = up ? pitch + d | pitch - d
+            if InScale(p) { return p }
+        }
+        return pitch
+    }
+
+    // The highest (or lowest) pitch a voice sounds from step a until step b,
+    // counting the note it is still holding at a; 0 when it is silent there.
+    -int PartExtreme(int voice, int a, int b, bool highest)
+    {
+        int found = 0
+        for s : a - 1; s >= 0; s-- {
+            int k = voice * 128 + s
+            if PartPitch[k] == 0 { continue }
+            if s + PartLength[k] > a { found = PartPitch[k] }
+            break
+        }
+        for s : a; s < b; s++ {
+            int p = PartPitch[voice * 128 + s]
+            if p == 0 { continue }
+            if found == 0 || (highest && p > found) || (!highest && p < found) { found = p }
+        }
+        return found
+    }
+
+    // What a voice must stay above through a half bar: the voice under it.
+    -int FloorOf(int voice, int at)
+    {
+        return PartExtreme(voice + 1, at, at + 8, true)
+    }
+
+    // What a voice must stay under through a half bar: the voice over it, the
+    // tune over the second violin, or the top of the first violin's range.
+    -int CeilingOf(int voice, int at)
+    {
+        if voice == 0 { return 88 }
+        int above = PartExtreme(voice - 1, at, at + 8, false)
+        if voice == 1 {
+            for s : at; s < at + 8; s++ {
+                int tune = TuneAt(s)
+                if tune > 0 && (above == 0 || tune < above) { above = tune }
+            }
+        }
+        return above > 0 ? above | 84
+    }
+
+    // A voice's own line through a half bar, where the others hold. Over a
+    // new chord it may hang on to its last note a beat (a suspension) and
+    // fall a step into the chord. Otherwise it leads into its next note:
+    // through the scale tone between when that is a third away, arriving an
+    // eighth early when it is a step up, turning about a neighbour or bowing
+    // its note again on the beat when it stays, and in two quarters before a
+    // leap. Its notes stay between the voices around it.
+    -WriteFigure(int voice, int h, int halves, int chord, bool fresh, bool cadence, float level, float accent, float roll)
+    {
+        int at = h * 8
+        int p = Voicing[voice * 16 + h]
+        int next = h + 1 < halves ? Voicing[voice * 16 + h + 1] | p
+        if next <= 0 { next = p }
+        int floor = FloorOf(voice, at)
+        int ceiling = CeilingOf(voice, at)
+        if fresh && h > 0 {
+            int held = Voicing[voice * 16 + h - 1]
+            if held - p >= 1 && held - p <= 2 && InScale(held) && !InChord(chord, held) && held < ceiling && roll < (cadence ? 0.8 | 0.5) {
+                HoldPart(voice, at, held, 4, level - 0.05 + accent, false)
+                PutPart(voice, at + 4, p, 4, level - 0.1)
+                return
+            }
+        }
+        int gap = next - p
+        int turn = p
+        int length = 4
+        if Math.Abs(gap) >= 3 && Math.Abs(gap) <= 4 { turn = PassingTone(p, next) }
+        else if gap >= 1 && gap <= 2 && roll < 0.5 {
+            turn = next
+            length = 2
+        }
+        else if gap == 0 && roll < 0.5 {
+            turn = ScaleStep(p, true)
+            if turn >= ceiling { turn = ScaleStep(p, false) }
+        }
+        if turn <= floor || turn >= ceiling || turn == 0 { turn = p }
+        HoldPart(voice, at, p, 8 - length, level - 0.05 + accent, fresh)
+        PutPart(voice, at + 8 - length, turn, length, turn == p ? level - 0.08 | level - 0.12)
+    }
+
+    // Writes the quartet's parts for the section, after its tune. The chords
+    // are voiced first, half bar by half bar; then the parts are written
+    // over them. In a half bar where the tune holds or rests, one of the
+    // inner voices may move on its own (WriteFigure), never the same one
+    // twice running when the other can, so the voices take turns rather than
+    // moving as a block; more often the louder the section and at the end of
+    // a phrase. The first violin's high line, the melody when no tune sings,
+    // never wanders off on its own. The cello now and then rocks to its fifth
+    // or octave on the second beat, when the viola holds. The last half bar
+    // of a phrase lets one inner voice breathe: it lifts its bow an eighth
+    // early. A section that returns plays its figures and texture again.
     -WriteQuartet(QuaxelMusicSection section, int bars, float energy)
     {
         for k : 0; k < 512; k++ { PartPitch[k] = 0 }
         int total = bars * 16
-        int texture = QuartetTexture(section, energy)
+        int halves = bars * 2
+        int unitHalves = Math.Max(1, bars / 2)
+        int hearing = QuartetHeard[section.Value]
+        QuartetHeard[section.Value]++
+        // A section keeps the texture it first played with, so a chorus that
+        // returns is recognisably itself; the first time, it moves unlike
+        // the section before where it can.
+        int texture = SectionTexture[section.Value]
+        if hearing == 0 {
+            texture = QuartetTexture(section, energy)
+            if texture != 0 && texture == LastTexture { texture = texture % 3 + 1 }
+            SectionTexture[section.Value] = texture
+        }
+        LastTexture = texture
         bool descant = Carrier < 0
         QuaxelRandom r
         r.Begin(MotifSeeds[section.Value] + (uint)4099)
+        // The figures are the section's own too: drawn the same each time.
+        QuaxelRandom f
+        f.Begin(MotifSeeds[section.Value] + (uint)5101)
         float level = 0.45 + 0.3 * energy
         int [4] voiced
-        for h : 0; h < bars * 2; h++ {
+        for h : 0; h < halves; h++ {
+            bool changed = h == 0 || Plan[h - 1] != Plan[h] || BassClass(h - 1) != BassClass(h)
+            // A held chord keeps its voicing.
+            if changed { VoiceChord(Plan[h], h * 8, descant, voiced) }
+            for v : 0; v < 4; v++ {
+                Voicing[v * 16 + h] = voiced[v]
+                if voiced[v] > 0 { LastPitch[v] = voiced[v] }
+            }
+        }
+        int lastMover = -1
+        for h : 0; h < halves; h++ {
             int at = h * 8
             int chord = Plan[h]
             bool fresh = h == 0 || Plan[h - 1] != chord || BassClass(h - 1) != BassClass(h)
             bool pedal = PlanBass[h] >= 0 && Sparse(section)
             float tension = TensionAt[at]
-            // Drawn every half bar, so a returning section plays the same.
+            for v : 0; v < 4; v++ { voiced[v] = Voicing[v * 16 + h] }
+            // Drawn every half bar, so a section plays the same however its
+            // half bars turn out.
             float walk = r.Unit()
-            // A held chord keeps its voicing.
-            if fresh { VoiceChord(chord, at, descant, voiced) }
-            for v : 0; v < 4; v++ {
-                if voiced[v] > 0 { LastPitch[v] = voiced[v] }
-            }
-            float accent = at % 16 == 0 ? 0.06 | 0.0
+            float moveRoll = f.Unit()
+            float pick = f.Unit()
+            float breathRoll = f.Unit()
+            float bassRoll = f.Unit()
+            float figureRoll = f.Unit()
+            bool phraseEnd = (h + 1) % unitHalves == 0
+            // Stressed on the downbeat, a little on the half bar, and eased
+            // off in the last half bar of each phrase (a quarter of the
+            // section, as PlanTension has them) as it lands.
+            float accent = at % 16 == 0 ? 0.06 | 0.02
+            if phraseEnd { accent -= 0.08 }
             bool throb = tension > 0.75
+            // The voice that moves on its own.
+            int mover = -1
+            float move = (Sparse(section) ? 0.25 | 0.35 + 0.4 * energy) + (phraseEnd ? 0.2 | 0.0)
+            if moveRoll < move && !BigBuild && !TuneMovesIn(at) {
+                int [3] held
+                int count = 0
+                for v : 1; v < 3; v++ {
+                    if voiced[v] > 0 && HeldIn(texture, v) {
+                        held[count] = v
+                        count++
+                    }
+                }
+                if count > 0 {
+                    int chosen = Math.Min(count - 1, (int)(pick * (float)count))
+                    if held[chosen] == lastMover && count > 1 { chosen = (chosen + 1) % count }
+                    mover = held[chosen]
+                }
+            }
+            if mover >= 0 { lastMover = mover }
+            // One inner voice breathes as the phrase lands.
+            int breather = -1
+            if phraseEnd && breathRoll < 0.6 { breather = (h / unitHalves) % 2 == 0 ? 2 | 1 }
+            if breather == mover || (breather >= 0 && !HeldIn(texture, breather)) { breather = -1 }
             // The cello: the bass, bowed again on the half bar when the parts
             // above move; a pedal is drawn out, a new bow every two bars.
             bool rebow = pedal ? h % 4 == 0 | (fresh || (texture != 0 && texture != 3) || throb)
             HoldPart(3, at, voiced[3], 8, level + 0.05 + accent, rebow)
             // Walking into the next bass note through a passing note.
-            if !pedal && h + 1 < bars * 2 && BassClass(h + 1) != BassClass(h) && walk < (texture == 0 ? 0.3 | 0.6) {
+            bool walked = false
+            if !pedal && h + 1 < halves && BassClass(h + 1) != BassClass(h) && walk < (texture == 0 ? 0.3 | 0.6) {
                 int target = NearestPitch(BassClass(h + 1), voiced[3], 36, 55)
                 int toward = target > voiced[3] ? -1 | 1
                 for d : 1; d <= 2; d++ {
                     int p = target + toward * d
                     if p >= 36 && p < voiced[2] && p != voiced[3] && Math.Abs(p - voiced[3]) <= 5 && InScale(p) {
                         PutPart(3, at + 6, p, 2, level)
+                        walked = true
                         break
                     }
                 }
             }
             for v : 0; v < 3; v++ {
-                if voiced[v] <= 0 { continue }
-                if v == 0 || texture == 0 || (texture == 2 && v == 2) || (texture == 3 && v == 1) {
-                    HoldPart(v, at, voiced[v], 8, level - 0.05 + accent, fresh || throb)
+                if voiced[v] <= 0 || v == mover { continue }
+                if HeldIn(texture, v) {
+                    HoldPart(v, at, voiced[v], v == breather ? 6 | 8, level - 0.05 + accent, fresh || throb)
                 }
                 else if texture == 3 {
                     // The ostinato: the viola rocks between its note and the
@@ -334,6 +531,19 @@ QuaxelMusicComposer
                     }
                 }
             }
+            // The cello rocks on the second beat, under a viola that holds:
+            // to the chord's fifth above or below, else an octave.
+            if mover != 2 && !pedal && !walked && energy > 0.5 && bassRoll < 0.35 {
+                int under = PartExtreme(2, at + 4, at + 8, false)
+                int [4] leaps = {7, -5, 12, -12}
+                for leap : leaps {
+                    int p = voiced[3] + leap
+                    if p < 36 || p > 55 || (under > 0 && p >= under) || !InChord(chord, p) || !InScale(p) { continue }
+                    PutPart(3, at + 4, p, 4, level)
+                    break
+                }
+            }
+            if mover >= 0 { WriteFigure(mover, h, halves, chord, fresh, phraseEnd, level, accent, figureRoll) }
         }
         // The big build: everyone in tremolo on the dominant, growing into the
         // grand pause.
@@ -432,6 +642,64 @@ T{
             composer.PlanQuartetBass(QuaxelMusicSection.Intro, 4, true)
             for h : 0; h < 8; h++ { T.AreEqual(composer.PlanBass[h], composer.Scale[4]) }
         }
+    }
+
+    // The voices keep their order, the second violin over the viola, while
+    // they sound; the inner voices move between the half bars as well as on
+    // them, but in a chorale hold while the tune moves; the first violin's
+    // own line never leaves the half bar; a section that returns keeps its
+    // texture; and only the quartet comes to rest at the end of a closing
+    // section.
+    TheQuartetMovesInTurn()
+    {
+        int offGrid = 0
+        int inner = 0
+        for seed : 1; seed <= 8; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(QuaxelMusicMode.Dorian)
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.Begin((uint)seed)
+            int [9] firstTexture
+            long start = 0
+            for n : 0; n < 20; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                int total = segment.Bars * 16
+                int [2] sounding
+                int [2] endsAt
+                int kind = segment.Section.Value
+                for s : 0; s < total; s++ {
+                    if s % 8 != 0 { T.AreEqual(composer.PartPitch[s], 0) }
+                    for v : 1; v <= 2; v++ {
+                        int k = v * 128 + s
+                        if composer.PartPitch[k] > 0 {
+                            sounding[v - 1] = composer.PartPitch[k]
+                            endsAt[v - 1] = s + composer.PartLength[k]
+                            inner++
+                            if s % 8 != 0 { offGrid++ }
+                            if s % 8 != 0 && composer.SectionTexture[kind] == 0 && composer.TuneMovesIn(s - s % 8) { T.Fail("an inner voice moved under the tune") }
+                        }
+                    }
+                    if endsAt[0] > s && endsAt[1] > s { T.IsTrue(sounding[0] > sounding[1]) }
+                }
+                if composer.QuartetHeard[kind] == 1 { firstTexture[kind] = composer.SectionTexture[kind] }
+                else { T.AreEqual(composer.SectionTexture[kind], firstTexture[kind]) }
+                T.IsTrue(segment.Broaden == 0 || segment.Broaden == 8 || segment.Broaden == 16)
+                start += (long)total
+            }
+            QuaxelMusicComposer band
+            band.Begin((uint)seed)
+            long at = 0
+            for n : 0; n < 12; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = band.ComposeNext(at, notes, false)
+                T.AreEqual(segment.Broaden, 0)
+                for note : notes { T.AreEqual(note.Late, 0.0) }
+                at += (long)(segment.Bars * 16)
+            }
+        }
+        // At least a sixth of the inner voices' notes start off the half bar.
+        T.IsTrue(offGrid * 6 > inner)
     }
 
     // The quartet never stops dead for a big build.

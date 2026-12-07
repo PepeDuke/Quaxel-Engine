@@ -1,0 +1,193 @@
+// The tune's phrasing, written with the tune for the string quartet, whose
+// players shape every note: which notes are pronounced and which let go, how
+// each one's loudness moves while it sounds, where the bow joins notes and
+// where it bites, and where the player leans in late. It follows what each
+// note is for, as the tune writer marked it (see TuneArrival and the rest in
+// MusicMelody.dk), rather than where it falls:
+//
+// - The phrase. A phrase runs to its cadence's arrival. It grows towards its
+//   high point (the goal where it sings, else its highest note, the later of
+//   equals) and falls away after it: to almost nothing where it closes, less
+//   where it ends open, the question still hanging.
+// - The sigh. An appoggiatura or suspension leans on its dissonance, which
+//   fades into the softer note it resolves to, slurred and sliding into it.
+// - The rest of the line. Pickups, passing and neighbour tones are light;
+//   the beat is felt, but does not drive the line.
+// - The shape of a note. A sigh and the landing of a phrase that closes die
+//   away; the high point and an open arrival swell and hang; a long note
+//   before the high point grows into what follows, one after it fades.
+// - The bow. A phrase starts with a bow of its own, as do a note after a
+//   rest, a repeated note, a sigh and a bar's downbeat that is no landing;
+//   everything else is slurred to the note before. It slides only into the
+//   high point and into the note a sigh resolves to.
+// - Time. The player lingers into the high point, a little into a sigh and
+//   into the landing of a phrase that closes.
+//
+// The battle band's lead guitar takes the same velocities, shapes and time
+// (MusicBattle.dk). The band's tune keeps the plainer dynamics of Finish; its reed and fiddle
+// shape their notes by themselves. The accompaniment and the bass are left
+// to the players (QuaxelMusicShape.Natural, QuaxelMusicBow.Auto).
+QuaxelMusicComposer
+{
+    // Per sixteenth note of the tune: its QuaxelMusicShape and QuaxelMusicBow
+    // values, whether it slides in, and how late it starts, in seconds.
+    -int [128] TuneShape
+    -int [128] TuneBow
+    -bool [128] TuneGlide
+    -float [128] TuneLate
+
+    // Phrases the tune, after Finish: velocities, shapes, bowing and time.
+    -Phrase(int total, float energy)
+    {
+        onsets : TuneOnsets(total)
+        int first = 0
+        while first < onsets.Len {
+            // A phrase runs up to and including its arrival, or to the end.
+            int last = first
+            while last + 1 < onsets.Len && !TuneArrival[onsets[last]] { last++ }
+            PhraseOne(onsets, first, last, energy)
+            first = last + 1
+        }
+    }
+
+    // The phrase's high point, as an index into onsets: the goal where it
+    // sings, else its highest note, the later of equals.
+    -int PhraseHigh(int []& onsets, int first, int last)
+    {
+        int high = first
+        for k : first; k <= last; k++ {
+            int s = onsets[k]
+            if s == GoalStep { return k }
+            if TuneDegree[s] >= TuneDegree[onsets[high]] { high = k }
+        }
+        return high
+    }
+
+    -PhraseOne(int []& onsets, int first, int last, float energy)
+    {
+        int start = onsets[first]
+        int end = onsets[last]
+        int high = PhraseHigh(onsets, first, last)
+        int highStep = onsets[high]
+        // How far it falls by its last note: a close comes to rest, an open
+        // cadence keeps some voice, a phrase cut off by the section's end
+        // somewhat less.
+        float landing = 0.3
+        if TuneArrival[end] { landing = TuneCloses[end] ? 0.0 | 0.45 }
+        // As loud on the whole as the band's tune (Finish), so it stays on top.
+        float base = 0.52 + 0.28 * energy
+        for k : first; k <= last; k++ {
+            int s = onsets[k]
+            bool point = k == high
+            bool closing = TuneArrival[s] && TuneCloses[s]
+            float arc = 1.0
+            if s < highStep { arc = 0.25 + 0.75 * (float)(s - start) / (float)Math.Max(1, highStep - start) }
+            else if s > highStep { arc = 1.0 - (1.0 - landing) * (float)(s - highStep) / (float)Math.Max(1, end - highStep) }
+            float velocity = base + 0.42 * (arc - 0.5)
+            if s % 16 == 0 { velocity += 0.04 }
+            else if s % 2 == 1 { velocity -= 0.04 }
+            velocity += 0.1 * (TensionAt[s] - 0.5)
+            if Payoff && s < 16 { velocity += 0.08 }
+            if point { velocity += 0.08 }
+            if s == GoalStep { velocity += 0.08 }
+            if TuneSigh[s] { velocity += 0.1 }
+            if TuneResolve[s] { velocity -= 0.1 }
+            if TunePickup[s] || TunePassing[s] { velocity -= 0.08 }
+            TuneVelocity[s] = Math.Clamp(velocity, 0.2, 1.0)
+            int length = TuneLength[s]
+            QuaxelMusicShape shape = QuaxelMusicShape.Even
+            if TuneSigh[s] || closing { shape = QuaxelMusicShape.Fade }
+            else if point || TuneArrival[s] { shape = length >= 4 ? QuaxelMusicShape.Swell | QuaxelMusicShape.Even }
+            else if length >= 6 { shape = s < highStep ? QuaxelMusicShape.Grow | QuaxelMusicShape.Fade }
+            TuneShape[s] = shape.Value
+            int previous = k > 0 ? onsets[k - 1] | -1
+            bool joined = previous >= 0 && previous + TuneLength[previous] >= s
+            bool repeated = previous >= 0 && TuneDegree[previous] == TuneDegree[s]
+            bool fresh = k == first || !joined || repeated || TuneSigh[s] || (s % 16 == 0 && !TuneResolve[s] && !TuneArrival[s])
+            TuneBow[s] = fresh ? QuaxelMusicBow.Fresh.Value | QuaxelMusicBow.Slur.Value
+            TuneGlide[s] = !fresh && (point || TuneResolve[s])
+            float late = 0.0
+            if point { late = 0.025 }
+            else if TuneSigh[s] { late = 0.012 }
+            else if closing { late = 0.015 }
+            TuneLate[s] = late
+        }
+    }
+
+    // Gives the tune's note just written, from step s of the section, its
+    // phrasing, and a touch of the player's own: up to 4 ms more.
+    -PhraseNote(QuaxelMusicNote []& notes, int s)
+    {
+        if Ensemble != QuaxelMusicEnsemble.StringQuartet || notes.Len == 0 { return }
+        long last = notes.Len - 1
+        notes[last].Late = TuneLate[s] + Touch.Unit() * 0.004
+        notes[last].Shape = (QuaxelMusicShape)TuneShape[s]
+        notes[last].Bow = (QuaxelMusicBow)TuneBow[s]
+        notes[last].Glide = TuneGlide[s]
+    }
+}
+T{
+    // In the quartet's tune the high point of a phrase is sung louder than
+    // its first note and its closing landing; a sigh is louder than the note
+    // it resolves to, takes a bow of its own and dies away; a phrase that
+    // closes lands fading; and a phrase starts with a bow of its own.
+    PhrasingFollowsTheTune()
+    {
+        float highs = 0.0
+        float starts = 0.0
+        float landings = 0.0
+        int phrases = 0
+        int sighs = 0
+        int landed = 0
+        for seed : 1; seed <= 12; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(QuaxelMusicMode.Dorian)
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.Begin((uint)seed)
+            long at = 0
+            for n : 0; n < 12; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment segment = composer.ComposeNext(at, notes, false)
+                int total = segment.Bars * 16
+                at += (long)total
+                if composer.Carrier < 0 { continue }
+                onsets : composer.TuneOnsets(total)
+                int first = 0
+                while first < onsets.Len {
+                    int last = first
+                    while last + 1 < onsets.Len && !composer.TuneArrival[onsets[last]] { last++ }
+                    int s0 = onsets[first]
+                    T.AreEqual(composer.TuneBow[s0], QuaxelMusicBow.Fresh.Value)
+                    int end = onsets[last]
+                    if last - first >= 3 && composer.TuneArrival[end] && composer.TuneCloses[end] {
+                        float top = 0.0
+                        for k : first; k <= last; k++ { top = Math.Max(top, composer.TuneVelocity[onsets[k]]) }
+                        highs += top
+                        starts += composer.TuneVelocity[s0]
+                        landings += composer.TuneVelocity[end]
+                        phrases++
+                        T.AreEqual(composer.TuneShape[end], QuaxelMusicShape.Fade.Value)
+                        landed++
+                    }
+                    first = last + 1
+                }
+                for k : 0; k + 1 < onsets.Len; k++ {
+                    int s = onsets[k]
+                    if !composer.TuneSigh[s] { continue }
+                    int next = onsets[k + 1]
+                    if !composer.TuneResolve[next] { continue }
+                    T.IsTrue(composer.TuneVelocity[s] > composer.TuneVelocity[next])
+                    T.AreEqual(composer.TuneBow[s], QuaxelMusicBow.Fresh.Value)
+                    T.AreEqual(composer.TuneShape[s], QuaxelMusicShape.Fade.Value)
+                    T.IsTrue(composer.TuneBow[next] == QuaxelMusicBow.Fresh.Value || composer.TuneGlide[next])
+                    sighs++
+                }
+            }
+        }
+        T.IsTrue(phrases > 10)
+        T.IsTrue(landed > 10)
+        T.IsTrue(sighs > 3)
+        T.IsTrue(highs > starts + 0.08 * (float)phrases)
+        T.IsTrue(highs > landings + 0.12 * (float)phrases)
+    }
+}

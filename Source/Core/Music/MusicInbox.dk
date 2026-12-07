@@ -16,6 +16,8 @@ QuaxelMusicInbox
     bool WantPlaying
     int Starts
     uint Seed
+    // A count of Finale calls, so none is missed.
+    int Finales
     QuaxelMusicContext StartContext
     // Bumped whenever a setting below changes, so the engine applies them
     // only then.

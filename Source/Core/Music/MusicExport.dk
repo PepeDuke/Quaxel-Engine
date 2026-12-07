@@ -24,6 +24,13 @@ QuaxelMusicScene
     // mattered: 0.2 for a minion, 1 for a boss (see QuaxelMusic.EnemyDied).
     int Kills
     float KillWeight = 0.4
+    // From second PhaseAt on (or never, at -1), the mode and tempo change,
+    // as a boss fight's second phase changes them; at second FinaleAt (or
+    // never) the music ends on its last blow (QuaxelMusic.Finale).
+    int PhaseAt = -1
+    QuaxelMusicMode PhaseMode = QuaxelMusicMode.HarmonicMinor
+    float PhaseTempo = 90.0
+    int FinaleAt = -1
     // The place's palette.
     QuaxelMusicMode Mode = QuaxelMusicMode.Major
     QuaxelMusicEnsemble Ensemble = QuaxelMusicEnsemble.Band
@@ -161,6 +168,11 @@ QuaxelMusicExport
                 world.Music.SetSurroundings(scene.At(second))
                 int deaths = scene.KillsAt(second)
                 for d : 0; d < deaths; d++ { world.Music.EnemyDied(scene.KillWeight) }
+                if second == scene.PhaseAt {
+                    world.Music.SetMode(scene.PhaseMode)
+                    world.Music.SetTempo(scene.PhaseTempo)
+                }
+                if second == scene.FinaleAt { world.Music.Finale() }
                 if verbose { Announce(scene, second, deaths) }
             }
             // After the block, so the first section printed is the one that plays.
@@ -180,6 +192,8 @@ QuaxelMusicExport
         if scene.Danger > 0.0 && second == scene.FightStart { Print(Clock(second) + "  -- the fight starts") }
         if scene.Danger > 0.0 && second == scene.FightEnd { Print(Clock(second) + "  -- the fight is over") }
         if scene.ThenAt >= 0 && second == scene.ThenAt { Print(Clock(second) + "  -- the surroundings change") }
+        if second == scene.PhaseAt { Print(Clock(second) + "  -- the second phase: " + (string)scene.PhaseMode.Name) }
+        if second == scene.FinaleAt { Print(Clock(second) + "  -- the last blow") }
         if deaths > 0 { Print(Clock(second) + "  -- " + (deaths == 1 ? "an enemy dies" | QuaxelUi.FormatInt(deaths) + " enemies die")) }
     }
 
@@ -291,8 +305,24 @@ QuaxelMusicExport
             return 1
         }
         if option == "--ensemble" {
-            if i + 1 >= args.Len || !EnsembleNamed(args[i + 1], scene.Ensemble) { return Expected("--ensemble Band or StringQuartet") }
+            if i + 1 >= args.Len || !EnsembleNamed(args[i + 1], scene.Ensemble) { return Expected("--ensemble Band, StringQuartet or Battle") }
             i++
+            return 1
+        }
+        if option == "--phase" {
+            float tempo = 0.0
+            int at = 0
+            if i + 3 >= args.Len || !ParseWhole(args[i + 1], at) || !ModeNamed(args[i + 2], scene.PhaseMode) || !QuaxelShot.ParseFloat(args[i + 3], tempo) || tempo < 40.0 || tempo > 200.0 { return Expected("--phase SECOND MODE TEMPO, the second phase's mode and tempo from that second") }
+            i += 3
+            scene.PhaseAt = at
+            scene.PhaseTempo = tempo
+            return 1
+        }
+        if option == "--finale" {
+            int at = 0
+            if i + 1 >= args.Len || !ParseWhole(args[i + 1], at) { return Expected("--finale SECOND, the last blow") }
+            i++
+            scene.FinaleAt = at
             return 1
         }
         if option == "--tempo" {
@@ -354,8 +384,11 @@ QuaxelMusicExport
         Print("  --kill-weight 0..1        how much each kill matters: 0.2 a minion, 1 a boss")
         Print("  --mode NAME               Major, Dorian, Minor, Phrygian or HarmonicMinor")
         Print("  --samples FOLDER          play instruments with a sample bank there (Cello.wav) from it; none for all synthesized")
-        Print("  --ensemble NAME           Band, or StringQuartet for the four bowed strings alone")
+        Print("  --ensemble NAME           Band, StringQuartet for the four bowed strings alone, or Battle")
+        Print("                            for a boss: war drums and the Spanish guitar")
         Print("  --tempo BPM               beats a minute with no danger, 40 to 200")
+        Print("  --phase SECOND MODE BPM   from that second, a second phase's mode and tempo")
+        Print("  --finale SECOND           the last blow at that second, as a boss falls")
         Print("  --prefer INSTRUMENT W     play an instrument more (2) or less (0.5) often, 0 never")
         Print("  --mute INSTRUMENT         silence one; --solo INSTRUMENT plays only the soloed")
         Print("  --volume 0..1             output level")

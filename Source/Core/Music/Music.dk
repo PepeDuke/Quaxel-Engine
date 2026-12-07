@@ -24,6 +24,15 @@ QuaxelMusic
     // Stops writing new notes; voices already sounding ring out.
     Stop() { Inbox.WantPlaying = false }
 
+    // Ends the music on one last blow, as when a boss falls: what was still
+    // to come is dropped, and on the next sixteenth note the whole band
+    // strikes the home chord once and lets it ring. Start begins again.
+    Finale()
+    {
+        Inbox.Finales++
+        Inbox.WantPlaying = false
+    }
+
     // Whether the game asked for the music to play.
     bool IsPlaying() { return Inbox.WantPlaying }
 
