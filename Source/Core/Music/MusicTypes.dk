@@ -120,6 +120,35 @@ QuaxelMusicNote
     // retuned and a few cents apart, so a note struck again and again does
     // not sound the same recording every time. See QuaxelMusicSampleBank.
     int Take
+    // The rule or part that wrote it, for the music inspector (see
+    // MusicInspect.dk). The music itself never reads it.
+    QuaxelMusicWhy Why = QuaxelMusicWhy.Unknown
+}
+
+// Why the composer wrote a note: the rule or part that placed it.
+QuaxelMusicWhy : int
+#@{
+    Unknown,
+    // A step of the instrument's two-bar backing pattern.
+    Pattern,
+    // A held part striking the new chord where it changes.
+    Restrike,
+    // The tune (MusicMelody.dk).
+    Tune,
+    // The answer to the tune in its pause (MusicAnswer.dk).
+    Answer,
+    // A part of the string quartet (MusicQuartet.dk).
+    QuartetPart,
+    // Drums rolling into a bigger section or into the big build's pause.
+    Roll,
+    // The drum the big build's payoff lands on.
+    Payoff,
+    // The battle band's parts (MusicBattle.dk).
+    BattleKick, BattleThunder, BattleFill, BattleBackbeat, BattleFlam, BattleGhost, BattleSlap,
+    BattleShaker, BattleAnvil, BattleBass, BattlePad, BattleDrone,
+    BattleStrum, BattleRasgueado, BattleTurn, BattleChug, BattleLead, BattleTremolo,
+    // The last blow (QuaxelMusic.Finale).
+    Finale
 }
 
 // How a note's loudness moves while it sounds, as the composer means it.

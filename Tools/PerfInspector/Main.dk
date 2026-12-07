@@ -1,0 +1,153 @@
+// A profiler's viewer: reads a performance trace (JSON in the Chrome trace
+// event format, see Trace.dk) and shows it frame by frame and thread by
+// thread. With no file it shows a made-up demo trace.
+//
+//     PerfInspector.exe Samples/demo.json
+//     PerfInspector.exe trace.json --frame 120 --highlight Shadows
+//     PerfInspector.exe --write-sample Samples/demo.json
+//     PerfInspector.exe trace.json --summary
+//     PerfInspector.exe trace.json --frame 60 --mouse 300,150 --capture Renders/frame60.png
+//
+// Hovering explains a scope, a frame bar, a thread or a mark. The wheel
+// zooms the timeline and dragging pans it; a click or drag on the frame
+// chart picks a frame; a click on a scope highlights every scope of its
+// kind. Left and right step frames, W jumps to the worst, F fits the
+// selected frame, Home shows the whole trace, Escape quits.
+
+Main(string [] args)
+{
+    PerfInspector inspector
+    string path = ""
+    int frame = -1
+    string highlight = ""
+    bool summaryOnly = false
+    for i : 0; i < args.Len; i++ {
+        string option = args[i]
+        if option == "--help" || option == "-h" {
+            Usage()
+            return
+        }
+        if option == "--summary" {
+            summaryOnly = true
+            continue
+        }
+        if option == "--capture-visible" {
+            inspector.Capture.HiddenWindow = false
+            continue
+        }
+        bool valued = option == "--write-sample" || option == "--frame" || option == "--highlight" || option == "--capture" || option == "--res" || option == "--mouse"
+        if !valued {
+            if Length(option) > 1 && (int)CodeUnitAt(option, 0) == 45 {
+                Print("Unknown option " + option + "; --help lists them")
+                QuaxelProcess.Exit(2)
+                return
+            }
+            path = option
+            continue
+        }
+        if i + 1 >= args.Len {
+            Print(option + " needs a value; --help lists them")
+            QuaxelProcess.Exit(2)
+            return
+        }
+        i++
+        string value = args[i]
+        float number = 0.0
+        if option == "--write-sample" {
+            QuaxelPerfSample sample
+            if !sample.Write(value) {
+                Print("Cannot write " + value)
+                QuaxelProcess.Exit(1)
+                return
+            }
+            Print("Wrote " + value)
+            return
+        }
+        if option == "--frame" {
+            if !QuaxelShot.ParseFloat(value, number) || number < 0.0 {
+                Print("--frame needs a frame number")
+                QuaxelProcess.Exit(2)
+                return
+            }
+            frame = (int)number
+        }
+        if option == "--highlight" { highlight = value }
+        if option == "--capture" {
+            inspector.Capture.Enabled = true
+            inspector.Capture.VideoPath = value
+            // The last frame drawn, as one picture.
+            inspector.Capture.VideoCodecArgs = "-update 1 -c:v png"
+            inspector.Capture.AudioPath = ""
+        }
+        if option == "--res" {
+            int w = 0
+            int h = 0
+            if !QuaxelShot.ParseSize(value, w, h) {
+                Print("--res needs WIDTHxHEIGHT, 720p, 1080p, 1440p or 4k")
+                QuaxelProcess.Exit(2)
+                return
+            }
+            inspector.Capture.Width = w
+            inspector.Capture.Height = h
+        }
+        if option == "--mouse" {
+            int x = 0
+            int y = 0
+            if !QuaxelShot.ParseSize(Comma(value), x, y) {
+                Print("--mouse needs X,Y in UI pixels (the window is 800x450 of them)")
+                QuaxelProcess.Exit(2)
+                return
+            }
+            inspector.ForcedX = x
+            inspector.ForcedY = y
+        }
+    }
+    bool loaded = false
+    if Length(path) == 0 {
+        uint8 [] bytes
+        QuaxelPerfSample sample
+        sample.Build(bytes)
+        loaded = inspector.Trace.Read(bytes)
+    }
+    else { loaded = inspector.Trace.Load(path) }
+    if !loaded {
+        Print("Cannot read the trace: " + inspector.Trace.Error)
+        QuaxelProcess.Exit(1)
+        return
+    }
+    inspector.Summarize()
+    if summaryOnly { return }
+    if frame >= 0 { inspector.SelectAtStart(frame) }
+    inspector.Begin()
+    if Length(highlight) > 0 && !inspector.HighlightNamed(highlight) { Print("No scope is named " + highlight) }
+    bool ok = QuaxelEngine.Run(inspector)
+    if QuaxelPlatform.IsWindowOpen() { QuaxelPlatform.CloseWindow() }
+    if !ok { QuaxelProcess.Exit(1) }
+}
+
+// "300,150" as "300x150", for ParseSize.
+string Comma(string text)
+{
+    string swapped = ""
+    long count = Length(text)
+    for i : (long)0; i < count; i++ {
+        int unit = (int)CodeUnitAt(text, i)
+        swapped = swapped + (unit == 44 ? "x" | (string)char(unit))
+    }
+    return swapped
+}
+
+Usage()
+{
+    Print("PerfInspector [TRACE.json] [options]")
+    Print("  TRACE.json              a trace in the Chrome trace event format; none shows a demo")
+    Print("  --summary               print the trace's numbers and quit")
+    Print("  --frame N               start on frame N (default: the worst)")
+    Print("  --highlight SCOPE       highlight every scope with this name")
+    Print("  --write-sample FILE     write the demo trace to a file and quit")
+    Print("Capture a still:")
+    Print("  --capture FILE.png      render the view offline to a picture")
+    Print("  --res WIDTHxHEIGHT      its size (default 1920x1080)")
+    Print("  --mouse X,Y             where the pointer hovers, in UI pixels of 800x450")
+    Print("  --capture-visible       show the window while capturing")
+}

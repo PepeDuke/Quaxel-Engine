@@ -1,0 +1,510 @@
+// The music inspector from the command line and from .qshot scripts: where
+// it starts, what it plays, offline capture to video or a still, and the
+// words a script can use on top of the engine's own (see ShotDirector.dk).
+//
+// Commands:
+//   play                                  from the playhead to the end
+//   play section <section>                that section alone, in view
+//   pause
+//   seek <seconds> | seek section <section>
+//   view <from> <to> | view section <section>
+//   zoom <pixels a second>
+//   pin note <instrument> <seconds>       its explanation stays up
+//   unpin
+//   focus <instrument> | focus off
+//   follow on|off, pitch on|off
+//   loop on|off                           loop the section under the playhead
+//   volume <0 to 1>
+// Targets, for mouse to, click on and hold on (a note's shows its tooltip):
+//   note <instrument> <seconds>           the note sounding then, or the nearest
+//   section <section>, chord <seconds>, tension <seconds>, name <instrument>
+//   button <start|previous|play|stop|next|loop|quieter|louder>  (see Transport.dk)
+// Conditions: playing, stopped, past <seconds>, in section <section>
+//
+// A section is a name (Chorus), a name and which one (Chorus:2), or its
+// number in the list printed at the start (3).
+MusicInspector : QuaxelGameInstance
+{
+    // Offline capture and the script, from the options.
+    -QuaxelCaptureConfig Capture
+    // Where it starts and what it plays, from the options; -1 for unset.
+    -string StartSection = ""
+    -float StartAt = -1.0
+    -float PlayTo = -1.0
+    -bool PlayOnStart
+    // "Lead@36.8": the note to pin at the start.
+    -string PinSpec = ""
+    // --capture-audio: "" for the default, "off", or a path.
+    -string AudioOption = ""
+    -bool SizeGiven
+    -bool FpsGiven
+    // --list prints the sections and quits; --check checks a script and quits.
+    bool ListOnly
+    string CheckPath = ""
+
+    // Reads the option at args[i], moving i onto its last value, as
+    // QuaxelMusicExport.ReadArg does: 1 when read, 0 when not an inspector
+    // option, -1 after printing what was wrong.
+    int ReadOption(string []& args, int& i)
+    {
+        string option = args[i]
+        if option == "--list" {
+            ListOnly = true
+            return 1
+        }
+        if option == "--play" {
+            PlayOnStart = true
+            return 1
+        }
+        if option == "--capture-visible" {
+            Capture.HiddenWindow = false
+            return 1
+        }
+        bool valued = option == "--section" || option == "--at" || option == "--to" || option == "--pin" || option == "--capture" || option == "--capture-audio" || option == "--capture-fps" || option == "--capture-frames" || option == "--res" || option == "--shot-file" || option == "--trace" || option == "--check"
+        if !valued { return 0 }
+        if i + 1 >= args.Len { return Expected(option + " followed by a value; --help lists them") }
+        i++
+        string value = args[i]
+        float number = 0.0
+        if option == "--section" { StartSection = value }
+        if option == "--pin" { PinSpec = value }
+        if option == "--capture" {
+            Capture.Enabled = true
+            Capture.VideoPath = value
+        }
+        if option == "--capture-audio" { AudioOption = value }
+        if option == "--shot-file" { Capture.ShotPath = value }
+        if option == "--trace" { Capture.ShotTracePath = value }
+        if option == "--check" { CheckPath = value }
+        if option == "--at" || option == "--to" {
+            if !QuaxelShot.ParseFloat(value, number) || number < 0.0 { return Expected(option + " followed by seconds") }
+            if option == "--at" { StartAt = number }
+            else { PlayTo = number }
+        }
+        if option == "--capture-fps" {
+            if !QuaxelShot.ParseFloat(value, number) || ((int)number != 30 && (int)number != 60) { return Expected("--capture-fps 60 or 30") }
+            Capture.Fps = (int)number
+            FpsGiven = true
+        }
+        if option == "--capture-frames" {
+            if !QuaxelShot.ParseFloat(value, number) || number < 1.0 { return Expected("--capture-frames followed by a count") }
+            Capture.TotalFrames = (int)number
+        }
+        if option == "--res" {
+            int w = 0
+            int h = 0
+            if !QuaxelShot.ParseSize(value, w, h) { return Expected("--res WIDTHxHEIGHT, 720p, 1080p, 1440p or 4k") }
+            Capture.Width = w
+            Capture.Height = h
+            SizeGiven = true
+        }
+        return 1
+    }
+
+    -int Expected(string what)
+    {
+        Print("Expected " + what)
+        return -1
+    }
+
+    // Fills in what the options imply, once they are all read: a script's
+    // settings lines (the options win over them), a video plays, its sound
+    // goes next to it, and a .png is a still. False after printing why.
+    bool Settle()
+    {
+        if Length(Capture.ShotPath) > 0 {
+            QuaxelShotSettings settings
+            if !settings.Read(Capture.ShotPath) { return false }
+            QuaxelCaptureConfig given = Capture
+            QuaxelCaptureConfig scripted = Capture
+            settings.ApplyTo(scripted)
+            Capture = scripted
+            if given.Enabled {
+                Capture.VideoPath = given.VideoPath
+                // "audio on" follows the video's name, which --capture changed.
+                if settings.Audio == "on" { Capture.AudioPath = QuaxelShot.ChangeExtension(given.VideoPath, ".wav") }
+            }
+            if settings.Audio == "off" && Length(AudioOption) == 0 { AudioOption = "off" }
+            Capture.Enabled = Capture.Enabled || given.Enabled
+            if SizeGiven {
+                Capture.Width = given.Width
+                Capture.Height = given.Height
+            }
+            if FpsGiven { Capture.Fps = given.Fps }
+        }
+        if !Capture.Enabled { return true }
+        bool still = QuaxelShot.EndsWith(QuaxelShot.Lower(Capture.VideoPath), ".png")
+        if still {
+            // The last frame drawn, as one picture.
+            Capture.VideoCodecArgs = "-update 1 -c:v png"
+            Capture.AudioPath = ""
+            return true
+        }
+        // A video with no script plays what it shows.
+        if Length(Capture.ShotPath) == 0 { PlayOnStart = true }
+        if AudioOption == "off" { Capture.AudioPath = "" }
+        else if Length(AudioOption) > 0 { Capture.AudioPath = AudioOption }
+        else if Length(Capture.AudioPath) == 0 { Capture.AudioPath = QuaxelShot.ChangeExtension(Capture.VideoPath, ".wav") }
+        return true
+    }
+
+    // Checks --section and --pin against the composed piece, once it is.
+    // False after printing why.
+    bool CheckStart()
+    {
+        if Length(StartSection) > 0 {
+            int k = FindSection(StartSection)
+            if k < 0 {
+                Print("No section " + StartSection + " in the piece: give a name (Chorus), a name and which one (Chorus:2), or a number from the list above")
+                return false
+            }
+            if SectionStart(k) >= Seconds {
+                Print("Section " + StartSection + " was written ahead and never rendered: raise --seconds to hear it")
+                return false
+            }
+        }
+        int note = 0
+        return Length(PinSpec) == 0 || PinnedNote(note)
+    }
+
+    // The note --pin names; false after printing why.
+    -bool PinnedNote(int& note)
+    {
+        long at = -1
+        for i : (long)0; i < Length(PinSpec); i++ {
+            if CodeUnitAt(PinSpec, i) == (uint)64 { at = i }
+        }
+        float t = 0.0
+        int instrument = at > 0 ? InstrumentNamed(Slice(PinSpec, 0, at)) | -1
+        if instrument < 0 || !QuaxelShot.ParseFloat(Slice(PinSpec, at + 1, Length(PinSpec)), t) {
+            Print("Expected --pin INSTRUMENT@SECONDS, such as --pin Lead@36.8")
+            return false
+        }
+        note = NoteAt(instrument, t)
+        if note >= 0 { return true }
+        Print("The " + Slice(PinSpec, 0, at) + " plays no note in the piece")
+        return false
+    }
+
+    // Puts the view and playhead where the options say, at the start.
+    -bool Begin()
+    {
+        if !CheckStart() { return false }
+        if Length(StartSection) > 0 {
+            int k = FindSection(StartSection)
+            ViewRange(SectionStart(k), SectionEnd(k))
+            Seek(SectionStart(k))
+            if PlayOnStart { StopAt = SectionEnd(k) }
+        }
+        if StartAt >= 0.0 {
+            Seek(StartAt)
+            Reveal(StartAt, StartAt)
+        }
+        if PlayTo >= 0.0 { StopAt = PlayTo }
+        if Length(PinSpec) > 0 {
+            int note = -1
+            PinnedNote(note)
+            Pinned = note
+            Reveal(Start[note], End[note])
+        }
+        if PlayOnStart {
+            Play()
+            // A section shown whole stays still while it plays.
+            if Length(StartSection) > 0 { Follow = false }
+        }
+        return true
+    }
+
+    // The section a spec names, or -1: "Chorus", "Chorus:2" or "3".
+    -int FindSection(string spec)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        string title = spec
+        int nth = 1
+        long colon = -1
+        for i : (long)0; i < Length(spec); i++ {
+            if CodeUnitAt(spec, i) == (uint)58 { colon = i }
+        }
+        if colon >= 0 {
+            title = Slice(spec, 0, colon)
+            float n = 0.0
+            if !QuaxelShot.ParseFloat(Slice(spec, colon + 1, Length(spec)), n) || n < 1.0 { return -1 }
+            nth = (int)n
+        }
+        float number = 0.0
+        if QuaxelShot.ParseFloat(title, number) {
+            int index = (int)number - 1
+            return index >= 0 && index < Data.Segments.Len ? index | -1
+        }
+        string wanted = QuaxelShot.Lower(title)
+        for k : 0; k < Data.Segments.Len; k++ {
+            if QuaxelShot.Lower((string)Data.Segments[k].Section.Name) != wanted { continue }
+            nth--
+            if nth == 0 { return k }
+        }
+        return -1
+    }
+
+    // An instrument by name, any case, or -1.
+    -int InstrumentNamed(string text)
+    {
+        string wanted = QuaxelShot.Lower(text)
+        for instrument : QuaxelMusicInstrument {
+            if QuaxelShot.Lower((string)instrument.Name) == wanted { return instrument.Value }
+        }
+        return -1
+    }
+
+    // The instrument's note sounding at a time, or the nearest; -1 if it
+    // has none.
+    -int NoteAt(int instrument, float seconds)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        int best = -1
+        float bestAway = 0.0
+        for n : 0; n < Start.Len; n++ {
+            if Data.Notes[n].Note.Instrument.Value != instrument { continue }
+            float away = seconds < Start[n] ? Start[n] - seconds | (seconds > End[n] ? seconds - End[n] | 0.0)
+            if best < 0 || away < bestAway {
+                best = n
+                bestAway = away
+            }
+        }
+        return best
+    }
+
+    // "section <spec>" at words at and at+1: the section, or -1 after args.Fail.
+    -int SectionWords(QuaxelShotArgs& args, int at, string usage)
+    {
+        if !args.Is(at, "section") || args.Count() != at + 2 {
+            args.Fail("expected " + usage)
+            return -1
+        }
+        int k = FindSection(args.Word(at + 1))
+        if k < 0 { args.Fail("no section " + args.Word(at + 1) + " in the piece") }
+        return k
+    }
+
+    // "<instrument> <seconds>" at words at and at+1, after the words of lead:
+    // the note, or -1 after args.Fail.
+    -int NoteWords(QuaxelShotArgs& args, int at, string lead)
+    {
+        int instrument = InstrumentNamed(args.Word(at))
+        float t = 0.0
+        if args.Count() != at + 2 || instrument < 0 || !args.Number(at + 1, t) {
+            args.Fail("expected " + lead + " <instrument> <seconds>, such as " + lead + " Lead 36.8")
+            return -1
+        }
+        int n = NoteAt(instrument, t)
+        if n < 0 { args.Fail("the " + args.Word(at) + " plays no note in the piece") }
+        return n
+    }
+
+    // A script command; run false only checks its words. True when done.
+    -bool Command(QuaxelShotArgs& args, bool run)
+    {
+        float t = 0.0
+        float to = 0.0
+        if args.Is(0, "play") {
+            if args.Count() == 1 {
+                if run { Play() }
+                return true
+            }
+            int k = SectionWords(args, 1, "play or play section <section>")
+            if k < 0 { return false }
+            if run {
+                ViewRange(SectionStart(k), SectionEnd(k))
+                Seek(SectionStart(k))
+                StopAt = SectionEnd(k)
+                Play()
+                // The whole section is in view; keep it still.
+                Follow = false
+            }
+            return true
+        }
+        if args.Is(0, "pause") {
+            if args.Count() != 1 { return args.Fail("pause takes nothing after it") }
+            if run && Playing { Pause() }
+            return true
+        }
+        if args.Is(0, "seek") {
+            if args.Is(1, "section") {
+                int k = SectionWords(args, 1, "seek section <section>")
+                if k < 0 { return false }
+                if run {
+                    Seek(SectionStart(k))
+                    Reveal(SectionStart(k), SectionStart(k))
+                }
+                return true
+            }
+            if args.Count() != 2 || !args.Number(1, t) { return args.Fail("expected seek <seconds> or seek section <section>") }
+            if run {
+                Seek(t)
+                Reveal(t, t)
+            }
+            return true
+        }
+        if args.Is(0, "view") {
+            if args.Is(1, "section") {
+                int k = SectionWords(args, 1, "view section <section>")
+                if k < 0 { return false }
+                if run { ViewRange(SectionStart(k), SectionEnd(k)) }
+                return true
+            }
+            if args.Count() != 3 || !args.Number(1, t) || !args.Number(2, to) || to <= t { return args.Fail("expected view <from> <to> in seconds, or view section <section>") }
+            if run { ViewRange(t, to) }
+            return true
+        }
+        if args.Is(0, "zoom") {
+            if args.Count() != 2 || !args.Number(1, t) || t <= 0.0 { return args.Fail("expected zoom <pixels a second>") }
+            if run { Zoom = Math.Clamp(t, 1.0, 600.0) }
+            return true
+        }
+        if args.Is(0, "pin") {
+            if !args.Is(1, "note") { return args.Fail("expected pin note <instrument> <seconds>") }
+            int n = NoteWords(args, 2, "pin note")
+            if n < 0 { return false }
+            if run {
+                Pinned = n
+                Reveal(Start[n], End[n])
+            }
+            return true
+        }
+        if args.Is(0, "unpin") {
+            if args.Count() != 1 { return args.Fail("unpin takes nothing after it") }
+            if run { Pinned = -1 }
+            return true
+        }
+        if args.Is(0, "focus") {
+            int instrument = InstrumentNamed(args.Word(1))
+            if args.Count() != 2 || (instrument < 0 && !args.Is(1, "off")) { return args.Fail("expected focus <instrument> or focus off") }
+            if run { Focus = instrument }
+            return true
+        }
+        if args.Is(0, "follow") || args.Is(0, "pitch") {
+            if args.Count() != 2 || (!args.Is(1, "on") && !args.Is(1, "off")) { return args.Fail("expected " + QuaxelShot.Lower(args.Word(0)) + " on or off") }
+            if run {
+                if args.Is(0, "follow") { Follow = args.Is(1, "on") }
+                else { PitchMode = args.Is(1, "on") }
+            }
+            return true
+        }
+        if args.Is(0, "loop") {
+            if args.Count() != 2 || (!args.Is(1, "on") && !args.Is(1, "off")) { return args.Fail("expected loop on or off") }
+            if run { LoopSection = args.Is(1, "on") ? SectionAt(Playhead()) | -1 }
+            return true
+        }
+        if args.Is(0, "volume") {
+            if args.Count() != 2 || !args.Number(1, t) || t < 0.0 || t > 1.0 { return args.Fail("expected volume <0 to 1>") }
+            if run { SetVolume(t) }
+            return true
+        }
+        return args.Fail("unknown command '" + args.Word(0) + "'")
+    }
+
+    // Where a target is in UI pixels. Move scrolls it into view first.
+    -bool Place(QuaxelShotArgs& args, bool move, int& x, int& y)
+    {
+        float t = 0.0
+        if args.Is(0, "note") {
+            int n = NoteWords(args, 1, "note")
+            if n < 0 { return false }
+            if move { Reveal(Start[n], End[n]) }
+            int h = 1
+            int top = NoteY(n, h)
+            int left = Math.Max(Gutter, XOf(Start[n]))
+            int right = Math.Max(left, Math.Min(Width - 1, XOf(End[n])))
+            x = (left + right) / 2
+            y = top + h / 2
+            return true
+        }
+        if args.Is(0, "section") {
+            int k = SectionWords(args, 0, "section <section>")
+            if k < 0 { return false }
+            if move { Reveal(SectionStart(k), SectionStart(k)) }
+            int left = Math.Max(Gutter, XOf(SectionStart(k)))
+            x = (left + Math.Max(left, Math.Min(Width - 1, XOf(SectionEnd(k))))) / 2
+            y = SectionTop + 5
+            return true
+        }
+        if args.Is(0, "chord") || args.Is(0, "tension") {
+            if args.Count() != 2 || !args.Number(1, t) { return args.Fail("expected " + QuaxelShot.Lower(args.Word(0)) + " <seconds>") }
+            if move { Reveal(t, t) }
+            x = XOf(t)
+            y = args.Is(0, "chord") ? ChordTop + 5 | TensionTop + 6
+            return true
+        }
+        if args.Is(0, "name") {
+            int instrument = InstrumentNamed(args.Word(1))
+            if args.Count() != 2 || instrument < 0 { return args.Fail("expected name <instrument>") }
+            int lane = LaneOf[instrument]
+            if lane < 0 { return args.Fail("the " + args.Word(1) + " has no lane: it plays no note") }
+            int bottom = Height - 11
+            int lanes = Math.Max(1, (int)Lanes.Len)
+            x = 20
+            y = RollTop + (bottom - RollTop) * lane / lanes + (bottom - RollTop) / lanes / 2
+            return true
+        }
+        if args.Is(0, "button") {
+            int item = -1
+            for k : 0; k < 9; k++ {
+                if k != 7 && args.Is(1, ButtonName(k)) { item = k }
+            }
+            if args.Count() != 2 || item < 0 { return args.Fail("expected button start, previous, play, stop, next, loop, quieter or louder") }
+            int w = 0
+            x = ItemLeft(item, w) + w / 2
+            y = (RulerTop - 1) / 2
+            return true
+        }
+        return args.Fail("unknown target '" + args.Join(0, args.Count()) + "'")
+    }
+
+    -bool Condition(QuaxelShotArgs& args)
+    {
+        float t = 0.0
+        if args.Is(0, "playing") { return args.Count() == 1 ? Playing | args.Fail("playing takes nothing after it") }
+        if args.Is(0, "stopped") { return args.Count() == 1 ? !Playing | args.Fail("stopped takes nothing after it") }
+        if args.Is(0, "past") {
+            if args.Count() != 2 || !args.Number(1, t) { return args.Fail("expected past <seconds>") }
+            return Playhead() >= t
+        }
+        if args.Is(0, "in") {
+            int k = SectionWords(args, 1, "in section <section>")
+            if k < 0 { return false }
+            float head = Playhead()
+            return head >= SectionStart(k) && head < SectionEnd(k)
+        }
+        return args.Fail("unknown condition '" + args.Join(0, args.Count()) + "'")
+    }
+
+    bool ShotCommand(QuaxelWorld& world, QuaxelShotArgs& args) { return Command(args, true) }
+
+    bool ShotLocate(QuaxelWorld& world, QuaxelShotArgs& args, int width, int height, QuaxelShotTarget& target)
+    {
+        Size(width, height)
+        int x = 0
+        int y = 0
+        if !Place(args, true, x, y) { return false }
+        target.SetScreen(x * Scale + Scale / 2, y * Scale + Scale / 2)
+        return true
+    }
+
+    bool ShotCheck(QuaxelWorld& world, QuaxelShotArgs& args) { return Condition(args) }
+
+    bool ShotValidate(QuaxelShotArgs& args, QuaxelShotPart part)
+    {
+        if part == QuaxelShotPart.Command { return Command(args, false) }
+        if part == QuaxelShotPart.Target {
+            int x = 0
+            int y = 0
+            return Place(args, false, x, y)
+        }
+        Condition(args)
+        return Length(args.Error) == 0
+    }
+
+    string ShotFingerprint(QuaxelWorld& world)
+    {
+        return "frame=" + QuaxelUi.FormatInt((int)PlayFrame) + " playing=" + (Playing ? "1" | "0") + " pinned=" + QuaxelUi.FormatInt(Pinned) + " hovered=" + QuaxelUi.FormatInt(Hovered)
+    }
+}

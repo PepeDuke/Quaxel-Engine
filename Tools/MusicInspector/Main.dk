@@ -1,0 +1,100 @@
+// A profiler for the generated music. It composes and renders a scene as
+// MusicPreview does, keeping every note with the reasons the composer wrote
+// it, then shows the piece on a timeline: a lane for each instrument, the
+// sections, the chords and the tension above it. Hovering a note explains it:
+// which rule placed it, what it does in its phrase and chord, and why its
+// instrument plays. Hover a section, chord or the tension for theirs.
+//
+//     MusicInspector.exe
+//     MusicInspector.exe --seed 9 --mode Phrygian --danger 1 --fight 20 60 --kills 6
+//     MusicInspector.exe --section Chorus --play
+//     MusicInspector.exe --section Chorus:2 --capture Renders/chorus.mp4
+//     MusicInspector.exe --section 3 --pin Lead@36.8 --capture Renders/why.png
+//     MusicInspector.exe --shot-file Shots/tour.qshot --capture Renders/tour.mp4
+//
+// It takes the options of MusicPreview (see QuaxelMusicExport.Usage) and its
+// own, below; a script's words are in InspectorShot.dk.
+//
+// Space plays or pauses (the audio is the piece as rendered), a click on the
+// strips above the notes moves the playhead there. The wheel zooms; dragging
+// pans. A click on a note pins its explanation; a click on an instrument's
+// name dims the others. P puts every note on one pitch axis, F follows the
+// playhead, Home goes back to the start, Escape quits.
+
+Main(string [] args)
+{
+    QuaxelMusicScene scene
+
+    QuaxelMusicInspection data
+    MusicInspector inspector
+    inspector.Use(data)
+    // Music options start from a calm scene: no danger, no kills, empty
+    // surroundings. With none it is MusicPreview's demo, a fight in the hills
+    // then a cave.
+    bool sceneGiven = false
+    for i : 0; i < args.Len; i++ {
+        if args[i] == "--help" || args[i] == "-h" {
+            Usage()
+            return
+        }
+        int mine = inspector.ReadOption(args, i)
+        if mine < 0 { QuaxelProcess.Exit(2) }
+        if mine < 0 { return }
+        if mine > 0 { continue }
+        sceneGiven = true
+        int read = QuaxelMusicExport.ReadArg(args, i, scene)
+        if read < 0 { QuaxelProcess.Exit(2) }
+        if read < 0 { return }
+        if read == 0 {
+            Print("Unknown option " + args[i] + "; --help lists them")
+            QuaxelProcess.Exit(2)
+            return
+        }
+    }
+    if !sceneGiven {
+        scene.Context.Mountains = 0.4
+        scene.Danger = 0.9
+        scene.Kills = 3
+        scene.ThenAt = 160
+        scene.Then.Interior = 1.0
+        scene.Then.Water = 0.6
+    }
+    scene.Stems = false
+    if !inspector.Settle() { QuaxelProcess.Exit(2) }
+    if !inspector.Compose(scene) { QuaxelProcess.Exit(1) }
+    if inspector.ListOnly { return }
+    if !inspector.CheckStart() { QuaxelProcess.Exit(2) }
+    if Length(inspector.CheckPath) > 0 {
+        QuaxelShotDirector director
+        int problems = director.Check(inspector, inspector.CheckPath)
+        if problems > 0 { QuaxelProcess.Exit(1) }
+        Print(inspector.CheckPath + ": ok")
+        return
+    }
+    bool ok = QuaxelEngine.Run(inspector)
+    // Escape leaves the window to close here.
+    if QuaxelPlatform.IsWindowOpen() { QuaxelPlatform.CloseWindow() }
+    if !ok { QuaxelProcess.Exit(1) }
+}
+
+Usage()
+{
+    Print("MusicInspector [options]")
+    Print("Where it starts and what it plays:")
+    Print("  --list                  print the sections and quit")
+    Print("  --section SECTION       start on a section: Chorus, Chorus:2 (the second) or 3 (the third)")
+    Print("  --at SECONDS            start at a time")
+    Print("  --play                  play at once; with --section, that section alone")
+    Print("  --to SECONDS            stop playing at a time")
+    Print("  --pin INSTRUMENT@SECONDS  keep that note's explanation up, e.g. --pin Lead@36.8")
+    Print("Capture, as the shot system renders:")
+    Print("  --capture FILE.mp4      render offline to a video, its sound to FILE.wav; it plays what it shows")
+    Print("  --capture FILE.png      a still of the view")
+    Print("  --capture-audio FILE    the .wav, or off")
+    Print("  --capture-fps 60|30, --capture-frames N, --res WIDTHxHEIGHT, --capture-visible")
+    Print("  --shot-file FILE.qshot  a script to direct the run, live or captured (see InspectorShot.dk)")
+    Print("  --check FILE.qshot      check a script and quit")
+    Print("  --trace FILE            write a fingerprint line per step of a script")
+    Print("The piece:")
+    QuaxelMusicExport.Usage()
+}

@@ -1,0 +1,909 @@
+// The music inspector's window: the piece composed once, then drawn each
+// frame as a timeline that can be played, zoomed, panned and hovered. It runs
+// as a game (QuaxelEngine.Run), so a .qshot script can direct it and offline
+// capture can render it, as for any game; see InspectorShot.dk. All positions
+// are in UI pixels (see QuaxelUi.FitPixels); times in seconds.
+MusicInspector : QuaxelGameInstance
+{
+    // What the composer kept; the inspection Main keeps, see Use.
+    -void* Store
+    // The world the engine runs, set in Prepare, for playing the audio.
+    -void* WorldStore
+    // The piece as heard, 48 kHz stereo, and its handle once in the world.
+    -QuaxelSoundClip Recording
+    -int AudioClip
+    -long Voice
+    -float Seconds
+    -string Title
+    // Per note of Data.Notes: when it sounds, and its lane.
+    -float [] Start
+    -float [] End
+    -int [] Lane
+    // The instruments with notes, one lane each in instrument order, and
+    // each one's lane (-1 for none) and pitch range.
+    -int [] Lanes
+    -int [18] LaneOf
+    -int [18] Low
+    -int [18] High
+    -int LowestPitch = 127
+    -int HighestPitch = 0
+    // What happened in the scene, at its second.
+    -float [] MarkTime
+    -string [] MarkText
+    -int [] MarkColor
+
+    // The view: the time at the left edge and how many pixels a second takes.
+    -float ViewStart
+    -float Zoom = 12.0
+    -bool PitchMode
+    -bool Follow = true
+    // An instrument shown alone, the rest dimmed, or -1.
+    -int Focus = -1
+    // The note whose explanation stays up without hovering, or -1.
+    -int Pinned = -1
+
+    // Playback: the frame the next step plays, whether it plays, and the
+    // time it stops at (-1 for the end of the piece).
+    -bool Playing
+    -long PlayFrame
+    -float StopAt = -1.0
+    // The section last announced on the console, or -1.
+    -int Announced = -1
+    // True once a capture has nothing more to show; Escape sets Quit.
+    -bool Done
+    -bool Quit
+
+    // Input: last step's keys, last frame's buttons, and a drag in progress.
+    -bool [256] WasDown
+    -bool LeftWas
+    -bool RightWas
+    -bool Dragging
+    -bool Moved
+    -int PressX
+    -int PressY
+    -float PressView
+    -bool PressedOnRoll
+
+    // The layout of this frame, and what the pointer is over. Scale is
+    // screen pixels per UI pixel.
+    -int Scale = 1
+    -int Width = 800
+    -int Height = 450
+    -int MouseX
+    -int MouseY
+    -int Hovered = -1
+    // UI commands drawn so far this frame; the renderer takes 16384.
+    -int Drawn
+    // Per row of pixels, the rightmost pixel a tiny note covers, so notes
+    // too small to tell apart are not drawn on top of each other.
+    -int [] RowEnd
+
+    // Keeps its notes and their explanations in an inspection the caller
+    // holds while it runs.
+    Use(QuaxelMusicInspection& data) { Store = &data }
+
+    // Composes and renders the scene, keeping why each note was written.
+    bool Compose(QuaxelMusicScene& scene)
+    {
+        Print("Composing " + QuaxelUi.FormatInt(scene.Seconds) + " seconds of music...")
+        QuaxelMusic music
+        scene.ApplyTo(music)
+        music.Inspect()
+        music.SetSurroundings(scene.At(0))
+        music.Start(scene.Seed)
+        int seconds = Math.Max(1, scene.Seconds)
+        Recording.Rate = 48000
+        Recording.Channels = 2
+        for b : 0; b < 60 * seconds; b++ {
+            int second = b / 60
+            if b % 60 == 0 {
+                music.SetSurroundings(scene.At(second))
+                int deaths = scene.KillsAt(second)
+                for d : 0; d < deaths; d++ { music.EnemyDied(scene.KillWeight) }
+                if second == scene.PhaseAt {
+                    music.SetMode(scene.PhaseMode)
+                    music.SetTempo(scene.PhaseTempo)
+                }
+                if second == scene.FinaleAt { music.Finale() }
+                Mark(scene, second, deaths)
+            }
+            float [1600] mix
+            music.Mix(mix)
+            for i : 0; i < 1600; i++ { Recording.Samples += (int16)Math.Clamp(mix[i], -32768.0, 32767.0) }
+        }
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        music.GiveInspection(*Data)
+        if Data.Notes.Len == 0 {
+            Print("The music kept nothing to inspect")
+            return false
+        }
+        Seconds = (float)seconds
+        Title = "seed " + QuaxelUi.FormatInt((int)scene.Seed) + "  " + (string)scene.Mode.Name + "  " + (string)scene.Ensemble.Name + "  " + QuaxelMusicText.Fixed(scene.Tempo, 0) + " bpm"
+        Measure()
+        Print(QuaxelUi.FormatInt((int)Data.Notes.Len) + " notes in " + QuaxelUi.FormatInt((int)Data.Segments.Len) + " sections:")
+        ListSections()
+        return true
+    }
+
+    // Prints each section with its number and times, as --section takes them.
+    ListSections()
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        for k : 0; k < Data.Segments.Len; k++ {
+            QuaxelMusicSegment segment = Data.Segments[k]
+            string from = QuaxelMusicText.Clock(SectionStart(k))
+            string to = QuaxelMusicText.Clock(SectionEnd(k))
+            string ahead = SectionStart(k) >= Seconds ? "   (written ahead, not rendered)" | (SectionEnd(k) > Seconds ? "   (cut off by the end of the render)" | "")
+            Print("  " + QuaxelUi.FormatInt(k + 1) + "  " + (string)segment.Section.Name + "  " + from + " - " + to + "  " + QuaxelUi.FormatInt(segment.Bars) + " bars" + ahead)
+        }
+    }
+
+    // The scene's events at a second, as marks on the timeline.
+    -Mark(QuaxelMusicScene& scene, int second, int deaths)
+    {
+        if scene.Danger > 0.0 && second == scene.FightStart { AddMark(second, "The fight starts: danger " + QuaxelMusicText.Fixed(scene.Danger, 2), 0xE04848) }
+        if scene.Danger > 0.0 && second == scene.FightEnd { AddMark(second, "The fight is over: danger falls back to 0", 0x48B0E0) }
+        if scene.ThenAt >= 0 && second == scene.ThenAt { AddMark(second, "The surroundings change", 0x48E090) }
+        if second == scene.PhaseAt { AddMark(second, "Second phase: " + (string)scene.PhaseMode.Name + " at " + QuaxelMusicText.Fixed(scene.PhaseTempo, 0) + " bpm", 0xE0A048) }
+        if second == scene.FinaleAt { AddMark(second, "The last blow: the music ends", 0xFFFFFF) }
+        if deaths > 0 { AddMark(second, deaths == 1 ? "An enemy dies: grief rises for the aftermath" | QuaxelUi.FormatInt(deaths) + " enemies die", 0xB070E0) }
+    }
+
+    -AddMark(int second, string text, int color)
+    {
+        MarkTime += (float)second
+        MarkText += text
+        MarkColor += color
+    }
+
+    // When each step started, in seconds, past the last one at its pace.
+    -float StepTime(long step)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        long count = Data.StepFrames.Len
+        if count == 0 { return (float)step * 0.2 }
+        if step < count { return (float)Data.StepFrames[step] / 48000.0 }
+        long last = Data.StepFrames[count - 1]
+        long pace = count >= 2 ? last - Data.StepFrames[count - 2] | (long)10000
+        return (float)(last + (step - (count - 1)) * pace) / 48000.0
+    }
+
+    // The step playing at a time, or -1 before the first.
+    -long StepAt(float seconds)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        long frame = (long)(seconds * 48000.0)
+        long low = 0
+        long high = Data.StepFrames.Len - 1
+        if high < 0 || frame < Data.StepFrames[0] { return -1 }
+        while low < high {
+            long middle = (low + high + 1) / 2
+            if Data.StepFrames[middle] <= frame { low = middle }
+            else { high = middle - 1 }
+        }
+        return low
+    }
+
+    -float SectionStart(int k)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        return StepTime(Data.Segments[k].StartStep)
+    }
+
+    -float SectionEnd(int k)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        return StepTime(Data.Segments[k].StartStep + (long)(Data.Segments[k].Bars * 16))
+    }
+
+    // The section sounding at a time, or -1.
+    -int SectionAt(float seconds)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        for k : 0; k < Data.Segments.Len; k++ {
+            if seconds >= SectionStart(k) && seconds < SectionEnd(k) { return k }
+        }
+        return -1
+    }
+
+    // Times and lanes of the notes.
+    -Measure()
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        for i : 0; i < 18; i++ {
+            LaneOf[i] = -1
+            Low[i] = 127
+            High[i] = 0
+        }
+        for kept : Data.Notes {
+            int i = kept.Note.Instrument.Value
+            Low[i] = Math.Min(Low[i], kept.Note.Pitch)
+            High[i] = Math.Max(High[i], kept.Note.Pitch)
+            LowestPitch = Math.Min(LowestPitch, kept.Note.Pitch)
+            HighestPitch = Math.Max(HighestPitch, kept.Note.Pitch)
+        }
+        for i : 0; i < 18; i++ {
+            if Low[i] > High[i] { continue }
+            LaneOf[i] = (int)Lanes.Len
+            Lanes += i
+            // A drum on one pitch still gets a few rows.
+            if High[i] - Low[i] < 4 {
+                Low[i] -= 2
+                High[i] += 2
+            }
+        }
+        for kept : Data.Notes {
+            float begin = StepTime(kept.Note.Step) + kept.Note.Late
+            Start += begin
+            End += Math.Max(begin + 0.02, StepTime(kept.Note.Step + (long)kept.Note.Length))
+            Lane += LaneOf[kept.Note.Instrument.Value]
+        }
+    }
+
+    // ---- The game's part: the engine opens the window, steps and renders. ----
+
+    string WindowTitle() { return "Music Inspector" }
+
+    int WindowWidth() { return 1600 }
+
+    int WindowHeight() { return 900 }
+
+    bool Prepare(QuaxelWorld& world)
+    {
+        WorldStore = &world
+        world.Shadows = false
+        // A field cannot be lent by reference, so the world takes a copy.
+        QuaxelSoundClip clip
+        clip.Rate = Recording.Rate
+        clip.Channels = Recording.Channels
+        for sample : Recording.Samples { clip.Samples += sample }
+        AudioClip = world.AddSound(clip)
+        if AudioClip == 0 { Print("The piece would not load as a sound: it plays silently") }
+        if Capture.Enabled { Size(Capture.Width, Capture.Height) }
+        else { Size(WindowWidth(), WindowHeight()) }
+        SetVolume(Volume)
+        if !Begin() { return false }
+        if !Capture.Enabled { Print("Space plays, the wheel zooms, drag pans, hover a note to see why it is there.") }
+        return true
+    }
+
+    ConfigureUi(QuaxelUi& ui) { ui.FitPixels(800, 450) }
+
+    // Escape ends the run, keeping the window for Main to close.
+    bool Restarting() { return Quit }
+
+    // Keys and playback, one 1/60 second step: the voice plays 800 frames
+    // a step, so the playhead moves the same.
+    FixedStep(QuaxelWorld& world, QuaxelInputState& input, float deltaSeconds)
+    {
+        if Pressed(input, 27) { Quit = true }
+        if Pressed(input, 32) {
+            if Playing { Pause() }
+            else { Play() }
+        }
+        if Pressed(input, 36) {
+            Seek(0.0)
+            ViewStart = 0.0
+        }
+        if Pressed(input, 80) { PitchMode = !PitchMode }
+        if Pressed(input, 70) { Follow = !Follow }
+        if Pressed(input, 37) {
+            ViewStart -= Span() * 0.25
+            Follow = false
+        }
+        if Pressed(input, 39) {
+            ViewStart += Span() * 0.25
+            Follow = false
+        }
+        if Pressed(input, 38) { ZoomAt(Width / 2, 1.5) }
+        if Pressed(input, 40) { ZoomAt(Width / 2, 1.0 / 1.5) }
+        TransportKeys(input)
+        if !Playing { return }
+        PlayFrame += 800
+        LoopBack()
+        float stop = StopAt >= 0.0 ? Math.Min(StopAt, Seconds) | Seconds
+        if (float)PlayFrame >= stop * 48000.0 {
+            PlayFrame = (long)(stop * 48000.0)
+            Halt()
+            StopAt = -1.0
+            Print(QuaxelMusicText.Clock(stop) + "  stopped")
+            // A capture with no script to direct it ends with the playing.
+            if Capture.Enabled && Length(Capture.ShotPath) == 0 { Done = true }
+            return
+        }
+        Announce()
+    }
+
+    // The mouse, once a frame, then the drawing.
+    UpdateUi(QuaxelUi& ui, QuaxelWorld& world)
+    {
+        int w = Capture.Width
+        int h = Capture.Height
+        if !Capture.Enabled { QuaxelPlatform.GetWindowSize(w, h) }
+        Size(w, h)
+        int rawX = 0
+        int rawY = 0
+        QuaxelPlatform.GetMousePosition(rawX, rawY)
+        MouseX = rawX / Scale
+        MouseY = rawY / Scale
+        HandleMouse()
+        ui.ClearOverlay()
+        Draw(ui)
+    }
+
+    // A capture ends with the playing, or at once for a still of a view
+    // that does not play; a script ends its own.
+    bool CaptureFinished(int frame)
+    {
+        if Done { return true }
+        return !Playing && frame >= 1 && Length(Capture.ShotPath) == 0
+    }
+
+    QuaxelCaptureConfig CaptureConfig() { return Capture }
+
+    // The UI size for a screen size, as ui.ScaleFor gives it.
+    -Size(int w, int h)
+    {
+        Scale = Math.Max(1, Math.Min(w / 800, h / 450))
+        Width = Math.Max(1, w / Scale)
+        Height = Math.Max(1, h / Scale)
+    }
+
+    // Prints the section the playhead has moved into.
+    -Announce()
+    {
+        // What is being played, a moment ahead of what is heard live.
+        int k = SectionAt((float)PlayFrame / 48000.0)
+        if k == Announced || k < 0 { return }
+        Announced = k
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        QuaxelMusicSegment segment = Data.Segments[k]
+        Print(QuaxelMusicText.Clock(SectionStart(k)) + "  " + QuaxelUi.FormatInt(k + 1) + " " + (string)segment.Section.Name + ", " + QuaxelUi.FormatInt(segment.Bars) + " bars at " + QuaxelMusicText.Fixed(segment.Tempo, 0) + " bpm, energy " + QuaxelMusicText.Fixed(segment.Energy, 2))
+    }
+
+    -long TotalFrames() { return Recording.Samples.Len / 2 }
+
+    // Plays from the playhead, the piece's audio as a voice of the world.
+    -Play()
+    {
+        QuaxelWorld* world = (QuaxelWorld*)WorldStore
+        if PlayFrame >= TotalFrames() { PlayFrame = 0 }
+        if Voice > 0 { world.StopSound(Voice) }
+        Voice = AudioClip > 0 ? world.PlaySound(AudioClip, 0, 1.0, false) | (long)0
+        if Voice > 0 { world.SeekSound(Voice, (float)PlayFrame / 48000.0) }
+        if !Playing { PlayedFrom = PlayFrame }
+        Playing = true
+        Follow = true
+        Announced = -1
+        Announce()
+    }
+
+    // Stops where it is heard.
+    -Pause()
+    {
+        PlayFrame = (long)(Playhead() * 48000.0) / 800 * 800
+        Halt()
+    }
+
+    -Halt()
+    {
+        QuaxelWorld* world = (QuaxelWorld*)WorldStore
+        if Voice > 0 { world.StopSound(Voice) }
+        Voice = 0
+        Playing = false
+    }
+
+    // The time being heard. Live, the device holds a few blocks; a capture
+    // records each step's block as it is mixed.
+    -float Playhead()
+    {
+        long heard = Playing && !Capture.Enabled ? PlayFrame - (long)2400 | PlayFrame
+        return (float)Math.Max((long)0, heard) / 48000.0
+    }
+
+    -Seek(float seconds)
+    {
+        PlayFrame = (long)(Math.Clamp(seconds, 0.0, Seconds) * 48000.0) / 800 * 800
+        if Playing { Play() }
+    }
+
+    // A key that went down since the last step.
+    -bool Pressed(QuaxelInputState& input, int key)
+    {
+        bool down = input.Down[key]
+        bool edge = down && !WasDown[key]
+        WasDown[key] = down
+        return edge
+    }
+
+    // Seconds the view shows.
+    -float Span() { return (float)Math.Max(1, Width - Gutter) / Zoom }
+
+    -float TimeAtX(int x) { return ViewStart + (float)(x - Gutter) / Zoom }
+
+    -int XOf(float seconds) { return Gutter + (int)((seconds - ViewStart) * Zoom) }
+
+    // Shows from one time to another across the view.
+    -ViewRange(float from, float to)
+    {
+        float span = Math.Max(0.5, to - from)
+        Zoom = Math.Clamp((float)Math.Max(1, Width - Gutter) / (span * 1.1), 1.0, 600.0)
+        ViewStart = from - span * 0.05
+        Follow = false
+    }
+
+    // Scrolls a time span into view if any of it is out.
+    -Reveal(float from, float to)
+    {
+        if from >= ViewStart && to <= ViewStart + Span() { return }
+        ViewStart = from - Span() * 0.25
+        Follow = false
+    }
+
+    // The wheel and the mouse.
+    -HandleMouse()
+    {
+        int notches = QuaxelPlatform.TakeWheelNotches()
+        if notches != 0 { ZoomAt(MouseX, Math.Pow(1.25, (float)notches)) }
+
+        bool left = QuaxelPlatform.IsMouseButtonDown()
+        bool right = QuaxelPlatform.IsRightMouseButtonDown()
+        bool held = left || right
+        bool was = LeftWas || RightWas
+        if left && !LeftWas && ButtonAt(MouseX, MouseY) >= 0 {
+            Press(ButtonAt(MouseX, MouseY))
+            LeftWas = left
+            RightWas = right
+            return
+        }
+        if held && !was {
+            PressX = MouseX
+            PressY = MouseY
+            PressView = ViewStart
+            Moved = false
+            Dragging = MouseY >= RollTop && MouseX >= Gutter
+            PressedOnRoll = Dragging
+            // The strips above the notes move the playhead.
+            if MouseY >= RulerTop && MouseY < RollTop && MouseX >= Gutter && left {
+                Seek(TimeAtX(MouseX))
+                Dragging = false
+            }
+        }
+        if held && Dragging {
+            if Math.Abs(MouseX - PressX) > 2 || Math.Abs(MouseY - PressY) > 2 { Moved = true }
+            if Moved {
+                ViewStart = PressView - (float)(MouseX - PressX) / Zoom
+                Follow = false
+            }
+        }
+        if !left && LeftWas && !Moved {
+            // A click: on a lane's name it focuses the lane; on a note it pins it.
+            if MouseX < Gutter && MouseY >= RollTop && !PitchMode {
+                int lane = LaneAtY(MouseY)
+                if lane >= 0 { Focus = Focus == Lanes[lane] ? -1 | Lanes[lane] }
+            }
+            else if PressedOnRoll { Pinned = Hovered }
+        }
+        if !held { Dragging = false }
+        LeftWas = left
+        RightWas = right
+        ViewStart = Math.Clamp(ViewStart, -Span() * 0.1, Math.Max(0.0, Seconds - Span() * 0.5))
+        // Follow the playhead past the right of the view.
+        float head = Playhead()
+        if Playing && Follow && (head > ViewStart + Span() * 0.85 || head < ViewStart) { ViewStart = head - Span() * 0.15 }
+    }
+
+    -ZoomAt(int x, float factor)
+    {
+        float anchor = TimeAtX(Math.Max(Gutter, x))
+        Zoom = Math.Clamp(Zoom * factor, (float)Math.Max(1, Width - Gutter) / Math.Max(10.0, Seconds) * 0.9, 600.0)
+        ViewStart = anchor - (float)(Math.Max(Gutter, x) - Gutter) / Zoom
+    }
+
+    // The lane at a height of the roll, or -1.
+    -int LaneAtY(int y)
+    {
+        if Lanes.Len == 0 || y < RollTop || y >= Height - 11 { return -1 }
+        int lane = (y - RollTop) * (int)Lanes.Len / Math.Max(1, Height - 11 - RollTop)
+        return Math.Clamp(lane, 0, (int)Lanes.Len - 1)
+    }
+
+    -Rect(QuaxelUi& ui, int x, int y, int w, int h, uint color)
+    {
+        if w <= 0 || h <= 0 { return }
+        ui.OverlayRect(x, y, w, h, color)
+        Drawn++
+    }
+
+    -Text(QuaxelUi& ui, int x, int y, string text, uint color)
+    {
+        ui.OverlayText(x, y, text, color)
+        Drawn += (int)Length(text)
+    }
+
+    // A 0xRRGGBB colour at an opacity from 0 to 255.
+    -uint Color(int rgb, int alpha) { return (uint)(rgb & 0xFFFFFF) | ((uint)Math.Clamp(alpha, 0, 255) << 24) }
+
+    -int InstrumentColor(int instrument)
+    {
+        int [18] colors = {0x8A78C0, 0xA898D8, 0x4A8BE5, 0xF2A65A, 0xFFE066, 0xFF6B6B, 0x9AD1D4, 0xB8B8B8, 0xE07A5F, 0xD4A373, 0xD9D9B0, 0x4CC9F0, 0xF72585, 0x80ED99, 0xFF8FAB, 0xFFB3C6, 0xCDB4DB, 0xA2D2FF}
+        return colors[Math.Clamp(instrument, 0, 17)]
+    }
+
+    -int SectionColor(int section)
+    {
+        int [9] colors = {0x34495E, 0x2E6F6A, 0x6A5D2E, 0x8A3B3B, 0x7A4B5B, 0x4B3B7A, 0x7A5B2E, 0x2E4B6A, 0x444444}
+        return colors[Math.Clamp(section, 0, 8)]
+    }
+
+    // The rows a note sits on: its top and height.
+    -int NoteY(int note, int& h)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        int pitch = Data.Notes[note].Note.Pitch
+        int bottom = Height - 11
+        if PitchMode {
+            int rows = HighestPitch - LowestPitch + 1
+            float row = (float)(bottom - RollTop) / (float)rows
+            h = Math.Max(1, (int)row)
+            return RollTop + (int)((float)(HighestPitch - pitch) * row)
+        }
+        int lanes = Math.Max(1, (int)Lanes.Len)
+        int lane = Lane[note]
+        int instrument = Data.Notes[note].Note.Instrument.Value
+        float top = (float)RollTop + (float)(bottom - RollTop) * (float)lane / (float)lanes
+        float laneHeight = (float)(bottom - RollTop) / (float)lanes
+        int rows = High[instrument] - Low[instrument] + 1
+        float row = (laneHeight - 2.0) / (float)rows
+        h = Math.Max(1, (int)row)
+        return (int)top + 1 + (int)((float)(High[instrument] - pitch) * row)
+    }
+
+    -Draw(QuaxelUi& ui)
+    {
+        Drawn = 0
+        int bottom = Height - 11
+        Rect(ui, 0, 0, Width, Height, Color(0x14161B, 255))
+        DrawLanes(ui, bottom)
+        DrawGrid(ui, bottom)
+        Hovered = -1
+        DrawNotes(ui, bottom)
+        DrawStrips(ui)
+        DrawMarks(ui, bottom)
+        // Past the end of the audio: notes the composer wrote ahead, never heard.
+        int end = Math.Max(Gutter, XOf(Seconds))
+        if end < Width {
+            Rect(ui, end, RulerTop, Width - end, bottom - RulerTop, Color(0x000000, 140))
+            Text(ui, end + 3, bottom - 9, "written ahead, not rendered", Color(0x7C8494, 255))
+        }
+        // The playhead.
+        int head = XOf(Playhead())
+        if head >= Gutter && head < Width { Rect(ui, head, RulerTop, 1, bottom - RulerTop, Color(0xFF4040, 230)) }
+        DrawHeader(ui)
+        DrawTransport(ui)
+        DrawTooltip(ui, bottom)
+    }
+
+    -DrawHeader(QuaxelUi& ui)
+    {
+        Rect(ui, 0, 0, Width, RulerTop - 1, Color(0x0C0D10, 255))
+        Text(ui, 3, 2, "MUSIC INSPECTOR   " + Title + "   " + QuaxelMusicText.Clock(Playhead()) + " / " + QuaxelMusicText.Clock(Seconds) + (Follow ? "   follow" | ""), Color(0xD8DEE9, 255))
+        int bottom = Height - 11
+        Rect(ui, 0, bottom, Width, 11, Color(0x0C0D10, 255))
+        string mode = PitchMode ? "lanes" | "one pitch axis"
+        Text(ui, 3, bottom + 2, "space play  S stop  pgup/pgdn sections  L loop  -/+ volume  wheel zoom  drag pan  click note pin  click name focus  P " + mode + "  F follow", Color(0x7C8494, 255))
+    }
+
+    // The lanes' backgrounds and names.
+    -DrawLanes(QuaxelUi& ui, int bottom)
+    {
+        Rect(ui, 0, RollTop, Gutter - 1, bottom - RollTop, Color(0x101216, 255))
+        if PitchMode {
+            for octave : 1; octave < 9; octave++ {
+                int pitch = 12 * (octave + 1)
+                if pitch < LowestPitch || pitch > HighestPitch { continue }
+                int rows = HighestPitch - LowestPitch + 1
+                int y = RollTop + (int)((float)(HighestPitch - pitch) * (float)(bottom - RollTop) / (float)rows)
+                Rect(ui, Gutter, y, Width - Gutter, 1, Color(0x22262E, 255))
+                Text(ui, 3, y - 3, "C" + QuaxelUi.FormatInt(octave), Color(0x7C8494, 255))
+            }
+            return
+        }
+        int lanes = Math.Max(1, (int)Lanes.Len)
+        for lane : 0; lane < Lanes.Len; lane++ {
+            int top = RollTop + (bottom - RollTop) * lane / lanes
+            int next = RollTop + (bottom - RollTop) * (lane + 1) / lanes
+            int instrument = Lanes[lane]
+            bool dim = Focus >= 0 && Focus != instrument
+            if lane % 2 == 1 { Rect(ui, Gutter, top, Width - Gutter, next - top, Color(0x181B21, 255)) }
+            Rect(ui, Gutter, top, Width - Gutter, 1, Color(0x20242B, 255))
+            Rect(ui, 0, top + 1, 3, next - top - 1, Color(InstrumentColor(instrument), dim ? 60 | 255))
+            if next - top >= 8 { Text(ui, 5, top + (next - top) / 2 - 3, (string)((QuaxelMusicInstrument)instrument).Name, Color(dim ? 0x50545C | 0xC8CED8, 255)) }
+        }
+    }
+
+    // Bar and beat lines, brighter where a section starts.
+    -DrawGrid(QuaxelUi& ui, int bottom)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        long steps = Data.StepFrames.Len
+        float beat = StepTime(4) - StepTime(0)
+        bool beats = beat * Zoom >= 7.0
+        bool bars = beat * 4.0 * Zoom >= 4.0
+        if bars {
+            for step : (long)0; step < steps; step += 4 {
+                int x = XOf(StepTime(step))
+                if x < Gutter || x >= Width { continue }
+                if step % 16 == 0 { Rect(ui, x, RollTop, 1, bottom - RollTop, Color(0x2A2F38, 255)) }
+                else if beats { Rect(ui, x, RollTop, 1, bottom - RollTop, Color(0x1E2128, 255)) }
+            }
+        }
+        for segment : Data.Segments {
+            int x = XOf(StepTime(segment.StartStep))
+            if x >= Gutter && x < Width { Rect(ui, x, RollTop, 1, bottom - RollTop, Color(0x56606E, 255)) }
+        }
+    }
+
+    -DrawNotes(QuaxelUi& ui, int bottom)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        while RowEnd.Len < Height + 1 { RowEnd += 0 }
+        for r : 0; r < RowEnd.Len; r++ { RowEnd[r] = -1 }
+        float from = ViewStart
+        float to = ViewStart + Span()
+        float head = Playhead()
+        int best = -1
+        float bestLength = 0.0
+        int bestAway = 0
+        for n : 0; n < Data.Notes.Len; n++ {
+            if End[n] < from || Start[n] > to { continue }
+            int h = 1
+            int y = NoteY(n, h)
+            int x = Math.Max(Gutter - 1, XOf(Start[n]))
+            int right = Math.Min(Width, XOf(End[n]))
+            int w = Math.Max(1, right - x)
+            // The note under the pointer. Notes are a pixel or two tall, so
+            // any within a few pixels counts: the nearest wins, then the
+            // shortest, so a long one underneath does not hide short ones.
+            int away = MouseY < y ? y - MouseY | (MouseY > y + h - 1 ? MouseY - (y + h - 1) | 0)
+            if MouseX >= x - 1 && MouseX <= x + w && away <= 3 && MouseY >= RollTop && MouseX >= Gutter {
+                float length = End[n] - Start[n]
+                if best < 0 || away < bestAway || (away == bestAway && length < bestLength) {
+                    best = n
+                    bestAway = away
+                    bestLength = length
+                }
+            }
+            if Drawn > 11000 { continue }
+            if w <= 1 && y < RowEnd.Len && RowEnd[y] >= x { continue }
+            if y >= 0 && y < RowEnd.Len { RowEnd[y] = Math.Max(RowEnd[y], x + w - 1) }
+            QuaxelMusicInspectedNote kept = Data.Notes[n]
+            int instrument = kept.Note.Instrument.Value
+            bool sounding = Playing && head >= Start[n] && head < End[n]
+            int alpha = 90 + (int)(kept.Note.Velocity * 165.0)
+            if Focus >= 0 && Focus != instrument { alpha = 35 }
+            if sounding { alpha = 255 }
+            int rgb = kept.Dropped != 0 ? 0x5A5A5A | InstrumentColor(instrument)
+            Rect(ui, x, y, w, h, Color(rgb, alpha))
+            if sounding { Rect(ui, x, y, w, 1, Color(0xFFFFFF, 220)) }
+            if n == Pinned { Rect(ui, x, y + h, w, 1, Color(0xFFFFFF, 255)) }
+        }
+        Hovered = best
+        if best >= 0 {
+            int h = 1
+            int y = NoteY(best, h)
+            int x = Math.Max(Gutter, XOf(Start[best]))
+            int w = Math.Max(1, Math.Min(Width, XOf(End[best])) - x)
+            Rect(ui, x - 1, y - 1, w + 2, 1, Color(0xFFFFFF, 255))
+            Rect(ui, x - 1, y + h, w + 2, 1, Color(0xFFFFFF, 255))
+            Rect(ui, x - 1, y, 1, h, Color(0xFFFFFF, 255))
+            Rect(ui, x + w, y, 1, h, Color(0xFFFFFF, 255))
+        }
+    }
+
+    // The ruler, the sections, the chords and the tension.
+    -DrawStrips(QuaxelUi& ui)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        Rect(ui, 0, RulerTop, Width, RollTop - RulerTop, Color(0x101216, 255))
+        Text(ui, 3, SectionTop + 2, "section", Color(0x7C8494, 255))
+        Text(ui, 3, ChordTop + 2, "chord", Color(0x7C8494, 255))
+        Text(ui, 3, TensionTop + 4, "tension", Color(0x7C8494, 255))
+        // Seconds on the ruler, at a spacing that leaves room for the labels.
+        float [8] spacings = {0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0}
+        float tick = 120.0
+        for k : 0; k < 8; k++ {
+            if spacings[k] * Zoom >= 44.0 {
+                tick = spacings[k]
+                break
+            }
+        }
+        float first = (float)(int)(Math.Max(0.0, ViewStart) / tick) * tick
+        for t : first; t <= ViewStart + Span(); t += tick {
+            int x = XOf(t)
+            if x < Gutter { continue }
+            Rect(ui, x, RulerTop, 1, SectionTop - RulerTop - 1, Color(0x4A505C, 255))
+            Text(ui, x + 3, RulerTop + 1, QuaxelMusicText.Clock(t), Color(0x7C8494, 255))
+        }
+        // The sections.
+        for k : 0; k < Data.Segments.Len; k++ {
+            QuaxelMusicSegment segment = Data.Segments[k]
+            int x = XOf(StepTime(segment.StartStep))
+            int right = XOf(StepTime(segment.StartStep + (long)(segment.Bars * 16)))
+            if right < Gutter || x > Width { continue }
+            int left = Math.Max(Gutter, x)
+            bool over = MouseY >= SectionTop && MouseY < SectionTop + 11 && MouseX >= left && MouseX < right
+            Rect(ui, left, SectionTop, right - left - 1, 11, Color(SectionColor(segment.Section.Value), over ? 255 | 210))
+            string label = (string)segment.Section.Name
+            if (long)(right - left) > Length(label) * 6 + 4 { Text(ui, left + 2, SectionTop + 2, label, Color(0xE8ECF2, 255)) }
+        }
+        // The chords.
+        for chord : Data.Chords {
+            int x = XOf(StepTime(chord.Step))
+            int right = XOf(StepTime(chord.Step + (long)chord.Length))
+            if right < Gutter || x > Width { continue }
+            int left = Math.Max(Gutter, x)
+            Rect(ui, left, ChordTop, right - left - 1, 10, Color(0x262B34, 255))
+            string label = Data.Line(chord.Line)
+            if (long)(right - left) > Length(label) * 6 + 4 { Text(ui, left + 2, ChordTop + 2, label, Color(0xC8CED8, 255)) }
+        }
+        // The tension, a column per pixel.
+        int height = RollTop - TensionTop - 3
+        for x : Gutter; x < Width; x++ {
+            long step = StepAt(TimeAtX(x))
+            if step < 0 || step >= Data.Tension.Len { continue }
+            float tension = Data.Tension[step]
+            int bar = Math.Max(1, (int)(tension * (float)height))
+            int red = (int)(80.0 + 175.0 * tension)
+            int blue = (int)(200.0 - 150.0 * tension)
+            Rect(ui, x, TensionTop + height - bar, 1, bar, Color((red << 16) | (70 << 8) | blue, 220))
+        }
+    }
+
+    -DrawMarks(QuaxelUi& ui, int bottom)
+    {
+        for k : 0; k < MarkTime.Len; k++ {
+            int x = XOf(MarkTime[k])
+            if x < Gutter || x >= Width { continue }
+            Rect(ui, x, RulerTop, 1, bottom - RulerTop, Color(MarkColor[k], 110))
+            Rect(ui, x - 1, RulerTop, 3, 4, Color(MarkColor[k], 255))
+        }
+    }
+
+    // The explanation of what the pointer is over, or the pinned note.
+    -DrawTooltip(QuaxelUi& ui, int bottom)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        string [] raw
+        int accent = 0x7C8494
+        int note = Hovered >= 0 ? Hovered | Pinned
+        if HoveredButton >= 0 {
+            note = -1
+            raw += ButtonTooltip(HoveredButton)
+        }
+        else if note >= 0 && note < Data.Notes.Len {
+            QuaxelMusicInspectedNote kept = Data.Notes[note]
+            accent = InstrumentColor(kept.Note.Instrument.Value)
+            if kept.Dropped == 1 { raw += "NEVER PLAYED: the music broke off here to answer rising danger." }
+            if kept.Dropped == 2 { raw += "NEVER PLAYED: dropped by the finale, the last blow." }
+            for k : 0; k < kept.LineCount; k++ { raw += Data.Line(kept.FirstLine + k) }
+            raw += ""
+            raw += "Sounds from " + QuaxelMusicText.Clock(Start[note]) + " to " + QuaxelMusicText.Clock(End[note]) + (note == Pinned ? "   (pinned: click empty space to let go)" | "")
+        }
+        else if MouseX >= Gutter && MouseY >= SectionTop && MouseY < SectionTop + 11 {
+            float at = TimeAtX(MouseX)
+            for k : 0; k < Data.Segments.Len; k++ {
+                QuaxelMusicSegment segment = Data.Segments[k]
+                if at < StepTime(segment.StartStep) || at >= StepTime(segment.StartStep + (long)(segment.Bars * 16)) { continue }
+                accent = SectionColor(segment.Section.Value) | 0x404040
+                for j : 0; j < Data.SegmentLineCount[k]; j++ { raw += Data.Line(Data.SegmentFirstLine[k] + j) }
+            }
+        }
+        else if MouseX >= Gutter && MouseY >= ChordTop && MouseY < ChordTop + 10 {
+            float at = TimeAtX(MouseX)
+            for chord : Data.Chords {
+                if at < StepTime(chord.Step) || at >= StepTime(chord.Step + (long)chord.Length) { continue }
+                raw += "Chord " + Data.Line(chord.Line)
+                raw += Data.Line(chord.Line + 1)
+                raw += "Bar " + QuaxelUi.FormatInt((int)(chord.Step / 16) + 1) + ", for " + QuaxelUi.FormatInt(chord.Length / 4) + " beats."
+            }
+        }
+        else if MouseX >= Gutter && MouseY >= TensionTop && MouseY < RollTop {
+            long step = StepAt(TimeAtX(MouseX))
+            if step >= 0 && step < Data.Tension.Len {
+                raw += "Tension " + QuaxelMusicText.Fixed(Data.Tension[step], 2) + " at bar " + QuaxelUi.FormatInt((int)(step / 16) + 1) + ", beat " + QuaxelUi.FormatInt((int)(step % 16 / 4) + 1)
+                raw += "Planned before the tune: each phrase builds and lets go where it lands;"
+                raw += "a closing section arcs up and back down, one leading on keeps climbing,"
+                raw += "and the big build climbs all the way. The tune adds ornaments, sighs and"
+                raw += "volume as it rises, and the backing swells with it."
+            }
+        }
+        else if MouseY >= RulerTop && MouseY < SectionTop {
+            for k : 0; k < MarkTime.Len; k++ {
+                if Math.Abs(XOf(MarkTime[k]) - MouseX) <= 2 { raw += QuaxelMusicText.Clock(MarkTime[k]) + "  " + MarkText[k] }
+            }
+        }
+        if raw.Len == 0 { return }
+        int columns = Math.Clamp((Width - 16) / 6, 20, 100)
+        string [] lines
+        for line : raw { Wrap(line, columns, lines) }
+        int longest = 0
+        for line : lines { longest = Math.Max(longest, (int)Length(line)) }
+        int w = longest * 6 + 8
+        int h = (int)lines.Len * 9 + 6
+        int x = MouseX + 12
+        int y = MouseY + 12
+        if Hovered < 0 && note >= 0 {
+            // A pinned note's explanation sits in the corner.
+            x = Width - w - 4
+            y = bottom - h - 4
+        }
+        if x + w > Width - 2 { x = MouseX - w - 8 }
+        if y + h > bottom - 2 { y = Math.Max(RollTop, bottom - h - 2) }
+        x = Math.Max(2, x)
+        y = Math.Max(2, y)
+        Rect(ui, x - 1, y - 1, w + 2, h + 2, Color(accent, 255))
+        Rect(ui, x, y, w, h, Color(0x0E1014, 245))
+        for k : 0; k < lines.Len; k++ {
+            string line = lines[k]
+            uint color = Color(0xD0D6E0, 255)
+            if k == 0 { color = Color(accent, 255) }
+            else if Starts(line, "WHY") || Starts(line, "THE GOAL") || Starts(line, "NEVER") { color = Color(0xFFE38A, 255) }
+            Text(ui, x + 4, y + 4 + k * 9, line, color)
+        }
+    }
+
+    -bool Starts(string text, string prefix)
+    {
+        long n = Length(prefix)
+        if Length(text) < n { return false }
+        for i : (long)0; i < n; i++ {
+            if CodeUnitAt(text, i) != CodeUnitAt(prefix, i) { return false }
+        }
+        return true
+    }
+
+    // Breaks a line at spaces to fit a width in characters; lines after the
+    // first are indented.
+    -Wrap(string text, int columns, string []& lines)
+    {
+        long count = Length(text)
+        if count <= (long)columns {
+            lines += text
+            return
+        }
+        long from = 0
+        bool first = true
+        while from < count {
+            long width = first ? (long)columns | (long)columns - 2
+            long end = Math.Min(count, from + width)
+            if end < count {
+                long back = end
+                while back > from && CodeUnitAt(text, back) != (uint)32 { back-- }
+                if back > from { end = back }
+            }
+            lines += (first ? "" | "  ") + Slice(text, from, end)
+            first = false
+            from = end
+            while from < count && CodeUnitAt(text, from) == (uint)32 { from++ }
+        }
+    }
+
+    -string Slice(string text, long from, long to)
+    {
+        string part = ""
+        for i : from; i < to; i++ { part = part + (string)char((int)CodeUnitAt(text, i)) }
+        return part
+    }
+}
+#{
+    // Where things are, in UI pixels: the names' column on the left, then
+    // from the top the ruler, the sections, the chords, the tension and the
+    // notes.
+    #int Gutter = 72
+    #int RulerTop = 12
+    #int SectionTop = 22
+    #int ChordTop = 34
+    #int TensionTop = 45
+    #int RollTop = 60
+}

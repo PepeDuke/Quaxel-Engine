@@ -208,6 +208,14 @@ QuaxelMusic
         Status = fresh
     }
 
+    // For the music inspector, mixing on this thread: keeps every note the
+    // composer writes from now on, with why it wrote it. GiveInspection
+    // hands it over (see MusicInspect.dk).
+    Inspect() { Engine.StartInspecting() }
+
+    // Moves what was kept into an empty inspection, and stops keeping it.
+    GiveInspection(QuaxelMusicInspection& into) { Engine.GiveInspection(into) }
+
     // Adds a block of 800 stereo frames to the mix, in sample units, playing
     // the music on this thread.
     Mix(float [1600]& mix)

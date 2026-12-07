@@ -1,0 +1,460 @@
+// A performance trace read from JSON, ready to draw: the threads, the scopes
+// each one ran (nested, with their self time), the frames and instant marks.
+// All times are in milliseconds from the trace's first event.
+//
+// The file is in the Chrome trace event format, so the same log also opens in
+// chrome://tracing, Perfetto (ui.perfetto.dev) or Speedscope:
+//
+//     { "traceEvents": [
+//         {"ph": "M", "name": "thread_name", "pid": 1, "tid": 2, "args": {"name": "Render"}},
+//         {"ph": "M", "name": "thread_sort_index", "pid": 1, "tid": 2, "args": {"sort_index": 1}},
+//         {"ph": "X", "name": "Frame", "cat": "frame", "pid": 1, "tid": 1, "ts": 0, "dur": 16600},
+//         {"ph": "X", "name": "Gameplay", "cat": "engine", "pid": 1, "tid": 1, "ts": 120, "dur": 3400},
+//         {"ph": "B", "name": "Load chunk", "pid": 1, "tid": 3, "ts": 500},
+//         {"ph": "E", "pid": 1, "tid": 3, "ts": 900},
+//         {"ph": "i", "name": "Level loaded", "pid": 1, "tid": 1, "ts": 4000}
+//       ],
+//       "otherData": {"title": "Ravenford benchmark", "budgetMs": 16.667} }
+//
+// ts and dur are microseconds, as the format has them. A bare array of
+// events works too. Frames are the scopes in category "frame" or named
+// "Frame", on any thread; a trace with none takes each top-level scope of its
+// first thread as a frame. Scopes nest by time: one that starts inside
+// another on the same thread is its child.
+
+QuaxelPerfScope
+{
+    // Index into the trace's Labels and Categories (-1 for none).
+    int Label
+    int Category = -1
+    // Index into the trace's Threads.
+    int Thread
+    double Start
+    double Duration
+    // Duration less the time of its children.
+    double Self
+    // 0 for a top-level scope.
+    int Depth
+    // The frame it starts in, or -1 before the first.
+    int Frame = -1
+}
+
+QuaxelPerfThread
+{
+    string Title = ""
+    // pid and tid together, as the events give them.
+    long Key
+    // Lower sorts first; thread_sort_index sets it.
+    int SortIndex
+    // Its scopes are Order[First] to Order[First + Count - 1], by start.
+    int First
+    int Count
+    // The deepest nesting, 0 when nothing nests.
+    int Depth
+    // The longest scope, so a search by start can go back far enough.
+    double Longest
+}
+
+QuaxelPerfFrame
+{
+    double Start
+    // -1 until known.
+    double End = -1.0
+}
+
+QuaxelPerfMark
+{
+    double At
+    int Label
+    int Thread
+}
+
+QuaxelPerfTrace
+{
+    string Title = ""
+    // The frame time aimed for, for the frame chart's line.
+    double BudgetMs = 16.667
+    // The end of the last scope.
+    double Length
+    string [] Labels
+    string [] Categories
+    QuaxelPerfThread [] Threads
+    QuaxelPerfScope [] Scopes
+    // Scope indices grouped by thread, each thread's by start.
+    int [] Order
+    // Thread indices in the order to show them.
+    int [] ThreadOrder
+    QuaxelPerfFrame [] Frames
+    QuaxelPerfMark [] Marks
+    // Per label, over the whole trace.
+    int [] LabelCalls
+    double [] LabelTotal
+    double [] LabelSelf
+    double [] LabelLongest
+    int [] LabelColor
+    // Frame times: mean, 95th percentile, worst and its frame, and how many
+    // went over the budget.
+    double FrameMean
+    double FrameP95
+    double FrameWorst
+    int WorstFrame = -1
+    int OverBudget
+    // Why Load or Read failed.
+    string Error = ""
+    -string, int pair LabelIndex
+    -long, int pair ThreadIndex
+
+    // Reads a trace file. False with Error set when it cannot.
+    bool Load(string path)
+    {
+        file source
+        if !source.Open(path) {
+            Error = "cannot open " + path
+            return false
+        }
+        uint8 [] bytes
+        uint8 [65536] chunk
+        long n = source.Read(chunk)
+        while n > 0 {
+            for i : (long)0; i < n; i++ { bytes += chunk[i] }
+            n = source.Read(chunk)
+        }
+        if Length(Title) == 0 { Title = path }
+        return Read(bytes)
+    }
+
+    // Reads a trace from UTF-8 JSON.
+    bool Read(uint8 []& bytes)
+    {
+        QuaxelJson json
+        if !json.Parse(bytes) {
+            Error = "not valid JSON"
+            return false
+        }
+        int events = json.IsArray(0) ? 0 | json.Find(0, "traceEvents")
+        if !json.IsArray(events) {
+            Error = "no traceEvents array"
+            return false
+        }
+        int other = json.Find(0, "otherData")
+        if json.IsObject(other) {
+            string title = (string)json.Text(other, "title")
+            if Length(title) > 0 { Title = title }
+            BudgetMs = json.NumberOf(other, "budgetMs", BudgetMs)
+        }
+        // Times count from the first event.
+        double origin = 0.0
+        bool any = false
+        for e : json.First(events); e >= 0; e = json.Next(e) {
+            if (string)json.Text(e, "ph") == "M" { continue }
+            int ts = json.Find(e, "ts")
+            if json.KindOf(ts) != QuaxelJsonKind.Number { continue }
+            double at = json.AsNumber(ts, 0.0)
+            if !any || at < origin { origin = at }
+            any = true
+        }
+        // Scopes begun with B and not yet ended, and their threads; a frame
+        // begun with B is held as -(frame + 1).
+        int [] open
+        int [] openThread
+        for e : json.First(events); e >= 0; e = json.Next(e) {
+            string ph = (string)json.Text(e, "ph")
+            long key = (long)json.Int(e, "pid", 0) * (long)1000000 + (long)json.Int(e, "tid", 0)
+            int thread = ThreadFor(key)
+            if ph == "M" {
+                int args = json.Find(e, "args")
+                string what = (string)json.Text(e, "name")
+                if what == "thread_name" { Threads[thread].Title = (string)json.Text(args, "name") }
+                if what == "thread_sort_index" { Threads[thread].SortIndex = json.Int(args, "sort_index", 0) }
+                continue
+            }
+            double start = (json.NumberOf(e, "ts", origin) - origin) / 1000.0
+            string label = (string)json.Text(e, "name")
+            string category = (string)json.Text(e, "cat")
+            bool isFrame = category == "frame" || label == "Frame"
+            if ph == "X" || ph == "B" {
+                double duration = ph == "X" ? Math.Max(0.0, json.NumberOf(e, "dur", 0.0) / 1000.0) | -1.0
+                int made = 0
+                if isFrame {
+                    QuaxelPerfFrame frame
+                    frame.Start = start
+                    frame.End = duration >= 0.0 ? start + duration | -1.0
+                    Frames += frame
+                    made = -(int)Frames.Len
+                }
+                else { made = AddScope(label, category, thread, start, duration) }
+                if ph == "B" {
+                    open += made
+                    openThread += thread
+                }
+                continue
+            }
+            if ph == "E" {
+                for k : (int)open.Len - 1; k >= 0; k-- {
+                    if openThread[k] != thread { continue }
+                    int ended = open[k]
+                    if ended < 0 { Frames[-ended - 1].End = start }
+                    else { Scopes[ended].Duration = Math.Max(0.0, start - Scopes[ended].Start) }
+                    open -= [k]
+                    openThread -= [k]
+                    break
+                }
+                continue
+            }
+            if ph == "i" || ph == "I" || ph == "R" {
+                QuaxelPerfMark mark
+                mark.At = start
+                mark.Label = LabelFor(label)
+                mark.Thread = thread
+                Marks += mark
+            }
+        }
+        if Scopes.Len == 0 && Frames.Len == 0 {
+            Error = "no scopes in the trace"
+            return false
+        }
+        Finish()
+        return true
+    }
+
+    // Nesting, self times, frames and totals, once every event is in.
+    -Finish()
+    {
+        for s : Scopes { Length = Math.Max(Length, s.Start + Math.Max(0.0, s.Duration)) }
+        for f : Frames { Length = Math.Max(Length, Math.Max(f.Start, f.End)) }
+        // Scopes never ended run to the end of the trace.
+        for s : Scopes {
+            if s.Duration < 0.0 { s.Duration = Length - s.Start }
+            s.Self = s.Duration
+        }
+        for t : 0; t < Threads.Len; t++ {
+            if Length(Threads[t].Title) == 0 { Threads[t].Title = "Thread " + QuaxelUi.FormatInt((int)(Threads[t].Key % (long)1000000)) }
+        }
+        // Threads by sort index then id; empty ones that only named themselves are kept.
+        int [] threads
+        for t : 0; t < Threads.Len; t++ { threads += t }
+        SortIndices(threads, 3)
+        for t : threads { ThreadOrder += t }
+
+        int [] order
+        for k : 0; k < Scopes.Len; k++ { order += k }
+        SortIndices(order, 0)
+        for k : order { Order += k }
+
+        // Depth and self time, a stack per thread.
+        int [] stack
+        int current = -1
+        for position : 0; position < Order.Len; position++ {
+            int k = Order[position]
+            int thread = Scopes[k].Thread
+            if thread != current {
+                stack.Clear()
+                current = thread
+                Threads[thread].First = position
+            }
+            Threads[thread].Count++
+            double start = Scopes[k].Start
+            while stack.Len > 0 {
+                int top = stack[(int)stack.Len - 1]
+                if Scopes[top].Start + Scopes[top].Duration > start + 0.0000001 { break }
+                stack--
+            }
+            Scopes[k].Depth = (int)stack.Len
+            if stack.Len > 0 {
+                int parent = stack[(int)stack.Len - 1]
+                double inside = Math.Min(Scopes[k].Duration, Scopes[parent].Start + Scopes[parent].Duration - start)
+                Scopes[parent].Self = Math.Max(0.0, Scopes[parent].Self - inside)
+            }
+            stack += k
+            Threads[thread].Depth = Math.Max(Threads[thread].Depth, Scopes[k].Depth)
+            Threads[thread].Longest = Math.Max(Threads[thread].Longest, Scopes[k].Duration)
+        }
+
+        // With no frames given, each top-level scope of the first thread is one.
+        if Frames.Len == 0 && ThreadOrder.Len > 0 {
+            QuaxelPerfThread main = Threads[ThreadOrder[0]]
+            for position : main.First; position < main.First + main.Count; position++ {
+                int k = Order[position]
+                if Scopes[k].Depth != 0 { continue }
+                QuaxelPerfFrame frame
+                frame.Start = Scopes[k].Start
+                frame.End = Scopes[k].Start + Scopes[k].Duration
+                Frames += frame
+            }
+        }
+        int [] frames
+        for k : 0; k < Frames.Len; k++ { frames += k }
+        SortIndices(frames, 1)
+        QuaxelPerfFrame [] sorted
+        for k : frames { sorted += Frames[k] }
+        Frames.Clear()
+        for f : sorted { Frames += f }
+        // A frame that never ended runs to the next one.
+        for k : 0; k < Frames.Len; k++ {
+            if Frames[k].End >= 0.0 { continue }
+            Frames[k].End = k + 1 < Frames.Len ? Frames[k + 1].Start | Length
+        }
+        for s : Scopes { s.Frame = FrameAt(s.Start) }
+
+        // Totals per label.
+        for k : 0; k < Labels.Len; k++ {
+            LabelCalls += 0
+            LabelTotal += 0.0
+            LabelSelf += 0.0
+            LabelLongest += 0.0
+            LabelColor += ColorFor(Labels[k])
+        }
+        for s : Scopes {
+            LabelCalls[s.Label]++
+            LabelTotal[s.Label] += s.Duration
+            LabelSelf[s.Label] += s.Self
+            LabelLongest[s.Label] = Math.Max(LabelLongest[s.Label], s.Duration)
+        }
+
+        // Frame times.
+        if Frames.Len == 0 { return }
+        double sum = 0.0
+        for k : 0; k < Frames.Len; k++ {
+            double ms = FrameMs(k)
+            sum += ms
+            if ms > BudgetMs { OverBudget++ }
+            if WorstFrame < 0 || ms > FrameWorst {
+                FrameWorst = ms
+                WorstFrame = k
+            }
+        }
+        FrameMean = sum / (double)Frames.Len
+        int [] byTime
+        for k : 0; k < Frames.Len; k++ { byTime += k }
+        SortIndices(byTime, 2)
+        int at = Math.Min((int)byTime.Len - 1, (int)((double)byTime.Len * 0.95))
+        FrameP95 = FrameMs(byTime[at])
+    }
+
+    double FrameMs(int frame) { return Frames[frame].End - Frames[frame].Start }
+
+    // The frame a time falls in: the last one starting at or before it, or -1.
+    int FrameAt(double at)
+    {
+        if Frames.Len == 0 || at < Frames[0].Start { return -1 }
+        int low = 0
+        int high = (int)Frames.Len - 1
+        while low < high {
+            int middle = (low + high + 1) / 2
+            if Frames[middle].Start <= at { low = middle }
+            else { high = middle - 1 }
+        }
+        return low
+    }
+
+    // The first position in a thread's slice of Order whose scope starts at
+    // or after a time.
+    int FirstFrom(int thread, double at)
+    {
+        int low = Threads[thread].First
+        int high = low + Threads[thread].Count
+        while low < high {
+            int middle = (low + high) / 2
+            if Scopes[Order[middle]].Start < at { low = middle + 1 }
+            else { high = middle }
+        }
+        return low
+    }
+
+    -int ThreadFor(long key)
+    {
+        int found = ?ThreadIndex[key]
+        if found > 0 { return found - 1 }
+        QuaxelPerfThread thread
+        thread.Key = key
+        Threads += thread
+        int count = (int)Threads.Len
+        ThreadIndex += key : count
+        return count - 1
+    }
+
+    -int LabelFor(string label)
+    {
+        int found = ?LabelIndex[label]
+        if found > 0 { return found - 1 }
+        Labels += label
+        int count = (int)Labels.Len
+        LabelIndex += label : count
+        return count - 1
+    }
+
+    -int AddScope(string label, string category, int thread, double start, double duration)
+    {
+        QuaxelPerfScope scope
+        scope.Label = LabelFor(label)
+        scope.Thread = thread
+        scope.Start = start
+        scope.Duration = duration
+        if Length(category) > 0 {
+            for k : 0; k < Categories.Len; k++ {
+                if Categories[k] == category { scope.Category = k }
+            }
+            if scope.Category < 0 {
+                Categories += category
+                scope.Category = (int)Categories.Len - 1
+            }
+        }
+        Scopes += scope
+        return (int)Scopes.Len - 1
+    }
+
+    // A colour from the label's text, so a scope keeps its colour across traces.
+    -int ColorFor(string label)
+    {
+        int [14] colors = {0x5B8DEF, 0xE0884A, 0x58B368, 0xC95B7A, 0x9B7FE0, 0xD7B84A, 0x4AB8C2, 0xB8784A, 0x8FB04A, 0xC27FC2, 0x4A7FB8, 0xE06A6A, 0x6AC29B, 0xA0A8B8}
+        int hash = 7
+        long count = Length(label)
+        for i : (long)0; i < count; i++ { hash = (hash * 31 + (int)CodeUnitAt(label, i)) % 1000003 }
+        return colors[hash % 14]
+    }
+
+    // Whether index a goes before b: mode 0 scopes by thread, start, then the
+    // longer first (a parent before its child); 1 frames by start; 2 frames
+    // by time taken; 3 threads by sort index then id.
+    -bool Before(int a, int b, int mode)
+    {
+        if mode == 0 {
+            QuaxelPerfScope x = Scopes[a]
+            QuaxelPerfScope y = Scopes[b]
+            if x.Thread != y.Thread { return x.Thread < y.Thread }
+            if x.Start != y.Start { return x.Start < y.Start }
+            return x.Duration > y.Duration
+        }
+        if mode == 1 { return Frames[a].Start < Frames[b].Start }
+        if mode == 2 { return FrameMs(a) < FrameMs(b) }
+        if Threads[a].SortIndex != Threads[b].SortIndex { return Threads[a].SortIndex < Threads[b].SortIndex }
+        return Threads[a].Key < Threads[b].Key
+    }
+
+    // A stable merge sort of indices, by Before.
+    -SortIndices(int []& items, int mode)
+    {
+        int n = (int)items.Len
+        int [] spare
+        for k : items { spare += k }
+        for width : 1; width < n; width *= 2 {
+            for low : 0; low < n; low += 2 * width {
+                int middle = Math.Min(low + width, n)
+                int high = Math.Min(low + 2 * width, n)
+                int a = low
+                int b = middle
+                for k : low; k < high; k++ {
+                    if a < middle && (b >= high || !Before(items[b], items[a], mode)) {
+                        spare[k] = items[a]
+                        a++
+                    }
+                    else {
+                        spare[k] = items[b]
+                        b++
+                    }
+                }
+            }
+            for k : 0; k < n; k++ { items[k] = spare[k] }
+        }
+    }
+}

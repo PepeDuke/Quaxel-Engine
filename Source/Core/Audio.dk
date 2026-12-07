@@ -366,6 +366,25 @@ QuaxelWorld
         return false
     }
 
+    // Moves a playing voice to a time in its clip, in seconds from the
+    // clip's start, as when a player seeks. False when the voice has ended
+    // or the time is outside the clip.
+    bool SeekSound(long voice, float seconds)
+    {
+        if voice <= 0 || !(seconds >= 0.0) { return false }
+        for i : 0; i < Voices.Len; i++ {
+            if Voices[i].Id != voice { continue }
+            int clip = Voices[i].Clip
+            long frames = Sounds[clip].Samples.Len / (long)Sounds[clip].Channels
+            long frame = (long)((double)seconds * (double)Sounds[clip].Rate)
+            if frame >= frames { return false }
+            Voices[i].Frame = (int)frame
+            Voices[i].Phase = 0
+            return true
+        }
+        return false
+    }
+
     // 1/60 second of interleaved 48 kHz stereo per block: the sound effects
     // and the music.
     MixAudio(int16 [1600]& output)
@@ -449,6 +468,25 @@ T{
         world.ClearReverb()
         world.MixAudio(block)
         for i : 0; i < 1600; i++ { T.AreEqual((int)block[i], 0) }
+    }
+
+    SeekSoundMovesAVoiceWithinItsClip()
+    {
+        QuaxelWorld world()
+        QuaxelSoundClip clip
+        clip.Rate = 48000
+        clip.Channels = 1
+        for i : 0; i < 4800; i++ { clip.Samples += (int16)(i < 2400 ? 100 | 9000) }
+        int sound = world.AddSound(clip)
+        long voice = world.PlaySound(sound, 0, 1.0, false)
+        // A twentieth of a second in is the loud half.
+        T.IsTrue(world.SeekSound(voice, 0.05))
+        int16 [1600] block
+        world.MixAudio(block)
+        T.AreEqual((int)block[0], 9000)
+        T.IsFalse(world.SeekSound(voice, 1.0))
+        T.IsFalse(world.SeekSound(voice, -1.0))
+        T.IsFalse(world.SeekSound(0, 0.0))
     }
 
     DryVoicesGetNoReverb()

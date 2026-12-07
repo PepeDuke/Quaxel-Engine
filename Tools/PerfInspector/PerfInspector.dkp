@@ -1,0 +1,11 @@
+version = 1
+references = ["../../Quaxel.Windows.dkp"]
+
+[project]
+name = "PerfInspector"
+entry = "perfinspector"
+build_dir = "../../.duck/perfinspector"
+
+[modules.perfinspector]
+sources = ["*.dk"]
+depends = ["quaxel_core", "quaxel_platform", "quaxel_engine"]

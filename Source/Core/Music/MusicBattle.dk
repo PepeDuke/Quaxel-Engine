@@ -251,6 +251,7 @@ QuaxelMusicComposer
         BattleArc = thunder || fill ? 1.0 | BackingArc[here]
         // The drums.
         if Has(instruments, QuaxelMusicInstrument.LowDrum) {
+            Why = thunder ? QuaxelMusicWhy.BattleThunder | QuaxelMusicWhy.BattleKick
             if thunder { Back(notes, at, 1, 36, (0.5 + 0.5 * rise) * loudness * Random.Range(0.92, 1.0), QuaxelMusicInstrument.LowDrum, 0.0, false, 0.0) }
             else if kick && (!fill || step == 12) {
                 float v = step % 4 == 0 ? 1.0 | 0.72
@@ -261,10 +262,13 @@ QuaxelMusicComposer
         }
         if Has(instruments, QuaxelMusicInstrument.FrameDrum) {
             QuaxelMusicInstrument frame = QuaxelMusicInstrument.FrameDrum
+            Why = QuaxelMusicWhy.BattleBackbeat
             if thunder {
+                Why = QuaxelMusicWhy.BattleThunder
                 if step % 2 == 0 { Back(notes, at, 1, 40, (0.45 + 0.5 * rise) * loudness, frame, 0.0, false, 0.0) }
             }
             else if fill {
+                Why = QuaxelMusicWhy.BattleFill
                 // Down the drum, low and slap in turn, louder to the bar line.
                 float v = (0.5 + 0.13 * (float)(step - 12)) * loudness * Random.Range(0.92, 1.0)
                 Back(notes, at, 1, step % 2 == 0 ? 62 | 40, v, frame, 0.0, false, 0.0)
@@ -279,16 +283,24 @@ QuaxelMusicComposer
                     // A flam on the bar's last backbeat from the drive up:
                     // a grace stroke, then the slap.
                     if BattleGroove >= 2 && step == 12 && (bar % 2 == 1 || BattleGroove == 3) {
+                        Why = QuaxelMusicWhy.BattleFlam
                         Back(notes, at, 1, 62, 0.35 * loudness, frame, 0.0, false, 0.0)
                         Back(notes, at, 1, 62, 0.9 * loudness * Random.Range(0.92, 1.0), frame, 0.028, false, 0.0)
                     }
                     else { Back(notes, at, 1, 62, 0.85 * loudness * Random.Range(0.92, 1.0), frame, 0.0, false, 0.0) }
                 }
-                else if BattleGroove >= 2 && (BattleGhosts & (1 << step)) != 0 { Back(notes, at, 1, 62, 0.22 * loudness * Random.Range(0.85, 1.0), frame, 0.0, false, 0.0) }
-                else if BattleGroove == 3 && step % 8 == 0 { Back(notes, at, 1, 40, 0.55 * loudness, frame, 0.0, false, 0.0) }
+                else if BattleGroove >= 2 && (BattleGhosts & (1 << step)) != 0 {
+                    Why = QuaxelMusicWhy.BattleGhost
+                    Back(notes, at, 1, 62, 0.22 * loudness * Random.Range(0.85, 1.0), frame, 0.0, false, 0.0)
+                }
+                else if BattleGroove == 3 && step % 8 == 0 {
+                    Why = QuaxelMusicWhy.BattleSlap
+                    Back(notes, at, 1, 40, 0.55 * loudness, frame, 0.0, false, 0.0)
+                }
             }
         }
         if Has(instruments, QuaxelMusicInstrument.Shaker) && !fill {
+            Why = QuaxelMusicWhy.BattleShaker
             bool sixteenths = BattleGroove >= 2 || thunder
             if sixteenths || step % 2 == 0 {
                 float v = step % 4 == 0 ? 0.55 | (step % 2 == 0 ? 0.4 | 0.26)
@@ -296,11 +308,13 @@ QuaxelMusicComposer
             }
         }
         if Has(instruments, QuaxelMusicInstrument.Metal) {
+            Why = QuaxelMusicWhy.BattleAnvil
             if here == 0 || (here % 64 == 0 && !thunder) { Play(notes, at, 8, 40, (here == 0 ? 0.9 | 0.7) * loudness, QuaxelMusicInstrument.Metal, 0.0, false, 0.0) }
             else if BattleGroove == 3 && !thunder && !fill && step == 12 && bar % 2 == 0 { Play(notes, at, 4, 66, 0.45 * loudness, QuaxelMusicInstrument.Metal, 0.0, false, 0.0) }
         }
         // The bass, on the low drum.
         if Has(instruments, QuaxelMusicInstrument.Bass) {
+            Why = QuaxelMusicWhy.BattleBass
             bool hit = thunder ? (step % 2 == 0) | ((kick && !fill) || (fill && step == 12))
             if hit {
                 int next = step + 1
@@ -311,7 +325,9 @@ QuaxelMusicComposer
             }
         }
         // The pad and the drone.
+        Why = QuaxelMusicWhy.BattlePad
         if Has(instruments, QuaxelMusicInstrument.Pad) && (here == 0 || change) { PlayPart(notes, QuaxelMusicInstrument.Pad, at, span, chord, 0.6 * loudness) }
+        Why = QuaxelMusicWhy.BattleDrone
         if Has(instruments, QuaxelMusicInstrument.Drone) && here == 0 { PlayPart(notes, QuaxelMusicInstrument.Drone, at, total, chord, 0.6 * loudness) }
         if Has(instruments, QuaxelMusicInstrument.Pluck) {
             PlayRhythm(notes, at, here, until, chord, span, change, loudness, root, kick, thunder, fill, rise)
@@ -328,14 +344,20 @@ QuaxelMusicComposer
         if !thunder && ((step == 0 && (BattleStrums || here == 0)) || (change && BattleStrums)) {
             float v = 0.8 * loudness
             if (BattleRasgueado && here % 64 == 0) || (Payoff && here == 0) {
+                Why = QuaxelMusicWhy.BattleRasgueado
                 // Three fingers flick down the strings one after another.
                 for k : 0; k < 3; k++ { Strum(notes, at, ring, chord, root, v * (0.8 + 0.1 * (float)k), 0.055 * (float)k) }
             }
-            else { Strum(notes, at, ring, chord, root, v, 0.0) }
+            else {
+                Why = QuaxelMusicWhy.BattleStrum
+                Strum(notes, at, ring, chord, root, v, 0.0)
+            }
             return
         }
+        Why = QuaxelMusicWhy.BattleChug
         // The turn: down the scale onto the bass note of the next half bar.
         if BattleTurns && !thunder && bar % 4 == 1 && step >= 12 {
+            Why = QuaxelMusicWhy.BattleTurn
             int target = Place(BassClass((here + 4) / 8), 40)
             int above = ScaleStep(target, true)
             int third = ScaleStep(above, true)
@@ -385,6 +407,7 @@ QuaxelMusicComposer
         int length = Math.Min(TuneLength[s], total - s + 2)
         int pitch = LeadPitch(TunePitch[s])
         float v = TuneVelocity[s] * loudness * Random.Range(0.94, 1.0)
+        Why = QuaxelMusicWhy.BattleLead
         if length < 4 {
             if s == here { Play(notes, at, Math.Min(length, until), pitch, v, QuaxelMusicInstrument.Pluck, TuneLate[s], false, 0.55) }
             return
@@ -408,6 +431,7 @@ QuaxelMusicComposer
         }
         float late = s == here ? TuneLate[s] | 0.0
         float first = Math.Clamp(v * shape * (s == here ? 1.08 | 0.9), 0.0, 1.0)
+        Why = s == here ? QuaxelMusicWhy.BattleLead | QuaxelMusicWhy.BattleTremolo
         Play(notes, at, 1, pitch, first, QuaxelMusicInstrument.Pluck, late, false, 0.55)
         Play(notes, at, 1, pitch, first * 0.8, QuaxelMusicInstrument.Pluck, late + BattleStep * 0.5, false, 0.55)
     }
@@ -420,6 +444,7 @@ QuaxelMusicComposer
     {
         int tonic = Tonic()
         BattleArc = 1.0
+        Why = QuaxelMusicWhy.Finale
         if Ensemble != QuaxelMusicEnsemble.Battle {
             EmitPart(notes, QuaxelMusicInstrument.Pad.Value, step, 24, tonic, 0, 0, 0.55)
             return

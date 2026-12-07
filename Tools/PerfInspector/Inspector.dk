@@ -1,0 +1,801 @@
+// The performance inspector's window: a trace read once, then drawn each
+// frame. At the top a bar per frame, its height the frame's time against the
+// budget; below it a timeline with a lane per thread, where each scope is a
+// bar under the scope that called it; at the bottom what the selected frame
+// spent its time on and how busy each thread was in it. Hovering anything
+// explains it. All positions are in UI pixels (see QuaxelUi.FitPixels);
+// times in milliseconds.
+PerfInspector : QuaxelGameInstance
+{
+    QuaxelPerfTrace Trace
+    // Offline capture of a still, from the options.
+    QuaxelCaptureConfig Capture
+    // Where the pointer is for a capture, in UI pixels; -1 for the real one.
+    int ForcedX = -1
+    int ForcedY = -1
+
+    // The view: the time at the left edge and pixels per millisecond.
+    -double ViewStart
+    -double Zoom = 1.0
+    // The selected frame, -1 for none.
+    -int Selected = -1
+    // A label shown alone, the rest dimmed, or -1.
+    -int Highlight = -1
+    // How far the lanes are scrolled down, when they do not fit.
+    -int LaneScroll
+    // Per thread, whether only its top-level scopes show.
+    -bool [] Collapsed
+
+    // The selected frame's numbers, per label and per thread.
+    -double [] FrameSelf
+    -double [] FrameTotal
+    -int [] FrameCalls
+    -double [] ThreadBusy
+    -int [] TopLabels
+
+    -bool Quit
+    -int Frames
+    -bool [256] WasDown
+    -bool LeftWas
+    -bool Dragging
+    -bool Moved
+    -int PressX
+    -int PressY
+    -double PressView
+    // 0 nothing, 1 the frame chart, 2 the lanes.
+    -int PressArea
+
+    // The layout of this frame: Scale is screen pixels per UI pixel.
+    -int Scale = 1
+    -int Width = 800
+    -int Height = 450
+    -int MouseX
+    -int MouseY
+    -int RowHeight = 10
+    // Per position in Trace.ThreadOrder, its lane's top and rows; -1 when off screen.
+    -int [] LaneTop
+    -int [] LaneRows
+    // What the pointer is over: a scope, a frame, a thread (by position), a
+    // row of the top list or a mark; -1 for none.
+    -int HoverScope = -1
+    -int HoverFrame = -1
+    -int HoverLane = -1
+    -int HoverRow = -1
+    -int HoverMark = -1
+    -int Drawn
+    -int [] RowEnd
+
+    // Called once the trace is loaded.
+    Begin()
+    {
+        for t : Trace.Threads { Collapsed += false }
+        for t : Trace.Threads { ThreadBusy += 0.0 }
+        for k : 0; k < Trace.Labels.Len; k++ {
+            FrameSelf += 0.0
+            FrameTotal += 0.0
+            FrameCalls += 0
+        }
+        Size(1600, 900)
+        if Selected < 0 { Select(Trace.WorstFrame) }
+        else { Select(Math.Clamp(Selected, 0, (int)Trace.Frames.Len - 1)) }
+    }
+
+    // --frame and --highlight, before Begin.
+    SelectAtStart(int frame) { Selected = frame }
+
+    bool HighlightNamed(string label)
+    {
+        for k : 0; k < Trace.Labels.Len; k++ {
+            if Trace.Labels[k] == label {
+                Highlight = k
+                return true
+            }
+        }
+        return false
+    }
+
+    // Prints the trace's summary on the console.
+    Summarize()
+    {
+        Print(Trace.Title)
+        Print("  " + QuaxelUi.FormatInt((int)Trace.Threads.Len) + " threads, " + QuaxelUi.FormatInt((int)Trace.Scopes.Len) + " scopes, " + QuaxelUi.FormatInt((int)Trace.Frames.Len) + " frames over " + PerfInspector.Ms(Trace.Length))
+        if Trace.Frames.Len == 0 { return }
+        Print("  frame mean " + PerfInspector.Ms(Trace.FrameMean) + ", 95% under " + PerfInspector.Ms(Trace.FrameP95) + ", worst " + PerfInspector.Ms(Trace.FrameWorst) + " (frame " + QuaxelUi.FormatInt(Trace.WorstFrame) + "), " + QuaxelUi.FormatInt(Trace.OverBudget) + " over the " + PerfInspector.Ms(Trace.BudgetMs) + " budget")
+    }
+
+    // ---- The game's part: the engine opens the window, steps and renders. ----
+
+    string WindowTitle() { return "Perf Inspector" }
+
+    int WindowWidth() { return 1600 }
+
+    int WindowHeight() { return 900 }
+
+    bool Prepare(QuaxelWorld& world)
+    {
+        world.Shadows = false
+        if Capture.Enabled { Size(Capture.Width, Capture.Height) }
+        else {
+            Size(WindowWidth(), WindowHeight())
+            Print("Wheel zooms, drag pans, click a frame bar to inspect it, click a scope to highlight its kind.")
+        }
+        if Selected >= 0 { FitFrame(Selected) }
+        return true
+    }
+
+    ConfigureUi(QuaxelUi& ui) { ui.FitPixels(800, 450) }
+
+    bool Restarting() { return Quit }
+
+    QuaxelCaptureConfig CaptureConfig() { return Capture }
+
+    // A still needs the layout settled: a few frames, then done.
+    bool CaptureFinished(int frame) { return frame >= 3 }
+
+    FixedStep(QuaxelWorld& world, QuaxelInputState& input, float deltaSeconds)
+    {
+        if Pressed(input, 27) { Quit = true }
+        if Pressed(input, 37) { Step(-1) }
+        if Pressed(input, 39) { Step(1) }
+        if Pressed(input, 38) { LaneScroll -= RowHeight * 3 }
+        if Pressed(input, 40) { LaneScroll += RowHeight * 3 }
+        if Pressed(input, 36) { ViewRange(0.0, Trace.Length) }
+        if Pressed(input, 70) { FitFrame(Selected) }
+        if Pressed(input, 87) { Step(0) }
+        if Pressed(input, 72) { Highlight = -1 }
+        if Pressed(input, 67) {
+            // Collapse every lane, or open them all if all are collapsed.
+            bool all = true
+            for c : Collapsed { all = all && c }
+            for c : Collapsed { c = !all }
+        }
+    }
+
+    UpdateUi(QuaxelUi& ui, QuaxelWorld& world)
+    {
+        int w = Capture.Width
+        int h = Capture.Height
+        if !Capture.Enabled { QuaxelPlatform.GetWindowSize(w, h) }
+        Size(w, h)
+        int rawX = 0
+        int rawY = 0
+        QuaxelPlatform.GetMousePosition(rawX, rawY)
+        MouseX = ForcedX >= 0 ? ForcedX | rawX / Scale
+        MouseY = ForcedY >= 0 ? ForcedY | rawY / Scale
+        Layout()
+        HandleMouse()
+        ui.ClearOverlay()
+        Draw(ui)
+        Frames++
+    }
+
+    -Size(int w, int h)
+    {
+        Scale = Math.Max(1, Math.Min(w / 800, h / 450))
+        Width = Math.Max(1, w / Scale)
+        Height = Math.Max(1, h / Scale)
+    }
+
+    -bool Pressed(QuaxelInputState& input, int key)
+    {
+        bool down = input.Down[key]
+        bool edge = down && !WasDown[key]
+        WasDown[key] = down
+        return edge
+    }
+
+    // Moves the selection a frame back (-1) or on (1), or to the worst (0).
+    -Step(int by)
+    {
+        if Trace.Frames.Len == 0 { return }
+        int frame = by == 0 ? Trace.WorstFrame | Math.Clamp(Selected + by, 0, (int)Trace.Frames.Len - 1)
+        Select(frame)
+        FitFrame(frame)
+    }
+
+    // ---- The selected frame ----
+
+    -Select(int frame)
+    {
+        Selected = frame
+        for k : 0; k < FrameSelf.Len; k++ {
+            FrameSelf[k] = 0.0
+            FrameTotal[k] = 0.0
+            FrameCalls[k] = 0
+        }
+        for k : 0; k < ThreadBusy.Len; k++ { ThreadBusy[k] = 0.0 }
+        TopLabels.Clear()
+        if frame < 0 || frame >= Trace.Frames.Len { return }
+        double from = Trace.Frames[frame].Start
+        double to = Trace.Frames[frame].End
+        for s : Trace.Scopes {
+            if s.Frame == frame {
+                FrameSelf[s.Label] += s.Self
+                FrameTotal[s.Label] += s.Duration
+                FrameCalls[s.Label]++
+            }
+            // Busy time is the top-level scopes' time inside the frame.
+            if s.Depth == 0 {
+                double overlap = Math.Min(to, s.Start + s.Duration) - Math.Max(from, s.Start)
+                if overlap > 0.0 { ThreadBusy[s.Thread] += overlap }
+            }
+        }
+        // The labels that took the most self time, most first.
+        for pick : 0; pick < 12; pick++ {
+            int best = -1
+            for k : 0; k < FrameSelf.Len; k++ {
+                if FrameCalls[k] == 0 || Listed(k) { continue }
+                if best < 0 || FrameSelf[k] > FrameSelf[best] { best = k }
+            }
+            if best < 0 { break }
+            TopLabels += best
+        }
+    }
+
+    -bool Listed(int label)
+    {
+        for k : TopLabels {
+            if k == label { return true }
+        }
+        return false
+    }
+
+    -FitFrame(int frame)
+    {
+        if frame < 0 || frame >= Trace.Frames.Len { return }
+        ViewRange(Trace.Frames[frame].Start, Trace.Frames[frame].End)
+    }
+
+    // ---- The view ----
+
+    -int PanelTop() { return Height - 11 - PanelHeight }
+
+    -double Span() { return (double)Math.Max(1, Width - Gutter) / Zoom }
+
+    -double TimeAtX(int x) { return ViewStart + (double)(x - Gutter) / Zoom }
+
+    -int XOf(double at)
+    {
+        double x = (double)Gutter + (at - ViewStart) * Zoom
+        return (int)Math.Clamp(x, -100000.0, 100000.0)
+    }
+
+    -ViewRange(double from, double to)
+    {
+        double span = Math.Max(0.01, to - from)
+        Zoom = (double)Math.Max(1, Width - Gutter) / (span * 1.06)
+        ViewStart = from - span * 0.03
+        ClampView()
+    }
+
+    -ZoomAt(int x, double factor)
+    {
+        int at = Math.Max(Gutter, x)
+        double anchor = TimeAtX(at)
+        Zoom = Zoom * factor
+        ClampView()
+        ViewStart = anchor - (double)(at - Gutter) / Zoom
+        ClampView()
+    }
+
+    -ClampView()
+    {
+        double pixels = (double)Math.Max(1, Width - Gutter)
+        Zoom = Math.Clamp(Zoom, pixels / Math.Max(0.01, Trace.Length * 1.1), pixels / 0.002)
+        ViewStart = Math.Clamp(ViewStart, -Span() * 0.5, Math.Max(0.0, Trace.Length - Span() * 0.5))
+    }
+
+    // The frame chart: frame k spans these pixels.
+    -int ChartX(int frame)
+    {
+        int n = Math.Max(1, (int)Trace.Frames.Len)
+        return Gutter + (int)((long)frame * (long)(Width - Gutter - 2) / (long)n)
+    }
+
+    -int FrameAtChartX(int x)
+    {
+        int n = (int)Trace.Frames.Len
+        if n == 0 { return -1 }
+        long frame = (long)(x - Gutter) * (long)n / (long)Math.Max(1, Width - Gutter - 2)
+        return Math.Clamp((int)frame, 0, n - 1)
+    }
+
+    // The chart's scale: the budget a third of the way up, unless frames
+    // run far past it.
+    -double ChartMs() { return Math.Max(Trace.BudgetMs * 2.2, Math.Min(Trace.FrameWorst * 1.05, Trace.BudgetMs * 4.0)) }
+
+    // Rows per lane and the rows' height, so the lanes fit when they can.
+    -Layout()
+    {
+        LaneTop.Clear()
+        LaneRows.Clear()
+        int rows = 0
+        for t : Trace.ThreadOrder {
+            int count = Collapsed[t] ? 1 | Math.Min(Trace.Threads[t].Depth + 1, 24)
+            LaneRows += count
+            rows += count
+        }
+        int room = PanelTop() - 2 - LanesTop - 3 * (int)Trace.ThreadOrder.Len
+        RowHeight = Math.Clamp(room / Math.Max(1, rows), 6, 11)
+        int total = rows * RowHeight + 3 * (int)Trace.ThreadOrder.Len
+        LaneScroll = Math.Clamp(LaneScroll, 0, Math.Max(0, total - (PanelTop() - 2 - LanesTop)))
+        int y = LanesTop - LaneScroll
+        for k : 0; k < LaneRows.Len; k++ {
+            LaneTop += y
+            y += LaneRows[k] * RowHeight + 3
+        }
+    }
+
+    // The lane (position in ThreadOrder) at a height, or -1.
+    -int LaneAtY(int y)
+    {
+        if y < LanesTop || y >= PanelTop() - 2 { return -1 }
+        for k : 0; k < LaneTop.Len; k++ {
+            if y >= LaneTop[k] && y < LaneTop[k] + LaneRows[k] * RowHeight + 3 { return k }
+        }
+        return -1
+    }
+
+    // ---- The mouse ----
+
+    -HandleMouse()
+    {
+        int notches = QuaxelPlatform.TakeWheelNotches()
+        if notches != 0 {
+            if MouseX < Gutter && MouseY >= LanesTop && MouseY < PanelTop() { LaneScroll -= notches * RowHeight * 2 }
+            else { ZoomAt(MouseX, (double)Math.Pow(1.25, (float)notches)) }
+        }
+        bool left = ForcedX < 0 && QuaxelPlatform.IsMouseButtonDown()
+        if left && !LeftWas {
+            PressX = MouseX
+            PressY = MouseY
+            PressView = ViewStart
+            Moved = false
+            PressArea = 0
+            if MouseY >= ChartTop && MouseY < ChartTop + ChartHeight && MouseX >= Gutter { PressArea = 1 }
+            if MouseY >= RulerTop && MouseY < PanelTop() && MouseX >= Gutter { PressArea = 2 }
+        }
+        if left {
+            if Math.Abs(MouseX - PressX) > 2 || Math.Abs(MouseY - PressY) > 2 { Moved = true }
+            // Dragging along the chart scrubs through the frames.
+            if PressArea == 1 {
+                int frame = FrameAtChartX(MouseX)
+                if frame != Selected {
+                    Select(frame)
+                    FitFrame(frame)
+                }
+            }
+            if PressArea == 2 && Moved {
+                ViewStart = PressView - (double)(MouseX - PressX) / Zoom
+                LaneScroll -= 0
+                ClampView()
+            }
+        }
+        if !left && LeftWas && !Moved {
+            if MouseX < Gutter && HoverLane >= 0 {
+                int t = Trace.ThreadOrder[HoverLane]
+                Collapsed[t] = !Collapsed[t]
+            }
+            else if PressArea == 2 {
+                int label = HoverScope >= 0 ? Trace.Scopes[HoverScope].Label | -1
+                Highlight = label == Highlight ? -1 | label
+                // A click on a scope also selects its frame.
+                if HoverScope >= 0 && Trace.Scopes[HoverScope].Frame >= 0 && Trace.Scopes[HoverScope].Frame != Selected { Select(Trace.Scopes[HoverScope].Frame) }
+            }
+            else if HoverRow >= 0 && HoverRow < TopLabels.Len {
+                int label = TopLabels[HoverRow]
+                Highlight = label == Highlight ? -1 | label
+            }
+        }
+        LeftWas = left
+    }
+
+    // ---- Drawing ----
+
+    -Rect(QuaxelUi& ui, int x, int y, int w, int h, uint color)
+    {
+        if w <= 0 || h <= 0 { return }
+        ui.OverlayRect(x, y, w, h, color)
+        Drawn++
+    }
+
+    -Text(QuaxelUi& ui, int x, int y, string text, uint color)
+    {
+        ui.OverlayText(x, y, text, color)
+        Drawn += (int)Length(text)
+    }
+
+    // A 0xRRGGBB colour at an opacity from 0 to 255.
+    -uint Color(int rgb, int alpha) { return (uint)(rgb & 0xFFFFFF) | ((uint)Math.Clamp(alpha, 0, 255) << 24) }
+
+    -int FrameColor(double ms)
+    {
+        if ms <= Trace.BudgetMs * 1.02 { return 0x58B368 }
+        if ms <= Trace.BudgetMs * 2.0 { return 0xD7B84A }
+        return 0xE05555
+    }
+
+    -Draw(QuaxelUi& ui)
+    {
+        Drawn = 0
+        HoverScope = -1
+        HoverFrame = -1
+        HoverRow = -1
+        HoverMark = -1
+        HoverLane = LaneAtY(MouseY)
+        Rect(ui, 0, 0, Width, Height, Color(0x14161B, 255))
+        DrawLanes(ui)
+        DrawRuler(ui)
+        DrawChart(ui)
+        DrawPanel(ui)
+        DrawHeader(ui)
+        DrawTooltip(ui)
+    }
+
+    -DrawHeader(QuaxelUi& ui)
+    {
+        Rect(ui, 0, 0, Width, 11, Color(0x0C0D10, 255))
+        string summary = "PERF INSPECTOR   " + Trace.Title
+        if Trace.Frames.Len > 0 { summary = summary + "   mean " + PerfInspector.Ms(Trace.FrameMean) + "  p95 " + PerfInspector.Ms(Trace.FrameP95) + "  worst " + PerfInspector.Ms(Trace.FrameWorst) + "  over budget " + QuaxelUi.FormatInt(Trace.OverBudget) + "/" + QuaxelUi.FormatInt((int)Trace.Frames.Len) }
+        Text(ui, 3, 2, Clip(summary, (Width - 6) / 6), Color(0xD8DEE9, 255))
+        int bottom = Height - 11
+        Rect(ui, 0, bottom, Width, 11, Color(0x0C0D10, 255))
+        Text(ui, 3, bottom + 2, Clip("wheel zoom  drag pan  </> frame  W worst  F fit frame  Home all  click scope highlight  H clear  click name collapse  C collapse all  up/dn scroll", (Width - 6) / 6), Color(0x7C8494, 255))
+    }
+
+    // A bar per frame against the budget, the selected one marked, and the
+    // span the timeline shows.
+    -DrawChart(QuaxelUi& ui)
+    {
+        Rect(ui, 0, ChartTop - 1, Width, ChartHeight + 2, Color(0x101216, 255))
+        int n = (int)Trace.Frames.Len
+        if n == 0 { return }
+        double scale = ChartMs()
+        int bottom = ChartTop + ChartHeight
+        int right = Width - 2
+        // A column at a time when frames outnumber pixels: the worst of them.
+        int columns = right - Gutter
+        bool overChart = MouseY >= ChartTop && MouseY < bottom && MouseX >= Gutter && MouseX < right
+        if overChart { HoverFrame = FrameAtChartX(MouseX) }
+        if n <= columns {
+            for k : 0; k < n; k++ {
+                int x = ChartX(k)
+                int w = Math.Max(1, ChartX(k + 1) - x - (ChartX(k + 1) - x >= 3 ? 1 | 0))
+                DrawFrameBar(ui, x, w, Trace.FrameMs(k), scale, k == Selected || k == HoverFrame)
+            }
+        }
+        else {
+            int k = 0
+            for x : Gutter; x < right; x++ {
+                int last = FrameAtChartX(x + 1)
+                double worst = 0.0
+                bool marked = false
+                while k <= last && k < n {
+                    worst = Math.Max(worst, Trace.FrameMs(k))
+                    marked = marked || k == Selected || k == HoverFrame
+                    k++
+                }
+                DrawFrameBar(ui, x, 1, worst, scale, marked)
+            }
+        }
+        // The budget and twice it.
+        for times : 1...2 {
+            double ms = Trace.BudgetMs * (double)times
+            if ms > scale { continue }
+            int y = bottom - (int)(ms / scale * (double)ChartHeight)
+            Rect(ui, Gutter, y, right - Gutter, 1, Color(times == 1 ? 0x58B368 | 0xD7B84A, 120))
+            Text(ui, 3, y - 3, PerfInspector.Ms(ms), Color(times == 1 ? 0x58B368 | 0xD7B84A, 255))
+        }
+        Text(ui, 3, bottom - 9, "frames", Color(0x7C8494, 255))
+        // The span the timeline shows.
+        int from = Trace.FrameAt(ViewStart)
+        int to = Trace.FrameAt(ViewStart + Span())
+        if to >= 0 {
+            int x = ChartX(Math.Max(0, from))
+            int w = Math.Max(1, ChartX(to + 1) - x)
+            Rect(ui, x, bottom, w, 2, Color(0x5B8DEF, 255))
+        }
+        if Selected >= 0 {
+            int x = ChartX(Selected)
+            int w = Math.Max(1, ChartX(Selected + 1) - x)
+            Rect(ui, x, ChartTop - 1, w, 1, Color(0xFFFFFF, 255))
+        }
+    }
+
+    -DrawFrameBar(QuaxelUi& ui, int x, int w, double ms, double scale, bool marked)
+    {
+        int bottom = ChartTop + ChartHeight
+        int h = Math.Clamp((int)(ms / scale * (double)ChartHeight), 1, ChartHeight)
+        Rect(ui, x, bottom - h, w, h, Color(FrameColor(ms), marked ? 255 | 170))
+        // Past the top of the scale: a bright cap.
+        if ms > scale { Rect(ui, x, ChartTop, w, 2, Color(0xFFFFFF, 255)) }
+        if marked { Rect(ui, x, ChartTop, w, bottom - h - ChartTop, Color(0xFFFFFF, 30)) }
+    }
+
+    // Times along the top of the timeline, and the marks.
+    -DrawRuler(QuaxelUi& ui)
+    {
+        Rect(ui, 0, RulerTop, Width, LanesTop - RulerTop - 1, Color(0x101216, 255))
+        double [19] spacings = {0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0}
+        double tick = 2000.0
+        for k : 0; k < 19; k++ {
+            if spacings[k] * Zoom >= 64.0 {
+                tick = spacings[k]
+                break
+            }
+        }
+        double first = (double)(long)(ViewStart / tick) * tick
+        int decimals = tick < 0.01 ? 3 | (tick < 0.1 ? 2 | (tick < 1.0 ? 1 | 0))
+        for at : first; at <= ViewStart + Span(); at += tick {
+            int x = XOf(at)
+            if x < Gutter { continue }
+            Rect(ui, x, RulerTop, 1, LanesTop - RulerTop - 1, Color(0x4A505C, 255))
+            Text(ui, x + 3, RulerTop + 2, QuaxelJsonWriter.FormatFixed(at, decimals) + " ms", Color(0x7C8494, 255))
+        }
+        Text(ui, 3, RulerTop + 2, "time", Color(0x7C8494, 255))
+        for k : 0; k < Trace.Marks.Len; k++ {
+            int x = XOf(Trace.Marks[k].At)
+            if x < Gutter || x >= Width { continue }
+            Rect(ui, x - 1, RulerTop, 3, 4, Color(0xFFE38A, 255))
+            Rect(ui, x, RulerTop, 1, PanelTop() - 2 - RulerTop, Color(0xFFE38A, 70))
+            if MouseY >= RulerTop && MouseY < LanesTop && Math.Abs(MouseX - x) <= 2 { HoverMark = k }
+        }
+    }
+
+    -DrawLanes(QuaxelUi& ui)
+    {
+        int bottom = PanelTop() - 2
+        // Frame edges, and the selected frame shaded.
+        if Selected >= 0 {
+            int x = Math.Max(Gutter, XOf(Trace.Frames[Selected].Start))
+            int right = Math.Min(Width, XOf(Trace.Frames[Selected].End))
+            Rect(ui, x, LanesTop, right - x, bottom - LanesTop, Color(0x1C2230, 255))
+        }
+        int first = Math.Max(0, Trace.FrameAt(ViewStart))
+        int last = Trace.FrameAt(ViewStart + Span())
+        if last >= 0 && (double)(last - first) * 4.0 < (double)(Width - Gutter) {
+            for k : first; k <= last; k++ {
+                int x = XOf(Trace.Frames[k].Start)
+                if x >= Gutter && x < Width { Rect(ui, x, LanesTop, 1, bottom - LanesTop, Color(0x30364A, 255)) }
+            }
+        }
+        while RowEnd.Len < Height + 1 { RowEnd += 0 }
+        for r : 0; r < RowEnd.Len; r++ { RowEnd[r] = -1 }
+        for lane : 0; lane < Trace.ThreadOrder.Len; lane++ {
+            int top = LaneTop[lane]
+            int h = LaneRows[lane] * RowHeight
+            if top + h < LanesTop || top >= bottom { continue }
+            int t = Trace.ThreadOrder[lane]
+            DrawScopes(ui, t, top, LaneRows[lane], bottom)
+            // The name column, over anything drawn under it.
+            int y = Math.Max(LanesTop, top)
+            int hidden = y - top
+            Rect(ui, 0, y, Gutter - 1, Math.Min(h + 2 - hidden, bottom - y), Color(lane == HoverLane && MouseX < Gutter ? 0x1A1E26 | 0x101216, 255))
+            Rect(ui, 0, y, Width, 1, Color(0x262A33, 255))
+            if top >= LanesTop && top + 9 < bottom {
+                Text(ui, 4, top + 2, Clip(Trace.Threads[t].Title, (Gutter - 8) / 6), Color(0xC8CED8, 255))
+                if Selected >= 0 && top + 18 < bottom && RowHeight * LaneRows[lane] >= 18 {
+                    double share = ThreadBusy[t] / Math.Max(0.001, Trace.FrameMs(Selected))
+                    Text(ui, 4, top + 11, PerfInspector.Percent(share) + " busy", Color(0x7C8494, 255))
+                }
+                if Collapsed[t] && Trace.Threads[t].Depth > 0 { Text(ui, Gutter - 9, top + 2, "+", Color(0x7C8494, 255)) }
+            }
+        }
+        Rect(ui, Gutter - 1, LanesTop, 1, bottom - LanesTop, Color(0x262A33, 255))
+    }
+
+    // One thread's scopes, each under its caller, labelled where they fit.
+    -DrawScopes(QuaxelUi& ui, int t, int top, int rows, int bottom)
+    {
+        double from = ViewStart
+        double to = ViewStart + Span()
+        int end = Trace.Threads[t].First + Trace.Threads[t].Count
+        int best = -1
+        for position : Trace.FirstFrom(t, from - Trace.Threads[t].Longest); position < end; position++ {
+            int k = Trace.Order[position]
+            QuaxelPerfScope s = Trace.Scopes[k]
+            if s.Start > to { break }
+            if s.Start + s.Duration < from || s.Depth >= rows { continue }
+            int y = top + 1 + s.Depth * RowHeight
+            if y < LanesTop || y + RowHeight > bottom { continue }
+            int x = Math.Max(Gutter, XOf(s.Start))
+            int right = Math.Min(Width, XOf(s.Start + s.Duration))
+            int w = Math.Max(1, right - x)
+            int h = RowHeight - 1
+            if MouseX >= x && MouseX < x + Math.Max(w, 2) && MouseY >= y && MouseY < y + h && MouseX >= Gutter { best = k }
+            if Drawn > 14000 { continue }
+            // Scopes too small to tell apart are not drawn over each other.
+            if w <= 1 && RowEnd[y] >= x { continue }
+            RowEnd[y] = Math.Max(RowEnd[y], x + w - 1)
+            int alpha = Highlight >= 0 && Highlight != s.Label ? 45 | 235
+            int color = Trace.LabelColor[s.Label]
+            Rect(ui, x, y, w, h, Color(color, alpha))
+            if w >= 3 { Rect(ui, x + w - 1, y, 1, h, Color(0x000000, 90)) }
+            if RowHeight >= 9 && w >= 22 {
+                string text = Clip(Trace.Labels[s.Label], (w - 4) / 6)
+                Text(ui, x + 2, y + (h - 7) / 2, text, Color(alpha > 100 ? 0x101216 | 0x50545C, 255))
+            }
+        }
+        if best < 0 { return }
+        HoverScope = best
+        QuaxelPerfScope s = Trace.Scopes[best]
+        int y = top + 1 + s.Depth * RowHeight
+        int x = Math.Max(Gutter, XOf(s.Start))
+        int w = Math.Max(1, Math.Min(Width, XOf(s.Start + s.Duration)) - x)
+        int h = RowHeight - 1
+        Rect(ui, x - 1, y - 1, w + 2, 1, Color(0xFFFFFF, 255))
+        Rect(ui, x - 1, y + h, w + 2, 1, Color(0xFFFFFF, 255))
+        Rect(ui, x - 1, y, 1, h, Color(0xFFFFFF, 255))
+        Rect(ui, x + w, y, 1, h, Color(0xFFFFFF, 255))
+    }
+
+    // What the selected frame spent its time on, and each thread's share.
+    -DrawPanel(QuaxelUi& ui)
+    {
+        int top = PanelTop()
+        int bottom = Height - 11
+        Rect(ui, 0, top - 2, Width, bottom - top + 2, Color(0x0E1014, 255))
+        Rect(ui, 0, top - 2, Width, 1, Color(0x30364A, 255))
+        if Selected < 0 {
+            Text(ui, 4, top + 2, "No frames in the trace", Color(0x7C8494, 255))
+            return
+        }
+        double frameMs = Trace.FrameMs(Selected)
+        int split = Width * 58 / 100
+        string heading = "FRAME " + QuaxelUi.FormatInt(Selected) + "   " + PerfInspector.Ms(frameMs) + "   starts at " + PerfInspector.Ms(Trace.Frames[Selected].Start)
+        if frameMs > Trace.BudgetMs { heading = heading + "   " + PerfInspector.Ms(frameMs - Trace.BudgetMs) + " over budget" }
+        Text(ui, 4, top + 2, heading, Color(FrameColor(frameMs), 255))
+        Text(ui, 4, top + 12, "self time by scope        self      total  calls", Color(0x7C8494, 255))
+        // The top list: a row per label, a bar for its share of the frame.
+        int rows = Math.Min((int)TopLabels.Len, (bottom - top - 24) / 9)
+        for r : 0; r < rows; r++ {
+            int label = TopLabels[r]
+            int y = top + 22 + r * 9
+            bool over = MouseX < split && MouseY >= y - 1 && MouseY < y + 8
+            if over { HoverRow = r }
+            if over || label == Highlight { Rect(ui, 2, y - 1, split - 6, 9, Color(0x1C2230, 255)) }
+            int barLeft = 11 + 52 * 6
+            int barRoom = split - barLeft - 8
+            int bar = (int)(FrameSelf[label] / Math.Max(0.001, frameMs) * (double)barRoom)
+            Rect(ui, 4, y, 4, 7, Color(Trace.LabelColor[label], 255))
+            Text(ui, 11, y, Pad(Clip(Trace.Labels[label], 22), 23) + PadLeft(PerfInspector.Ms(FrameSelf[label]), 10) + PadLeft(PerfInspector.Ms(FrameTotal[label]), 11) + PadLeft(QuaxelUi.FormatInt(FrameCalls[label]), 7), Color(0xD0D6E0, 255))
+            Rect(ui, barLeft, y + 1, Math.Max(1, bar), 5, Color(Trace.LabelColor[label], 200))
+        }
+        // Threads: busy time inside the frame.
+        Rect(ui, split - 2, top, 1, bottom - top, Color(0x262A33, 255))
+        Text(ui, split + 4, top + 12, "thread busy in frame", Color(0x7C8494, 255))
+        int count = Math.Min((int)Trace.ThreadOrder.Len, (bottom - top - 24) / 9)
+        for r : 0; r < count; r++ {
+            int t = Trace.ThreadOrder[r]
+            int y = top + 22 + r * 9
+            double share = Math.Clamp(ThreadBusy[t] / Math.Max(0.001, frameMs), 0.0, 1.0)
+            Text(ui, split + 4, y, Pad(Clip(Trace.Threads[t].Title, 12), 13) + PadLeft(PerfInspector.Percent(share), 5), Color(0xD0D6E0, 255))
+            int barLeft = split + 4 + 19 * 6
+            int barRoom = Width - barLeft - 6
+            Rect(ui, barLeft, y + 1, barRoom, 5, Color(0x20242B, 255))
+            Rect(ui, barLeft, y + 1, (int)(share * (double)barRoom), 5, Color(share > 0.9 ? 0xE05555 | (share > 0.6 ? 0xD7B84A | 0x5B8DEF), 230))
+        }
+    }
+
+    -DrawTooltip(QuaxelUi& ui)
+    {
+        string [] lines
+        int accent = 0x7C8494
+        if HoverScope >= 0 {
+            QuaxelPerfScope s = Trace.Scopes[HoverScope]
+            accent = Trace.LabelColor[s.Label]
+            lines += Trace.Labels[s.Label]
+            string where = "on " + Trace.Threads[s.Thread].Title + ", depth " + QuaxelUi.FormatInt(s.Depth)
+            if s.Category >= 0 { where = where + ", " + Trace.Categories[s.Category] }
+            lines += where
+            lines += "took " + PerfInspector.Ms(s.Duration) + ", of it its own " + PerfInspector.Ms(s.Self) + " (" + PerfInspector.Percent(s.Self / Math.Max(0.000001, s.Duration)) + ")"
+            if s.Frame >= 0 {
+                double into = s.Start - Trace.Frames[s.Frame].Start
+                lines += "starts " + PerfInspector.Ms(into) + " into frame " + QuaxelUi.FormatInt(s.Frame) + ", " + PerfInspector.Percent(s.Duration / Math.Max(0.001, Trace.FrameMs(s.Frame))) + " of that frame"
+            }
+            int calls = Trace.LabelCalls[s.Label]
+            lines += "in the whole trace: " + QuaxelUi.FormatInt(calls) + " calls, mean " + PerfInspector.Ms(Trace.LabelTotal[s.Label] / (double)Math.Max(1, calls)) + ", longest " + PerfInspector.Ms(Trace.LabelLongest[s.Label]) + ", self total " + PerfInspector.Ms(Trace.LabelSelf[s.Label])
+            lines += Highlight == s.Label ? "click: stop highlighting" | "click: highlight every " + Trace.Labels[s.Label]
+        }
+        else if HoverFrame >= 0 {
+            double ms = Trace.FrameMs(HoverFrame)
+            accent = FrameColor(ms)
+            lines += "Frame " + QuaxelUi.FormatInt(HoverFrame) + "   " + PerfInspector.Ms(ms)
+            lines += "starts at " + PerfInspector.Ms(Trace.Frames[HoverFrame].Start)
+            if ms > Trace.BudgetMs { lines += PerfInspector.Ms(ms - Trace.BudgetMs) + " over the " + PerfInspector.Ms(Trace.BudgetMs) + " budget" }
+            else { lines += PerfInspector.Ms(Trace.BudgetMs - ms) + " to spare" }
+            lines += "click or drag to inspect"
+        }
+        else if HoverMark >= 0 {
+            QuaxelPerfMark mark = Trace.Marks[HoverMark]
+            accent = 0xFFE38A
+            lines += Trace.Labels[mark.Label]
+            lines += "at " + PerfInspector.Ms(mark.At) + " on " + Trace.Threads[mark.Thread].Title
+        }
+        else if HoverRow >= 0 && HoverRow < TopLabels.Len {
+            int label = TopLabels[HoverRow]
+            accent = Trace.LabelColor[label]
+            lines += Trace.Labels[label]
+            lines += "this frame: self " + PerfInspector.Ms(FrameSelf[label]) + ", total " + PerfInspector.Ms(FrameTotal[label]) + " over " + QuaxelUi.FormatInt(FrameCalls[label]) + " calls"
+            int calls = Trace.LabelCalls[label]
+            lines += "mean per frame over the trace: self " + PerfInspector.Ms(Trace.LabelSelf[label] / (double)Math.Max(1, (int)Trace.Frames.Len))
+            lines += "click: highlight it on the timeline"
+        }
+        else if HoverLane >= 0 && MouseX < Gutter {
+            int t = Trace.ThreadOrder[HoverLane]
+            lines += Trace.Threads[t].Title
+            lines += QuaxelUi.FormatInt(Trace.Threads[t].Count) + " scopes, nested " + QuaxelUi.FormatInt(Trace.Threads[t].Depth + 1) + " deep"
+            if Selected >= 0 { lines += "busy " + PerfInspector.Ms(ThreadBusy[t]) + " of frame " + QuaxelUi.FormatInt(Selected) }
+            lines += Collapsed[t] ? "click: show nested scopes" | "click: top-level scopes only"
+        }
+        if lines.Len == 0 { return }
+        int longest = 0
+        for line : lines { longest = Math.Max(longest, (int)Length(line)) }
+        int w = longest * 6 + 8
+        int h = (int)lines.Len * 9 + 6
+        int x = MouseX + 12
+        int y = MouseY + 12
+        if x + w > Width - 2 { x = MouseX - w - 8 }
+        if y + h > Height - 13 { y = MouseY - h - 8 }
+        x = Math.Max(2, x)
+        y = Math.Max(2, y)
+        Rect(ui, x - 1, y - 1, w + 2, h + 2, Color(accent, 255))
+        Rect(ui, x, y, w, h, Color(0x0E1014, 245))
+        for k : 0; k < lines.Len; k++ { Text(ui, x + 4, y + 4 + k * 9, lines[k], Color(k == 0 ? accent | 0xD0D6E0, 255)) }
+    }
+
+    // ---- Text ----
+
+    // At most this many characters, the last a dot when cut.
+    -string Clip(string text, int columns)
+    {
+        long count = Length(text)
+        if count <= (long)columns { return text }
+        if columns <= 1 { return "" }
+        long keep = (long)columns - 1
+        while keep > 0 && CodeUnitAt(text, keep - 1) == (uint)32 { keep-- }
+        return Slice(text, 0, keep) + "."
+    }
+
+    -string Pad(string text, int columns)
+    {
+        string padded = text
+        while Length(padded) < (long)columns { padded = padded + " " }
+        return padded
+    }
+
+    -string PadLeft(string text, int columns)
+    {
+        string padded = text
+        while Length(padded) < (long)columns { padded = " " + padded }
+        return padded
+    }
+
+    -string Slice(string text, long from, long to)
+    {
+        string part = ""
+        for i : from; i < to; i++ { part = part + (string)char((int)CodeUnitAt(text, i)) }
+        return part
+    }
+}
+#{
+    // Where things are, in UI pixels: the names' column on the left, then
+    // from the top the frame chart, the ruler, the lanes and, at the bottom,
+    // the panel.
+    #int Gutter = 84
+    #int ChartTop = 13
+    #int ChartHeight = 52
+    #int RulerTop = 68
+    #int LanesTop = 80
+    #int PanelHeight = 112
+
+    // A time in milliseconds, with the decimals that matter at its size.
+    string Ms(double ms)
+    {
+        double size = Math.Abs(ms)
+        int decimals = size < 1.0 ? 3 | (size < 100.0 ? 2 | 1)
+        return QuaxelJsonWriter.FormatFixed(ms, decimals) + " ms"
+    }
+
+    string Percent(double share) { return QuaxelJsonWriter.FormatFixed(share * 100.0, 0) + "%" }
+}

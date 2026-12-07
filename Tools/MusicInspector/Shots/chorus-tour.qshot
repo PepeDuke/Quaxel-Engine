@@ -1,0 +1,27 @@
+# A tour of the demo's first chorus: it plays while the mouse visits the
+# things worth explaining, so the tooltips say why each is there.
+#
+#   MusicInspector.exe --shot-file Tools/MusicInspector/Shots/chorus-tour.qshot
+# runs it live; the output line below makes it render offline. Words are
+# listed in Tools/MusicInspector/InspectorShot.dk.
+output .duck/renders/music-inspector/chorus-tour.mp4
+resolution 1600x900
+audio on
+
+play section Chorus
+mouse to note Lead 14 over 0.5s
+wait 3s
+mouse to note Bass 13.4 over 0.5s
+wait 3s
+mouse to section Chorus over 0.6s
+wait 4s
+mouse to chord 27 over 0.4s
+wait 2s
+mouse to tension 33 over 0.4s
+wait 2s
+mouse to note Lead 36.8 over 0.5s
+click
+log "pinned the closing cadence"
+mouse to screen 50% 3% over 0.4s
+wait until stopped max 40s
+wait 1s

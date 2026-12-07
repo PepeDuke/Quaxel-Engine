@@ -1,0 +1,209 @@
+// A made-up trace in the format Trace.dk reads: a game with a main thread, a
+// render thread, an audio thread and four job workers, over 240 frames, with
+// a few problems to find: a garbage collection hitch, a level streamed in on
+// the main thread, a stretch where the render thread holds the frame back,
+// and an idle worker. The inspector shows it when given no file;
+// --write-sample saves it.
+QuaxelPerfSample
+{
+    -long Seed = 20261207
+
+    // Builds the trace as UTF-8 JSON.
+    Build(uint8 []& bytes)
+    {
+        QuaxelJsonWriter out
+        out.Pretty = false
+        out.BeginObject("")
+        out.BeginObject("otherData")
+        out.String("title", "Demo trace: a made-up game on 4 job workers")
+        out.Number("budgetMs", 16.667, 3)
+        out.EndObject()
+        out.BeginArray("traceEvents")
+        Thread(out, 1, "Main", 0)
+        Thread(out, 2, "Render", 1)
+        Thread(out, 3, "Audio", 2)
+        for w : 0; w < 4; w++ { Thread(out, 10 + w, "Worker " + QuaxelUi.FormatInt(w), 3 + w) }
+        // Times in microseconds.
+        double frameStart = 0.0
+        double audioAt = 0.0
+        for frame : 0; frame < 240; frame++ {
+            double at = frameStart
+            double input = Between(200.0, 400.0)
+            Scope(out, 1, "Input", "engine", at, input)
+            at += input
+            double gameplay = Gameplay(out, frame, at)
+            at += gameplay
+            if frame == 150 {
+                Mark(out, 1, "Level loaded", at)
+                Scope(out, 1, "Stream level", "io", at, 27000.0)
+                Scope(out, 1, "Decompress", "io", at + 500.0, 18000.0)
+                Scope(out, 1, "Build voxel cache", "io", at + 19000.0, 7500.0)
+                at += 27000.0
+            }
+            double layout = Between(600.0, 1000.0)
+            Scope(out, 1, "UI layout", "ui", at, layout)
+            at += layout
+            double record = Between(1500.0, 2500.0)
+            Scope(out, 1, "Record draw", "render", at, record)
+            at += record
+            double rendered = Render(out, frame, frameStart + 1200.0)
+            // Vsync: a frame takes at least the budget.
+            double frameEnd = Math.Max(frameStart + 16667.0, Math.Max(at + 300.0, rendered + 400.0))
+            Scope(out, 1, "Wait for render", "sync", at, frameEnd - at)
+            Scope(out, 1, "Frame", "frame", frameStart, frameEnd - frameStart)
+            while audioAt < frameEnd {
+                double mix = Between(300.0, 500.0)
+                Scope(out, 3, "Mix", "audio", audioAt, mix)
+                Scope(out, 3, "Music", "audio", audioAt + 20.0, mix * 0.45)
+                Scope(out, 3, "Effects", "audio", audioAt + 40.0 + mix * 0.45, mix * 0.35)
+                audioAt += 5333.0
+            }
+            frameStart = frameEnd
+        }
+        out.EndArray()
+        out.EndObject()
+        for b : out.Bytes { bytes += b }
+    }
+
+    // Writes the trace to a file. False when it cannot be written.
+    bool Write(string path)
+    {
+        uint8 [] bytes
+        Build(bytes)
+        file target
+        if !target.Create(path) { return false }
+        target.Write(QuaxelBytes.ToText(bytes))
+        return true
+    }
+
+    // The main thread's gameplay and the jobs it hands the workers; gives
+    // how long gameplay took.
+    -double Gameplay(QuaxelJsonWriter& out, int frame, double at)
+    {
+        double ai = Between(700.0, 1300.0)
+        double physics = Between(1200.0, 1800.0)
+        double animation = Between(500.0, 900.0)
+        double scripts = Between(300.0, 700.0)
+        // A fight on screen: more AI.
+        if frame >= 180 && frame < 210 { ai += 2500.0 }
+        double collect = frame == 60 || frame == 61 ? 11000.0 | 0.0
+        double total = ai + physics + animation + scripts + collect
+        Scope(out, 1, "Gameplay", "engine", at, total)
+        double t = at
+        Scope(out, 1, "AI", "engine", t, ai)
+        Scope(out, 1, "Pathfinding requests", "engine", t + 50.0, ai * 0.3)
+        t += ai
+        Scope(out, 1, "Physics", "engine", t, physics)
+        Scope(out, 1, "Broadphase", "engine", t + 20.0, physics * 0.3)
+        Scope(out, 1, "Narrowphase", "engine", t + 40.0 + physics * 0.3, physics * 0.5)
+        Scope(out, 1, "Contacts", "engine", t + 60.0 + physics * 0.3, physics * 0.2)
+        t += physics
+        Scope(out, 1, "Animation", "engine", t, animation)
+        t += animation
+        Scope(out, 1, "Scripts", "engine", t, scripts)
+        t += scripts
+        if collect > 0.0 {
+            Mark(out, 1, "GC", t)
+            Scope(out, 1, "GC collect", "memory", t, collect)
+        }
+        // Jobs start once AI asks for paths and run on the workers.
+        for w : 0; w < 4; w++ {
+            // Worker 3 sits idle except in the fight.
+            if w == 3 && (frame < 180 || frame >= 210) { continue }
+            double job = at + Between(100.0, 600.0)
+            int count = 2 + (int)(Random() * 3.0)
+            for j : 0; j < count; j++ {
+                double length = Between(400.0, 2500.0)
+                int kind = (int)(Random() * 4.0)
+                string [4] kinds = {"Job: Pathfinding", "Job: Terrain chunk", "Job: Voxel mesh", "Job: Particles"}
+                Scope(out, 10 + w, kinds[kind], "jobs", job, length)
+                if kind == 2 { Scope(out, 10 + w, "Greedy merge", "jobs", job + 50.0, length * 0.6) }
+                if kind == 1 { Scope(out, 10 + w, "Noise", "jobs", job + 30.0, length * 0.7) }
+                job += length + Between(50.0, 400.0)
+            }
+        }
+        return total
+    }
+
+    // The render thread's frame; gives when it finished.
+    -double Render(QuaxelJsonWriter& out, int frame, double at)
+    {
+        double cull = Between(800.0, 1400.0)
+        double shadows = Between(2500.0, 3500.0)
+        double traces = Between(3000.0, 4500.0)
+        // Many lights in view: shadows hold the frame back.
+        if frame >= 100 && frame < 125 { shadows += 9000.0 }
+        double submit = Between(400.0, 700.0)
+        double present = Between(200.0, 500.0)
+        double total = cull + shadows + traces + submit + present
+        Scope(out, 2, "Render frame", "render", at, total)
+        double t = at
+        Scope(out, 2, "Cull", "render", t, cull)
+        t += cull
+        Scope(out, 2, "Shadows", "render", t, shadows)
+        Scope(out, 2, "Sort casters", "render", t + 30.0, shadows * 0.25)
+        t += shadows
+        Scope(out, 2, "Volume traces", "render", t, traces)
+        t += traces
+        Scope(out, 2, "Queue submit", "render", t, submit)
+        t += submit
+        Scope(out, 2, "Present", "render", t, present)
+        return at + total
+    }
+
+    -Thread(QuaxelJsonWriter& out, int tid, string title, int order)
+    {
+        out.BeginObject("")
+        out.String("ph", "M")
+        out.String("name", "thread_name")
+        out.Int("pid", 1)
+        out.Int("tid", tid)
+        out.BeginObject("args")
+        out.String("name", title)
+        out.EndObject()
+        out.EndObject()
+        out.BeginObject("")
+        out.String("ph", "M")
+        out.String("name", "thread_sort_index")
+        out.Int("pid", 1)
+        out.Int("tid", tid)
+        out.BeginObject("args")
+        out.Int("sort_index", order)
+        out.EndObject()
+        out.EndObject()
+    }
+
+    -Scope(QuaxelJsonWriter& out, int tid, string label, string category, double start, double duration)
+    {
+        out.BeginObject("")
+        out.String("ph", "X")
+        out.String("name", label)
+        out.String("cat", category)
+        out.Int("pid", 1)
+        out.Int("tid", tid)
+        out.Number("ts", start, 1)
+        out.Number("dur", duration, 1)
+        out.EndObject()
+    }
+
+    -Mark(QuaxelJsonWriter& out, int tid, string label, double at)
+    {
+        out.BeginObject("")
+        out.String("ph", "i")
+        out.String("name", label)
+        out.String("s", "g")
+        out.Int("pid", 1)
+        out.Int("tid", tid)
+        out.Number("ts", at, 1)
+        out.EndObject()
+    }
+
+    -double Between(double low, double high) { return low + (high - low) * Random() }
+
+    // From 0 to 1, the same sequence every run.
+    -double Random()
+    {
+        Seed = (Seed * (long)1103515245 + (long)12345) % (long)2147483648
+        return (double)Seed / 2147483648.0
+    }
+}

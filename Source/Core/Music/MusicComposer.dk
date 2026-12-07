@@ -237,6 +237,10 @@ QuaxelMusicComposer
         // An intro chosen after an outro stays: the old song has ended.
         if Pending == QuaxelMusicSection.Intro.Value { stale = false }
         int section = Pending >= 0 && !urgent && !stale ? Pending | ChooseNext().Value
+        // For the inspector: how the section came to be chosen, and the odds
+        // it was drawn with (those of the draw that picked it, kept or not).
+        SectionHow = Pending < 0 ? 0 | (urgent ? 2 | (stale ? 3 | 1))
+        for k : 0; k < 9; k++ { SectionOdds[k] = ChoiceOdds[k] }
         if section == QuaxelMusicSection.Intro.Value && SectionsInSong > 0 {
             StartSong()
             if !CustomChords { PickProgression() }
@@ -261,7 +265,11 @@ QuaxelMusicComposer
     // what the last three sections already did.
     QuaxelMusicSection ChooseNext()
     {
-        if History[0] < 0 { return Opening }
+        for s : 0; s < 9; s++ { ChoiceOdds[s] = 0.0 }
+        if History[0] < 0 {
+            ChoiceOdds[Opening.Value] = 1.0
+            return Opening
+        }
         float [9] weights
         BaseWeights((QuaxelMusicSection)History[0], weights)
         float total = 0.0
@@ -270,6 +278,7 @@ QuaxelMusicComposer
             total += weights[s]
         }
         if total <= 0.0 { return QuaxelMusicSection.Verse }
+        for s : 0; s < 9; s++ { ChoiceOdds[s] = weights[s] / total }
         float pick = Random.Unit() * total
         for s : 0; s < 9; s++ {
             pick -= weights[s]
@@ -495,12 +504,18 @@ QuaxelMusicComposer
     // to carry on, so the band does not change completely at every section.
     -int ChooseInstruments(QuaxelMusicSection section)
     {
+        for i : 0; i < QuaxelMusicInstrument.Count; i++ {
+            ChosenBy[i] = QuaxelMusicChoice.Ensemble
+            ChosenChance[i] = 1.0
+        }
         if Ensemble == QuaxelMusicEnsemble.StringQuartet { return ChooseQuartet(section) }
         if Ensemble == QuaxelMusicEnsemble.Battle { return ChooseBattle(section) }
         int mask = 0
         for i : 0; i < QuaxelMusicInstrument.Count; i++ {
             float chance = Math.Clamp(Chance(section, i) * ContextScale(i) * Weight(i), 0.0, 1.0)
             if chance > 0.0 && (LastInstruments & (1 << i)) != 0 { chance = Math.Min(1.0, chance + 0.15) }
+            ChosenBy[i] = QuaxelMusicChoice.Dice
+            ChosenChance[i] = chance
             if Random.Unit() < chance { mask |= 1 << i }
         }
         // The melody voices are not drawn with the backing: ChooseCarrier
@@ -511,20 +526,29 @@ QuaxelMusicComposer
         // A fight always has a drum, the low one unless the palette has none.
         int drums = (1 << QuaxelMusicInstrument.LowDrum.Value) | (1 << QuaxelMusicInstrument.FrameDrum.Value)
         if Context.Danger > 0.5 {
-            if Weight(QuaxelMusicInstrument.LowDrum.Value) > 0.0 { mask |= 1 << QuaxelMusicInstrument.LowDrum.Value }
-            else if (mask & drums) == 0 && Favourite(drums) >= 0 { mask |= 1 << Favourite(drums) }
+            int forced = -1
+            if Weight(QuaxelMusicInstrument.LowDrum.Value) > 0.0 { forced = QuaxelMusicInstrument.LowDrum.Value }
+            else if (mask & drums) == 0 && Favourite(drums) >= 0 { forced = Favourite(drums) }
+            if forced >= 0 && (mask & (1 << forced)) == 0 { ChosenBy[forced] = QuaxelMusicChoice.FightDrum }
+            if forced >= 0 { mask |= 1 << forced }
         }
         // Something carries the harmony and something sits under it: the
         // palette's favourite of each when the dice gave none.
         int melodic = (1 << QuaxelMusicInstrument.Pad.Value) | (1 << QuaxelMusicInstrument.Pluck.Value) | (1 << QuaxelMusicInstrument.Bell.Value) | (1 << QuaxelMusicInstrument.Dulcimer.Value)
         if (mask & melodic) == 0 {
             int pick = Weight(QuaxelMusicInstrument.Pluck.Value) >= 1.0 ? QuaxelMusicInstrument.Pluck.Value | Favourite(melodic)
-            if pick >= 0 { mask |= 1 << pick }
+            if pick >= 0 {
+                mask |= 1 << pick
+                ChosenBy[pick] = QuaxelMusicChoice.Harmony
+            }
         }
         int low = (1 << QuaxelMusicInstrument.Drone.Value) | (1 << QuaxelMusicInstrument.Bass.Value)
         if (mask & low) == 0 {
             int pick = Weight(QuaxelMusicInstrument.Drone.Value) >= 1.0 ? QuaxelMusicInstrument.Drone.Value | Favourite(low)
-            if pick >= 0 { mask |= 1 << pick }
+            if pick >= 0 {
+                mask |= 1 << pick
+                ChosenBy[pick] = QuaxelMusicChoice.Foundation
+            }
         }
         // The two arpeggiating strings take turns, the preferred one more often.
         int pluck = 1 << QuaxelMusicInstrument.Pluck.Value
@@ -532,10 +556,16 @@ QuaxelMusicComposer
         if (mask & pluck) != 0 && (mask & dulcimer) != 0 { mask &= ~(Either(QuaxelMusicInstrument.Dulcimer.Value, QuaxelMusicInstrument.Pluck.Value, 0.5) == QuaxelMusicInstrument.Dulcimer.Value ? pluck | dulcimer) }
         // One melody voice at most: two would argue.
         Carrier = ChooseCarrier(section)
-        if Carrier >= 0 { mask |= 1 << Carrier }
+        if Carrier >= 0 {
+            mask |= 1 << Carrier
+            ChosenBy[Carrier] = QuaxelMusicChoice.Carrier
+        }
         // And one voice of the backing to answer it.
         Answerer = ChooseAnswerer(mask)
-        if Answerer >= 0 { mask |= 1 << Answerer }
+        if Answerer >= 0 {
+            if (mask & (1 << Answerer)) == 0 { ChosenBy[Answerer] = QuaxelMusicChoice.Answerer }
+            mask |= 1 << Answerer
+        }
         return mask
     }
 
@@ -569,13 +599,18 @@ QuaxelMusicComposer
             if related >= 0 && Made[related * QuaxelMusicInstrument.Count + instrument] && IsMelodic(instrument) {
                 pattern = Patterns[related * QuaxelMusicInstrument.Count + instrument]
                 Mutate(pattern, instrument, 0.35)
+                PatternOrigin[instrument] = 1
             }
-            else { pattern = MakePattern(instrument, energy) }
+            else {
+                pattern = MakePattern(instrument, energy)
+                PatternOrigin[instrument] = Made[index] ? 3 | 0
+            }
             Made[index] = true
         }
         else {
             pattern = Patterns[index]
             Mutate(pattern, instrument, 0.08)
+            PatternOrigin[instrument] = 2
         }
         Patterns[index] = pattern
         return pattern
@@ -833,6 +868,7 @@ QuaxelMusicComposer
         note.Pitch = Math.Clamp(pitch, 12, 108)
         note.Velocity = Math.Clamp(velocity, 0.0, 1.0)
         note.Instrument = (QuaxelMusicInstrument)instrument
+        note.Why = Why
         notes += note
     }
 
@@ -917,6 +953,7 @@ QuaxelMusicComposer
                     if i == Carrier {
                         int s = bar * 16 + step
                         if TunePitch[s] > 0 {
+                            Why = QuaxelMusicWhy.Tune
                             float sung = TuneVelocity[s] * loudness * Random.Range(0.92, 1.0)
                             Emit(notes, at, Math.Min(Math.Min(TuneLength[s], totalSteps - s + 2), until), TunePitch[s], sung, i)
                             PhraseNote(notes, s)
@@ -927,6 +964,7 @@ QuaxelMusicComposer
                     if drum && (here >= rollFrom || (lastBar && step >= 12 && falling)) { continue }
                     // The answer to the tune, sung in its rests.
                     if i == Answerer && EchoPitch[here] > 0 {
+                        Why = QuaxelMusicWhy.Answer
                         Emit(notes, at, Math.Min(EchoLength[here], until), EchoPitch[here], EchoVelocity[here] * loudness * Random.Range(0.92, 1.0), i)
                         Lean(notes)
                     }
@@ -941,6 +979,7 @@ QuaxelMusicComposer
                         // Under a tune they swell less, so it stays on top.
                         float phrase = Carrier >= 0 ? 0.8 + 0.4 * TensionAt[here] | 0.7 + 0.6 * TensionAt[here]
                         if PartPitch[k] > 0 {
+                            Why = QuaxelMusicWhy.QuartetPart
                             Emit(notes, at, Math.Min(PartLength[k], until), PartPitch[k], PartVelocity[k] * loudness * phrase * Random.Range(0.92, 1.0), i)
                             Lean(notes)
                         }
@@ -949,6 +988,7 @@ QuaxelMusicComposer
                     int hit = parts[i].Hits[ps]
                     if hit > 0 && Hushed(i, here) { hit = 0 }
                     if hit == 0 {
+                        Why = QuaxelMusicWhy.Restrike
                         if change && Restrikes(i, step) { EmitPart(notes, i, at, span, chord, 0, step, 0.7 * loudness * Random.Range(0.92, 1.0)) }
                         continue
                     }
@@ -962,14 +1002,17 @@ QuaxelMusicComposer
                     if FollowsChords(i) { length = Math.Min(length, span) }
                     length = Math.Min(length, until)
                     float velocity = (float)hit / 100.0 * loudness * swell * Random.Range(0.92, 1.0)
+                    Why = QuaxelMusicWhy.Pattern
                     EmitPart(notes, i, at, length, chord, parts[i].Degree[ps], step, velocity)
                 }
                 // Drums roll into a bigger section, louder as they go.
                 if roll >= 0 && here >= rollFrom {
                     float velocity = (0.45 + 0.45 * (float)(here - rollFrom) / (float)(pauseFrom - rollFrom)) * loudness
+                    Why = QuaxelMusicWhy.Roll
                     Emit(notes, at, 1, step % 2 == 0 ? 36 | 41, velocity, roll)
                 }
                 // The payoff lands on a drum, whatever the pattern says.
+                Why = QuaxelMusicWhy.Payoff
                 if Payoff && here == 0 && roll >= 0 && parts[roll].Hits[0] == 0 { Emit(notes, at, 2, 36, 0.95 * loudness, roll) }
             }
         }

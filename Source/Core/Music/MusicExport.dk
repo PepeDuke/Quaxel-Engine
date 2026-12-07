@@ -48,9 +48,11 @@ QuaxelMusicScene
     int Solo
     // Where the piece goes, and whether each instrument is also written alone
     // to StemPrefix + its name + ".wav", the same piece with the others muted.
-    string Path = "MusicPreview.wav"
+    // By default both go to .duck/music, the build folder git ignores, so
+    // renders never land among the project's files.
+    string Path = ".duck/music/MusicPreview.wav"
     bool Stems
-    string StemPrefix = "Stem-"
+    string StemPrefix = ".duck/music/Stem-"
     // Prints each section and scene change as it starts.
     bool Verbose = true
 
@@ -148,6 +150,9 @@ QuaxelMusicExport
         PutWord(header, 32, 4 | (16 << 16))
         PutWord(header, 36, 0x61746164)
         PutWord(header, 40, bytes)
+        // Its folder may not exist yet.
+        string folder = QuaxelShot.FolderOf(path)
+        if Length(folder) > 0 { QuaxelFiles.MakeFolders(folder) }
         QuaxelFile output
         if !output.Create(path) {
             Print("Could not create " + path)
@@ -309,6 +314,20 @@ QuaxelMusicExport
             i++
             return 1
         }
+        if option == "--opening" {
+            if i + 1 >= args.Len { return Expected("--opening SECTION, such as Intro or Chorus") }
+            string wanted = QuaxelShot.Lower(args[i + 1])
+            bool found = false
+            for section : QuaxelMusicSection {
+                if QuaxelShot.Lower((string)section.Name) == wanted {
+                    scene.Opening = section
+                    found = true
+                }
+            }
+            if !found { return Expected("--opening SECTION, such as Intro or Chorus") }
+            i++
+            return 1
+        }
         if option == "--phase" {
             float tempo = 0.0
             int at = 0
@@ -373,7 +392,7 @@ QuaxelMusicExport
     // Prints the options ReadArg understands.
     Usage()
     {
-        Print("  --out FILE.wav            where the piece goes")
+        Print("  --out FILE.wav            where the piece goes (.duck/music/MusicPreview.wav)")
         Print("  --seed N                  another piece; the same seed plays the same music")
         Print("  --seconds N               length, 1 to 3600")
         Print("  --interior/--water/--mountains/--structures 0..1   the surroundings")
@@ -386,13 +405,14 @@ QuaxelMusicExport
         Print("  --samples FOLDER          play instruments with a sample bank there (Cello.wav) from it; none for all synthesized")
         Print("  --ensemble NAME           Band, StringQuartet for the four bowed strings alone, or Battle")
         Print("                            for a boss: war drums and the Spanish guitar")
+        Print("  --opening SECTION         the section it opens with: Intro by default, or Chorus as a title theme")
         Print("  --tempo BPM               beats a minute with no danger, 40 to 200")
         Print("  --phase SECOND MODE BPM   from that second, a second phase's mode and tempo")
         Print("  --finale SECOND           the last blow at that second, as a boss falls")
         Print("  --prefer INSTRUMENT W     play an instrument more (2) or less (0.5) often, 0 never")
         Print("  --mute INSTRUMENT         silence one; --solo INSTRUMENT plays only the soloed")
         Print("  --volume 0..1             output level")
-        Print("  --stems [PREFIX]          also each instrument alone, PREFIX + name + .wav")
+        Print("  --stems [PREFIX]          also each instrument alone, PREFIX + name + .wav (.duck/music/Stem-)")
         Print("  --quiet                   do not print the sections")
         string names = ""
         for instrument : QuaxelMusicInstrument { names = names + " " + (string)instrument.Name }
@@ -508,6 +528,13 @@ T{
         string [] other = {"--res"}
         i = 0
         T.AreEqual(QuaxelMusicExport.ReadArg(other, i, scene), 0)
+        string [] opening = {"--opening", "Overture"}
+        i = 0
+        T.AreEqual(QuaxelMusicExport.ReadArg(opening, i, scene), -1)
+        string [] chorus = {"--opening", "chorus"}
+        i = 0
+        T.AreEqual(QuaxelMusicExport.ReadArg(chorus, i, scene), 1)
+        T.IsTrue(scene.Opening == QuaxelMusicSection.Chorus)
         string [] mode = {"--mode", "Lydian"}
         i = 0
         T.AreEqual(QuaxelMusicExport.ReadArg(mode, i, scene), -1)

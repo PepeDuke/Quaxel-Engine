@@ -42,6 +42,15 @@ QuaxelMusicEngine
     -int StartsSeen
     -int FinalesSeen
     -int SettingsSeen
+    // Frames mixed since the engine was made.
+    -long FramesMixed
+
+    // Starts keeping every note written from now on with why it was written
+    // (see MusicInspect.dk), for the music inspector.
+    StartInspecting() { Composer.StartInspecting() }
+
+    // Hands over what was kept and stops keeping it.
+    GiveInspection(QuaxelMusicInspection& into) { Composer.GiveInspection(into) }
 
     // Takes what the game has asked for since the last block: levels and
     // surroundings every time, settings when they changed, then a start or
@@ -162,6 +171,8 @@ QuaxelMusicEngine
         QuaxelMusicNote [] written
         Segments += Composer.ComposeNext(start, written, urgent)
         for note : written { Notes += note }
+        // At once, while the composer still holds what it decided.
+        if Composer.Inspecting() { Composer.Inspect(written, Segments[Segments.Len - 1], true) }
     }
 
     -ApplyTempo(float beatsPerMinute)
@@ -212,6 +223,10 @@ QuaxelMusicEngine
         QuaxelMusicNote [] last
         Composer.Finale(Step, last)
         for note : last { StartVoice(note) }
+        if Composer.Inspecting() {
+            Composer.InspectDrop(Step + 1, 2)
+            if Segments.Len > 0 { Composer.Inspect(last, Segments[0], false) }
+        }
         Playing = false
     }
 
@@ -257,6 +272,10 @@ QuaxelMusicEngine
         Segments[0].Bars = (int)((Step - Segments[0].StartStep) / 16)
         Segments[0].Broaden = 0
         while Notes.Len > NextNote { Notes-- }
+        if Composer.Inspecting() {
+            Composer.InspectDrop(Step, 1)
+            Composer.InspectCut(Segments[0].Bars)
+        }
         for i : 0; i < Voices.Len; i++ {
             if !Voices[i].Active { continue }
             QuaxelMusicInstrument instrument = Voices[i].Instrument
@@ -340,6 +359,8 @@ QuaxelMusicEngine
     // Adds a block of 800 stereo frames to the mix, in sample units.
     Mix(float [1600]& mix)
     {
+        long blockStart = FramesMixed
+        FramesMixed += 800
         if !Playing {
             bool sounding = false
             for i : 0; i < Voices.Len; i++ { if Voices[i].Active { sounding = true } }
@@ -351,6 +372,7 @@ QuaxelMusicEngine
         float [800] send
         int done = 0
         while done < 800 {
+            if StepFrame == 0 && Composer.Inspecting() { Composer.InspectStep(Step, blockStart + (long)done) }
             if StepFrame == 0 && Playing { BeginStep() }
             int count = Math.Min(800 - done, FramesPerStep - StepFrame)
             for i : 0; i < Voices.Len; i++ {

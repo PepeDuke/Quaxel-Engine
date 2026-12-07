@@ -1,0 +1,236 @@
+// The playback buttons at the right of the header: back to the start, the
+// previous section, play or pause, stop, the next section, loop the section,
+// and the volume. Keys do the same: Home, Page Up, Space, S, Page Down, L,
+// and - and +. A script presses them with click on button <name>.
+MusicInspector : QuaxelGameInstance
+{
+    // Where the last play started, for Stop to go back to.
+    -long PlayedFrom
+    // The section played over and over, or -1.
+    -int LoopSection = -1
+    // The level the piece plays at, from 0 to 1.
+    -float Volume = 1.0
+    // The button under the pointer this frame, or -1.
+    -int HoveredButton = -1
+
+    // The header's items from the left: buttons, and the volume's readout
+    // (item 7), which is not one.
+    -string ItemLabel(int item)
+    {
+        Switch (item)
+        {
+            case 0:
+                return "|<"
+            case 1:
+                return "<<"
+            case 2:
+                return Playing ? "PAUSE" | "PLAY"
+            case 3:
+                return "STOP"
+            case 4:
+                return ">>"
+            case 5:
+                return "LOOP"
+            case 6:
+                return "-"
+            case 7:
+                return "VOL " + QuaxelUi.FormatInt((int)(Volume * 100.0 + 0.5)) + "%"
+            default:
+                return "+"
+        }
+    }
+
+    // A button's name, as scripts give it.
+    -string ButtonName(int item)
+    {
+        string [9] names = {"start", "previous", "play", "stop", "next", "loop", "quieter", "", "louder"}
+        return names[Math.Clamp(item, 0, 8)]
+    }
+
+    -int ItemWidth(int item) { return item == 7 ? 48 | (item == 2 ? 36 | Math.Max(16, (int)Length(ItemLabel(item)) * 6 + 6)) }
+
+    // Where an item is across the header: its left edge and width.
+    -int ItemLeft(int item, int& w)
+    {
+        // From the right; the volume stands a little apart.
+        int x = Width - 3
+        for i : 8; i >= 0; i-- {
+            x -= ItemWidth(i)
+            if i == item {
+                w = ItemWidth(i)
+                return x
+            }
+            x -= i == 6 ? 8 | 2
+        }
+        w = 0
+        return x
+    }
+
+    // The button at a point of the header, or -1.
+    -int ButtonAt(int x, int y)
+    {
+        if y < 0 || y >= RulerTop - 1 { return -1 }
+        for item : 0; item < 9; item++ {
+            if item == 7 { continue }
+            int w = 0
+            int left = ItemLeft(item, w)
+            if x >= left && x < left + w { return item }
+        }
+        return -1
+    }
+
+    -Press(int item)
+    {
+        Switch (item)
+        {
+            case 0:
+                Seek(0.0)
+                ViewStart = 0.0
+                break
+            case 1:
+                StepSection(-1)
+                break
+            case 2:
+                if Playing { Pause() }
+                else { Play() }
+                break
+            case 3:
+                Stop()
+                break
+            case 4:
+                StepSection(1)
+                break
+            case 5:
+                LoopSection = LoopSection >= 0 ? -1 | SectionAt(Playhead())
+                break
+            case 6:
+                SetVolume(Volume - 0.1)
+                break
+            case 8:
+                SetVolume(Volume + 0.1)
+                break
+            default:
+                break
+        }
+    }
+
+    // Pauses and goes back to where playing started.
+    -Stop()
+    {
+        if Playing { Halt() }
+        PlayFrame = PlayedFrom
+        StopAt = -1.0
+        Reveal((float)PlayFrame / 48000.0, (float)PlayFrame / 48000.0)
+    }
+
+    // To the next section's start, or back: to the current one's start when
+    // it is more than a second in, else the one before.
+    -StepSection(int way)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        float head = Playhead()
+        int k = SectionAt(head)
+        if k < 0 { k = head <= 0.0 ? 0 | (int)Data.Segments.Len - 1 }
+        if way < 0 && head - SectionStart(k) < 1.0 { k-- }
+        if way > 0 { k++ }
+        if k < 0 { k = 0 }
+        if k >= Data.Segments.Len || SectionStart(k) >= Seconds { return }
+        // A stop set for one section no longer applies.
+        StopAt = -1.0
+        if LoopSection >= 0 { LoopSection = k }
+        Seek(SectionStart(k))
+        if Playing { PlayedFrom = PlayFrame }
+        Reveal(SectionStart(k), SectionEnd(k))
+        // Playing, Seek started it again and announced it.
+        if !Playing {
+            Announced = -1
+            Announce()
+        }
+    }
+
+    -SetVolume(float level)
+    {
+        Volume = Math.Clamp((float)(int)(level * 10.0 + 0.5) / 10.0, 0.0, 1.0)
+        QuaxelWorld* world = (QuaxelWorld*)WorldStore
+        if WorldStore != null { world.EffectsVolume = Volume }
+    }
+
+    // Each step while playing: back to the looped section's start at its end.
+    -LoopBack()
+    {
+        if LoopSection < 0 || !Playing { return }
+        float end = Math.Min(SectionEnd(LoopSection), Seconds)
+        if (float)PlayFrame < end * 48000.0 { return }
+        // Seek plays again from there, announcing the next pass.
+        Seek(SectionStart(LoopSection))
+    }
+
+    // The keys for the buttons.
+    -TransportKeys(QuaxelInputState& input)
+    {
+        if Pressed(input, 33) { Press(1) }
+        if Pressed(input, 34) { Press(4) }
+        if Pressed(input, 83) { Press(3) }
+        if Pressed(input, 76) { Press(5) }
+        if Pressed(input, 189) || Pressed(input, 109) { Press(6) }
+        if Pressed(input, 187) || Pressed(input, 107) { Press(8) }
+    }
+
+    -DrawTransport(QuaxelUi& ui)
+    {
+        HoveredButton = ButtonAt(MouseX, MouseY)
+        int left = 0
+        int w = 0
+        left = ItemLeft(0, w)
+        Rect(ui, left - 4, 0, Width - left + 4, RulerTop - 1, Color(0x0C0D10, 255))
+        for item : 0; item < 9; item++ {
+            left = ItemLeft(item, w)
+            string label = ItemLabel(item)
+            int textX = left + (w - (int)Length(label) * 6) / 2
+            if item == 7 {
+                Text(ui, textX, 2, label, Color(0x9AA2B0, 255))
+                continue
+            }
+            bool lit = (item == 2 && Playing) || (item == 5 && LoopSection >= 0)
+            int fill = lit ? 0x3A5F8A | 0x22262E
+            if item == HoveredButton { fill = lit ? 0x4A75A8 | 0x343A46 }
+            Rect(ui, left, 0, w, RulerTop - 1, Color(fill, 255))
+            Text(ui, textX, 2, label, Color(lit ? 0xFFFFFF | 0xD8DEE9, 255))
+        }
+        // The looped section, marked on the ruler.
+        if LoopSection >= 0 {
+            int from = Math.Max(Gutter, XOf(SectionStart(LoopSection)))
+            int to = Math.Min(Width, XOf(SectionEnd(LoopSection)))
+            Rect(ui, from, RulerTop, to - from, 2, Color(0x4A9BE5, 255))
+        }
+    }
+
+    -string ButtonTooltip(int item)
+    {
+        Switch (item)
+        {
+            case 0:
+                return "Back to the start (Home)"
+            case 1:
+                return "The start of this section, or the one before (Page Up)"
+            case 2:
+                return Playing ? "Pause (Space)" | "Play from the playhead (Space)"
+            case 3:
+                return "Stop, back to where playing started (S)"
+            case 4:
+                return "The next section (Page Down)"
+            case 5:
+                return LoopSection >= 0 ? "Looping the " + SectionNameAt(LoopSection) + ": click to stop looping (L)" | "Loop the section under the playhead (L)"
+            case 6:
+                return "Quieter (-)"
+            default:
+                return "Louder (+)"
+        }
+    }
+
+    -string SectionNameAt(int k)
+    {
+        QuaxelMusicInspection* Data = (QuaxelMusicInspection*)Store
+        return (string)Data.Segments[k].Section.Name
+    }
+}
