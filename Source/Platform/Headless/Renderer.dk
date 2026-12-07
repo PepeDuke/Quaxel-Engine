@@ -8,8 +8,12 @@ QuaxelPlatformBackend
     double MeanLightingMs() { return 0.0 }
     int GpuSectionCount() { return 0 }
     name GpuSectionName(int section) { return "" }
+    name GpuPhaseName(int phase) { return "" }
+    int GpuPhaseSection() { return -1 }
     double MeanGpuSectionMs(int section) { return 0.0 }
     bool FinishGpuTiming(double []& samples) { return false }
+    bool StartGpuTrace() { return false }
+    bool StopGpuTrace(long []& frames, double& tickNanos) { return false }
     // EndFrame stages in order: queue submission, presentation, pacing fence.
     SetEndFrameTimingHandler(func (int) handler) {  }
     bool ReadThreadCycles(long& cycles) { return false }

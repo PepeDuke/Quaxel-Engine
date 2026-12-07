@@ -8,8 +8,12 @@ QuaxelPlatformBackend
     double MeanLightingMs() { return QuaxelVulkan.MeanLightingMs() }
     int GpuSectionCount() { return QuaxelVulkan.GpuSectionCount }
     name GpuSectionName(int section) { return QuaxelVulkan.GpuSectionName(section) }
+    name GpuPhaseName(int phase) { return QuaxelVulkan.GpuPhaseName(phase) }
+    int GpuPhaseSection() { return QuaxelVulkan.GpuPhaseSection() }
     double MeanGpuSectionMs(int section) { return QuaxelVulkan.MeanGpuSectionMs(section) }
     bool FinishGpuTiming(double []& samples) { return QuaxelVulkan.FinishGpuTiming(samples) }
+    bool StartGpuTrace() { return QuaxelVulkan.StartGpuTrace() }
+    bool StopGpuTrace(long []& frames, double& tickNanos) { return QuaxelVulkan.StopGpuTrace(frames, tickNanos) }
     // EndFrame stages in order: queue submission, presentation, pacing fence.
     SetEndFrameTimingHandler(func (int) handler) { QuaxelVulkan.CpuTiming.Stage = handler }
     bool ReadThreadCycles(long& cycles) { return QuaxelWindowsNative.QueryThreadCycleTime(QuaxelWindowsNative.GetCurrentThread(), cycles) != 0 }

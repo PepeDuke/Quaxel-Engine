@@ -26,6 +26,13 @@ QuaxelEngine
     -QuaxelTraceItem [] TraceOrder
     // Indexed by renderer volume handle.
     -QuaxelVolumeBounds [] VolumeBounds
+    // True until the first frame has preloaded every volume that asked
+    // (QuaxelWorld.PreloadVolume); later frames preload within a budget.
+    -bool PreloadAll = true
+    // Where the budgeted preload goes on from, so every volume gets its turn.
+    -int PreloadCursor
+    // Milliseconds a frame may spend preloading once the first is done.
+    #double PreloadBudgetMs = 1.0
 
     // Frames slower than this many steps drop the excess instead of catching up.
     -int MaxStepsPerFrame() { return 5 }
@@ -35,6 +42,10 @@ QuaxelEngine
     {
         QuaxelWorld world()
         QuaxelUi ui()
+        PreloadAll = true
+        PreloadCursor = 0
+        QuaxelPerfLabels perfLabels
+        QuaxelPerfRecorder.UseLabels(perfLabels)
         // Read first: its setup lines (start place, seed) shape the world Prepare builds.
         QuaxelShotDirector shot
         if !shot.Load(game) { return false }
@@ -54,6 +65,7 @@ QuaxelEngine
             }
         }
         world.Release()
+        QuaxelPerfRecorder.ForgetLabels()
         game.Stopped()
         if success && shot.Active && !shot.Finished {
             Print("Shot stopped before its end")
@@ -105,7 +117,9 @@ QuaxelEngine
         int total = game.HeadlessSteps()
         // A shot runs to its end, up to ten minutes of game time.
         if shot.Active { total = (int)(600.0 / Quaxel.FixedDeltaSeconds()) }
+        StartPerfTrace(game)
         while session.Running && session.Frame < total {
+            PerfTraceFrame(game)
             if shot.Active && !shot.Running() { break }
             SampleInput(input)
             shot.Step(game, world, input, game.WindowWidth(), game.WindowHeight())
@@ -116,6 +130,7 @@ QuaxelEngine
             session.Advance()
         }
         session.Stop()
+        FinishPerfTrace(game)
     }
 
     -bool RunWindowed(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelUi& ui, QuaxelShotDirector& shot)
@@ -189,7 +204,10 @@ QuaxelEngine
         QuaxelInputState input
         // The keys as sampled this frame; a shot adds its own on top each step.
         QuaxelInputState sampled
+        bool perfKeyWas = false
+        StartPerfTrace(game)
         while QuaxelPlatform.PumpWindow(minimized) {
+            PerfTraceFrame(game)
             int width = 0
             int height = 0
             if !QuaxelPlatform.GetWindowSize(width, height) { break }
@@ -221,6 +239,7 @@ QuaxelEngine
                 }
             }
             SampleInput(sampled)
+            PerfTraceKey(game, sampled, perfKeyWas)
             int steps = stepper.Advance(now, MaxStepsPerFrame())
             for i : 0; i < steps; i++ {
                 input = sampled
@@ -272,6 +291,7 @@ QuaxelEngine
             // A scripted run ends with its script, as a capture does.
             if shot.Active && !shot.Running() { break }
         }
+        FinishPerfTrace(game)
         if recording && recorderOpened {
             Print("Recorded input steps")
             Print(recorder.Count())
@@ -284,6 +304,53 @@ QuaxelEngine
         RenderedWorld = null
         RenderedUi = null
         return success
+    }
+
+    // A performance trace from the first frame, when the game asks for one
+    // with no key to start it.
+    -StartPerfTrace(QuaxelGameInstance& game)
+    {
+        if Length(game.PerfTracePath()) == 0 || game.PerfTraceKey() > 0 { return }
+        if !QuaxelPerfRecorder.Start() { Print("A performance trace cannot be recorded here") }
+    }
+
+    // Begins a frame of the trace, or writes it once it has its frames.
+    -PerfTraceFrame(QuaxelGameInstance& game)
+    {
+        if !QuaxelPerfRecorder.IsRecording() { return }
+        int frames = game.PerfTraceFrames()
+        if frames > 0 && game.PerfTraceKey() == 0 && QuaxelPerfRecorder.Frames() >= frames {
+            WritePerfTrace(game.PerfTracePath())
+            return
+        }
+        QuaxelPerfRecorder.Frame()
+    }
+
+    // The game's key starts a recording and a second press writes it.
+    -PerfTraceKey(QuaxelGameInstance& game, QuaxelInputState& sampled, bool& keyWas)
+    {
+        int key = game.PerfTraceKey()
+        string path = game.PerfTracePath()
+        if key <= 0 || key >= sampled.Down.Len || Length(path) == 0 { return }
+        bool down = sampled.Down[key]
+        if down && !keyWas {
+            if QuaxelPerfRecorder.IsRecording() { WritePerfTrace(path) }
+            else if QuaxelPerfRecorder.Start() { Print("Recording a performance trace; press the key again to write " + path) }
+        }
+        keyWas = down
+    }
+
+    // A recording still going when the run ends is written then.
+    -FinishPerfTrace(QuaxelGameInstance& game)
+    {
+        if QuaxelPerfRecorder.IsRecording() && Length(game.PerfTracePath()) > 0 { WritePerfTrace(game.PerfTracePath()) }
+    }
+
+    -WritePerfTrace(string path)
+    {
+        int frames = QuaxelPerfRecorder.Frames()
+        if QuaxelPerfRecorder.Write(path) { Print("Wrote a performance trace of " + QuaxelUi.FormatInt(frames) + " frames to " + path) }
+        else { Print("Could not write the performance trace to " + path) }
     }
 
     -bool PumpAudio(QuaxelWorld& world, int16 [1600]& audio)
@@ -317,7 +384,10 @@ QuaxelEngine
     // Draws one frame. Public so GPU tests can render without the main loop.
     bool Render(QuaxelWorld& world, QuaxelUi& ui, int width, int height)
     {
+        // Its parts are scopes of the performance trace (QuaxelPerfRecorder);
+        // a return on failure leaves them to the next section to close.
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.CameraAndVoxelUploads)
+        QuaxelPerfRecorder.Begin("Camera")
         mat4 viewProjection = mat4.Identity()
         int cameraNode = world.ActiveCamera
         if cameraNode != 0 && world.Has(cameraNode, QuaxelComponents.Transform) {
@@ -326,29 +396,18 @@ QuaxelEngine
             world.SetCamera(cameraNode, camera)
             viewProjection = camera.ViewProjection(world.WorldPosition(cameraNode))
         }
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("Voxel volume uploads")
         int mask = QuaxelComponents.Transform | QuaxelComponents.Voxels
         for id : world.NextWith(0, mask); id != 0; id = world.NextWith(id, mask) {
             int volume = world.VolumeOf(id)
-            if world.NeedsVolumeUpload(volume) {
-                void* mapped = null
-                int handle = QuaxelRenderer.MapVolume(world.VolumeHandle(volume), world.VolumeWords(volume), mapped)
-                if handle < 0 { return false }
-                world.CopyVolume(volume, mapped)
-                QuaxelVolumeBounds bounds = world.GetVolumeBounds(volume)
-                QuaxelRenderer.UnmapVolume(handle)
-                if bounds.Occupied {
-                    ivec3 lowBrick = bounds.Low / 8
-                    ivec3 highBrick = (bounds.High + 7) / 8
-                    QuaxelRenderer.SetVolumeBounds(handle, lowBrick.X | (lowBrick.Y << 10) | (lowBrick.Z << 20), highBrick.X | (highBrick.Y << 10) | (highBrick.Z << 20))
-                }
-                while VolumeBounds.Len <= handle {
-                    QuaxelVolumeBounds unknown
-                    VolumeBounds += unknown
-                }
-                VolumeBounds[handle] = bounds
-                world.SetVolumeHandle(volume, handle)
-            }
+            if world.NeedsVolumeUpload(volume) && !UploadVolume(world, volume) { return false }
         }
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("Volume preloads")
+        if !PreloadVolumes(world) { return false }
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("UI atlas upload")
         if ui.AtlasDirty {
             void* mappedAtlas = null
             if !QuaxelRenderer.MapUiAtlas(ui.AtlasWords, mappedAtlas) { return false }
@@ -356,8 +415,11 @@ QuaxelEngine
             QuaxelRenderer.UnmapUiAtlas()
             ui.MarkAtlasUploaded()
         }
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("Effect pages")
         int pages = world.EffectPageCount()
         if pages > 0 && !QuaxelRenderer.EnsureEffectPages(pages) { return false }
+        QuaxelPerfRecorder.End()
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.VulkanFrameAcquireAndBegin)
         if !QuaxelRenderer.BeginVoxelFrame() { return false }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.EffectRecording)
@@ -436,6 +498,68 @@ QuaxelEngine
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.FinishCommandBuffer)
         return QuaxelRenderer.EndFrame()
+    }
+
+    // Copies a volume to the GPU, in its steps: the GPU buffer, the copy, the bounds.
+    -bool UploadVolume(QuaxelWorld& world, int volume)
+    {
+        QuaxelPerfRecorder.Begin(world.VolumeHandle(volume) < 0 ? "Volume upload (new)" | "Volume upload (replace)")
+        QuaxelPerfRecorder.Begin("Map new GPU buffer")
+        void* mapped = null
+        int handle = QuaxelRenderer.MapVolume(world.VolumeHandle(volume), world.VolumeWords(volume), mapped)
+        if handle < 0 { return false }
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("Copy and pack bricks")
+        world.CopyVolume(volume, mapped)
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("Occupied bounds")
+        QuaxelVolumeBounds bounds = world.GetVolumeBounds(volume)
+        QuaxelPerfRecorder.End()
+        QuaxelPerfRecorder.Begin("Unmap")
+        QuaxelRenderer.UnmapVolume(handle)
+        QuaxelPerfRecorder.End()
+        if bounds.Occupied {
+            ivec3 lowBrick = bounds.Low / 8
+            ivec3 highBrick = (bounds.High + 7) / 8
+            QuaxelRenderer.SetVolumeBounds(handle, lowBrick.X | (lowBrick.Y << 10) | (lowBrick.Z << 20), highBrick.X | (highBrick.Y << 10) | (highBrick.Z << 20))
+        }
+        while VolumeBounds.Len <= handle {
+            QuaxelVolumeBounds unknown
+            VolumeBounds += unknown
+        }
+        VolumeBounds[handle] = bounds
+        world.SetVolumeHandle(volume, handle)
+        QuaxelPerfRecorder.End()
+        return true
+    }
+
+    // Uploads volumes that asked to be preloaded and are not on the GPU yet:
+    // all of them on the first frame, which is part of loading anyway, then
+    // as many as fit PreloadBudgetMs a frame, for models loaded later. One
+    // upload always fits, so a slow one cannot stall the preloads.
+    -bool PreloadVolumes(QuaxelWorld& world)
+    {
+        int count = world.VolumeCount
+        if count == 0 { return true }
+        bool all = PreloadAll
+        PreloadAll = false
+        long frequency = 0
+        long start = 0
+        bool timed = QuaxelPlatform.GetClockFrequency(frequency) && QuaxelPlatform.ReadClock(start)
+        PreloadCursor = PreloadCursor % count
+        for checked : 0; checked < count; checked++ {
+            int volume = (PreloadCursor + checked) % count
+            if !world.WantsPreload(volume) { continue }
+            if !UploadVolume(world, volume) { return false }
+            if all { continue }
+            long now = 0
+            if !timed || !QuaxelPlatform.ReadClock(now) || (double)(now - start) * 1000.0 >= PreloadBudgetMs * (double)frequency {
+                PreloadCursor = volume + 1
+                return true
+            }
+        }
+        PreloadCursor = 0
+        return true
     }
 
     // Places the occupied cells inside the unit box, centred on 0, that a

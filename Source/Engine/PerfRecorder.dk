@@ -1,0 +1,480 @@
+// Records what each frame did, scope by scope and thread by thread, and
+// writes it as a trace in the Chrome trace event format, which
+// Tools/PerfInspector reads (as do Perfetto and chrome://tracing).
+//
+// Every QuaxelCpuProfile.Mark is also a scope here: a mark ends the section
+// before it and begins the one it names, so the engine's sections and a
+// game's own (SetCustomSections) are recorded with nothing more. The main
+// loop calls Frame at the top of each frame. On the main thread a game can
+// add scopes of its own with Begin and End, nested inside a section:
+//
+//     QuaxelPerfRecorder.Begin("Pathfinding")
+//     ...
+//     QuaxelPerfRecorder.End()
+//
+// Another thread records whole scopes with Complete, from two Now readings
+// and a label the main thread registered with Label; see the audio thread.
+// Its scopes go to a buffer of their own, shared inside ${ } only, so the
+// main thread's recording takes no lock.
+//
+// Where the renderer has GPU timestamps (Windows), the GPU is a thread of
+// the trace too: a scope per frame and under it one per pass, as
+// QuaxelRenderer.GpuSectionName names them. The volume trace nests a scope
+// per barrier batch, and the light dispatch its phases, laid end to end by
+// their shares of the shader's cycles (they overlap on the GPU). The GPU clock is lined up with
+// the CPU's at the submits (see WriteGpu), so its times are close, not exact.
+//
+// Labels are text, which static storage cannot hold, so the table lives in
+// a QuaxelPerfLabels that QuaxelEngine.Run keeps: recording works while the
+// engine runs.
+QuaxelPerfLabels
+{
+    string [] Items
+}
+
+
+// A game turns recording on with QuaxelGameInstance.PerfTracePath (and
+// PerfTraceFrames, PerfTraceKey), or from code with Start, Stop and Write.
+QuaxelPerfRecorder
+#{
+    // Threads by id, as the trace names them.
+    #int MainThread = 0
+    #int AudioThread = 1
+    // The GPU's passes, from the renderer's timestamps (Windows only).
+    #int GpuThread = 2
+
+    // ---- The main thread's recording: touched by the main thread only. ----
+    -bool Recording
+    -long Frequency
+    // Without a clock (headless) events count up a microsecond each: the
+    // trace keeps its shape, not its times.
+    -bool Clockless
+    -long Counter
+    // Per event: 0 begin, 1 end; its label (begin only); when, in clock ticks.
+    -uint8 [] Kinds
+    -int [] EventLabels
+    -long [] Ticks
+    // The engine's QuaxelPerfLabels while it runs, else null.
+    -void* LabelStore
+    // Per profile section, its label + 1, 0 until first used.
+    -int [48] SectionLabels
+    // The section open now, or -1; whether a frame is open; scopes Begin opened.
+    -int Current = -1
+    -bool FrameOpen
+    -int GameScopes
+    -int FrameCount
+    -int FrameLabel = -1
+
+    // ---- Other threads' scopes: shared, so only inside ${ }. ----
+    -bool SharedRecording
+    -int [] SharedLabels
+    -int [] SharedThreads
+    -long [] SharedStarts
+    -long [] SharedEnds
+
+    // ---- The GPU's frames, from QuaxelRenderer.StopGpuTrace. ----
+    -bool GpuTracing
+    -long [] GpuFrames
+    -double GpuTickNanos
+
+    bool IsRecording() { return Recording }
+
+    // Keeps the label table, from QuaxelEngine.Run; null when it ends.
+    UseLabels(QuaxelPerfLabels& labels) { LabelStore = &labels }
+
+    ForgetLabels()
+    {
+        Stop()
+        LabelStore = null
+        for k : 0; k < 48; k++ { SectionLabels[k] = 0 }
+        FrameLabel = -1
+    }
+
+    // Frames begun since Start.
+    int Frames() { return FrameCount }
+
+    // Starts a recording, dropping any earlier one. False while the engine
+    // is not running.
+    bool Start()
+    {
+        if LabelStore == null { return false }
+        long frequency = 0
+        Clockless = !QuaxelPlatform.GetClockFrequency(frequency)
+        Frequency = Clockless ? (long)1000000 | frequency
+        Counter = 0
+        Kinds.Clear()
+        EventLabels.Clear()
+        Ticks.Clear()
+        Current = -1
+        FrameOpen = false
+        GameScopes = 0
+        FrameCount = 0
+        FrameLabel = Label("Frame")
+        ${
+            SharedLabels.Clear()
+            SharedThreads.Clear()
+            SharedStarts.Clear()
+            SharedEnds.Clear()
+            SharedRecording = true
+        }
+        GpuFrames.Clear()
+        GpuTracing = QuaxelRenderer.StartGpuTrace()
+        Recording = true
+        QuaxelCpuProfile.UpdateEndFrameStages()
+        return true
+    }
+
+    // Ends the recording, closing whatever is open; Write saves it.
+    Stop()
+    {
+        if !Recording { return }
+        long now = MainNow()
+        while GameScopes > 0 {
+            Add(1, -1, now)
+            GameScopes--
+        }
+        if Current >= 0 { Add(1, -1, now) }
+        if FrameOpen { Add(1, -1, now) }
+        Current = -1
+        FrameOpen = false
+        Recording = false
+        ${ SharedRecording = false }
+        if GpuTracing {
+            long [] frames
+            double tickNanos = 0.0
+            if QuaxelRenderer.StopGpuTrace(frames, tickNanos) {
+                for value : frames { GpuFrames += value }
+                GpuTickNanos = tickNanos
+            }
+            GpuTracing = false
+        }
+        QuaxelCpuProfile.UpdateEndFrameStages()
+    }
+
+    // Ends one frame and begins the next; the section open goes on in it.
+    Frame()
+    {
+        if !Recording { return }
+        long now = MainNow()
+        // Game scopes left open do not cross frames.
+        while GameScopes > 0 {
+            Add(1, -1, now)
+            GameScopes--
+        }
+        if Current >= 0 { Add(1, -1, now) }
+        if FrameOpen { Add(1, -1, now) }
+        Add(0, FrameLabel, now)
+        FrameOpen = true
+        FrameCount++
+        if Current >= 0 { Add(0, SectionLabel(Current), now) }
+    }
+
+    // A profile section begins, ending the one before; from QuaxelCpuProfile.Mark.
+    Section(int section)
+    {
+        if !Recording || section < 0 || section >= 48 { return }
+        long now = MainNow()
+        while GameScopes > 0 {
+            Add(1, -1, now)
+            GameScopes--
+        }
+        if Current >= 0 { Add(1, -1, now) }
+        Current = section
+        Add(0, SectionLabel(section), now)
+    }
+
+    // A scope of the game's own on the main thread, inside the section open.
+    Begin(string label)
+    {
+        if !Recording { return }
+        Add(0, Label(label), MainNow())
+        GameScopes++
+    }
+
+    End()
+    {
+        if !Recording || GameScopes == 0 { return }
+        Add(1, -1, MainNow())
+        GameScopes--
+    }
+
+    // The clock, in ticks, for Complete. 0 when unavailable.
+    long Now()
+    {
+        long ticks = 0
+        QuaxelPlatform.ReadClock(ticks)
+        return ticks
+    }
+
+    -long MainNow()
+    {
+        if !Clockless { return Now() }
+        Counter++
+        return Counter
+    }
+
+    // A whole scope from any thread, between two Now readings, with a
+    // label from Label (registered on the main thread). Thread ids past
+    // AudioThread are the game's.
+    Complete(int thread, int label, long start, long end)
+    {
+        if label < 0 { return }
+        ${
+            if SharedRecording {
+                SharedLabels += label
+                SharedThreads += thread
+                SharedStarts += start
+                SharedEnds += end
+            }
+        }
+    }
+
+    // Writes the recording, stopping it first. False when the file cannot be written.
+    bool Write(string path)
+    {
+        Stop()
+        if LabelStore == null { return false }
+        QuaxelPerfLabels* table = (QuaxelPerfLabels*)LabelStore
+        QuaxelJsonWriter out
+        out.Pretty = false
+        out.BeginObject("")
+        out.BeginObject("otherData")
+        out.String("title", Clockless ? path + " (no clock: times are event order)" | path)
+        out.Number("budgetMs", 1000.0 / 60.0, 3)
+        out.EndObject()
+        out.BeginArray("traceEvents")
+        ThreadName(out, MainThread, "Main")
+        ThreadName(out, AudioThread, "Audio")
+        if GpuFrames.Len > 0 { ThreadName(out, GpuThread, "GPU") }
+        long origin = Ticks.Len > 0 ? Ticks[0] | (long)0
+        int [] labels
+        int [] threads
+        long [] starts
+        long [] ends
+        ${
+            for label : SharedLabels { labels += label }
+            for thread : SharedThreads { threads += thread }
+            for start : SharedStarts { starts += start }
+            for end : SharedEnds { ends += end }
+        }
+        for start : starts {
+            if origin == 0 || start < origin { origin = start }
+        }
+        for k : 0; k < Kinds.Len; k++ {
+            out.BeginObject("")
+            if Kinds[k] == (uint8)0 {
+                out.String("ph", "B")
+                out.String("name", table.Items[EventLabels[k]])
+                out.String("cat", EventLabels[k] == FrameLabel ? "frame" | "engine")
+            }
+            else { out.String("ph", "E") }
+            out.Int("pid", 1)
+            out.Int("tid", MainThread + 1)
+            out.Number("ts", Micros(Ticks[k] - origin), 1)
+            out.EndObject()
+        }
+        for k : 0; k < labels.Len; k++ {
+            out.BeginObject("")
+            out.String("ph", "X")
+            out.String("name", table.Items[labels[k]])
+            out.Int("pid", 1)
+            out.Int("tid", threads[k] + 1)
+            WriteSpan(out, Micros(starts[k] - origin), Micros(ends[k] - origin))
+            out.EndObject()
+        }
+        WriteGpu(out, origin, table)
+        out.EndArray()
+        out.EndObject()
+        file target
+        if !target.Create(path) { return false }
+        // In pieces, as the bytes are: no copy through Duck text.
+        uint8 [65536] chunk
+        int used = 0
+        for b : out.Bytes {
+            chunk[used] = b
+            used++
+            if used == 65536 {
+                target.Write(&chunk[0], used)
+                used = 0
+            }
+        }
+        if used > 0 { target.Write(&chunk[0], used) }
+        return true
+    }
+
+    -ThreadName(QuaxelJsonWriter& out, int thread, string title)
+    {
+        out.BeginObject("")
+        out.String("ph", "M")
+        out.String("name", "thread_name")
+        out.Int("pid", 1)
+        out.Int("tid", thread + 1)
+        out.BeginObject("args")
+        out.String("name", title)
+        out.EndObject()
+        out.EndObject()
+        out.BeginObject("")
+        out.String("ph", "M")
+        out.String("name", "thread_sort_index")
+        out.Int("pid", 1)
+        out.Int("tid", thread + 1)
+        out.BeginObject("args")
+        out.Int("sort_index", thread)
+        out.EndObject()
+        out.EndObject()
+    }
+
+    // The GPU's frames as scopes: a frame, and under it a scope per pass.
+    // The GPU clock is not the CPU's, so one offset lines them up: as late
+    // as any frame needs to start no earlier than its submit. The frame
+    // that started soonest after its submit (the GPU was idle) then starts
+    // at its submit exactly, and the others keep their spacing.
+    -WriteGpu(QuaxelJsonWriter& out, long origin, QuaxelPerfLabels* table)
+    {
+        long n = GpuFrames.Len
+        if n < 4 { return }
+        long gpuOrigin = GpuFrames[2]
+        double offset = 0.0
+        bool any = false
+        long at = 0
+        while GpuFrameFits(at) {
+            int count = (int)GpuFrames[at + 1]
+            if count >= 2 {
+                double lead = Micros(GpuFrames[at] - origin) - GpuMicros(GpuFrames[at + 2] - gpuOrigin)
+                if !any || lead > offset { offset = lead }
+                any = true
+            }
+            at = NextGpuFrame(at)
+        }
+        if !any { return }
+        int frameLabel = Label("GPU frame")
+        int phaseSection = QuaxelRenderer.GpuPhaseSection()
+        at = 0
+        while GpuFrameFits(at) {
+            int count = (int)GpuFrames[at + 1]
+            if count >= 2 {
+                long ticks = at + 2
+                long sections = ticks + (long)count
+                long phases = sections + (long)count
+                double first = GpuMicros(GpuFrames[ticks] - gpuOrigin) + offset
+                double last = GpuMicros(GpuFrames[ticks + (long)count - 1] - gpuOrigin) + offset
+                GpuScope(out, table.Items[frameLabel], first, last - first)
+                // Parts (sub-marks) come before the mark that ends their
+                // section, which then spans from the first part's start.
+                int partsFrom = -1
+                int part = 0
+                for i : 1; i < count; i++ {
+                    double start = GpuMicros(GpuFrames[ticks + (long)i - 1] - gpuOrigin) + offset
+                    double end = GpuMicros(GpuFrames[ticks + (long)i] - gpuOrigin) + offset
+                    int section = (int)GpuFrames[sections + (long)i]
+                    if section >= 16 {
+                        if partsFrom < 0 { partsFrom = i - 1 }
+                        part++
+                        GpuScope(out, PartLabel(section & 15, part, section >> 4), start, end - start)
+                        continue
+                    }
+                    if partsFrom >= 0 { start = GpuMicros(GpuFrames[ticks + (long)partsFrom] - gpuOrigin) + offset }
+                    partsFrom = -1
+                    part = 0
+                    GpuScope(out, (string)QuaxelRenderer.GpuSectionName(section), start, end - start)
+                    if section == phaseSection { WritePhases(out, phases, start, end) }
+                }
+            }
+            at = NextGpuFrame(at)
+        }
+    }
+
+    // Whether a whole frame of GpuFrames starts at index at.
+    -bool GpuFrameFits(long at)
+    {
+        long n = GpuFrames.Len
+        if at + 2 > n { return false }
+        long count = GpuFrames[at + 1]
+        long phasesAt = at + 2 + 2 * count
+        return count >= 0 && phasesAt < n && phasesAt + 1 + GpuFrames[phasesAt] <= n
+    }
+
+    -long NextGpuFrame(long at)
+    {
+        long phasesAt = at + 2 + 2 * GpuFrames[at + 1]
+        return phasesAt + 1 + GpuFrames[phasesAt]
+    }
+
+    // Splits a section by its phases' shares of the shader cycles, in order.
+    -WritePhases(QuaxelJsonWriter& out, long phases, double start, double end)
+    {
+        int count = (int)GpuFrames[phases]
+        double total = 0.0
+        for p : 0; p < count; p++ { total += (double)GpuFrames[phases + 1 + (long)p] }
+        if total <= 0.0 { return }
+        double at = start
+        for p : 0; p < count; p++ {
+            double length = (end - start) * (double)GpuFrames[phases + 1 + (long)p] / total
+            if length > 0.0 { GpuScope(out, (string)QuaxelRenderer.GpuPhaseName(p), at, length) }
+            at += length
+        }
+    }
+
+    // A part of a section: the volume trace's are barrier batches.
+    -string PartLabel(int section, int part, int detail)
+    {
+        string number = QuaxelUi.FormatInt(part)
+        if section == 2 { return "Batch " + number + ": " + QuaxelUi.FormatInt(detail) + (detail == 1 ? " volume" | " volumes") }
+        return (string)QuaxelRenderer.GpuSectionName(section) + " part " + number
+    }
+
+    -GpuScope(QuaxelJsonWriter& out, string label, double start, double duration)
+    {
+        // A pass that had nothing to do would only sit on the next one's start.
+        if duration < 0.05 { return }
+        out.BeginObject("")
+        out.String("ph", "X")
+        out.String("name", label)
+        out.String("cat", "gpu")
+        out.Int("pid", 1)
+        out.Int("tid", GpuThread + 1)
+        WriteSpan(out, start, start + Math.Max(0.0, duration))
+        out.EndObject()
+    }
+
+    // Rounds both ends to the tenth of a microsecond written, so a scope
+    // that ends where the next starts never seems to overlap it.
+    -WriteSpan(QuaxelJsonWriter& out, double start, double end)
+    {
+        double first = Math.Floor(start * 10.0 + 0.5) / 10.0
+        double last = Math.Floor(end * 10.0 + 0.5) / 10.0
+        out.Number("ts", first, 1)
+        out.Number("dur", Math.Max(0.0, last - first), 1)
+    }
+
+    -double GpuMicros(long ticks) { return (double)ticks * GpuTickNanos / 1000.0 }
+
+    -double Micros(long ticks) { return (double)ticks * 1000000.0 / (double)Math.Max((long)1, Frequency) }
+
+    -Add(int kind, int label, long ticks)
+    {
+        Kinds += (uint8)kind
+        EventLabels += label
+        Ticks += ticks
+    }
+
+    // A label's id, for Complete; -1 while the engine is not running.
+    // Main thread only. Ids last as long as the run.
+    int Label(string label)
+    {
+        if LabelStore == null { return -1 }
+        QuaxelPerfLabels* table = (QuaxelPerfLabels*)LabelStore
+        // A few dozen at most: the sections and the game's scopes.
+        for k : 0; k < table.Items.Len; k++ {
+            if table.Items[k] == label { return k }
+        }
+        table.Items += label
+        return (int)table.Items.Len - 1
+    }
+
+    -int SectionLabel(int section)
+    {
+        if SectionLabels[section] == 0 { SectionLabels[section] = Label(QuaxelCpuProfile.SectionLabel(section)) + 1 }
+        return SectionLabels[section] - 1
+    }
+}

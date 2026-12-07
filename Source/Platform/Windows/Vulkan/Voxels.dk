@@ -283,6 +283,7 @@ QuaxelVulkan
 
     -ReleaseCompute()
     {
+        ReleaseLightProfile()
         ReleaseEffects()
         VkStorage scene = SceneStorage
         ReleaseStorage(scene)
@@ -540,6 +541,7 @@ QuaxelVulkan
     {
         if TraceBatchCount == 0 { return }
         MemoryBarrier(0x800, 0x40, 0x800, 0x60)
+        if TraceOpen { SubMark(2, TraceBatchCount) }
         TraceBatchCount = 0
     }
 
@@ -703,6 +705,7 @@ QuaxelVulkan
         MarkTraceStart()
         FlushTraceBatch()
         GpuMark(2)
+        TraceOpen = false
         memcpy(&Scene.Words[0], lighting, 64)
         // Unused array entries must still name a valid buffer.
         VkDescriptorBufferInfo [256] infos
@@ -718,8 +721,11 @@ QuaxelVulkan
         BuildPointCasterLists()
         UpdateShadowWedges()
         UpdateSunChunks(worldFromClip, lighting)
+        bool profile = LightProfiling()
+        if profile { ClearLightProfile() }
         Vk.CmdUpdateBuffer(Command, SceneStorage.Buffer, 0, (long)Scene.Words.Len * 4, &Scene.Words[0])
-        MemoryBarrier(0x1000, 0x1000, 0x800, 0x20) // transfer write -> compute read
+        // transfer write -> compute read, and write for the profile's counts
+        MemoryBarrier(0x1000, 0x1000, 0x800, profile ? 0x60 | 0x20)
         VkLightParams params
         memcpy(&params.Matrix[0], worldFromClip, 64)
         params.Width = Extent.width
@@ -743,10 +749,15 @@ QuaxelVulkan
             params.Gi = 1
             GpuMark(6)
         }
-        Vk.CmdBindPipeline(Command, 1, LightPipeline)
+        if profile {
+            BindLightProfile()
+        } else {
+            Vk.CmdBindPipeline(Command, 1, LightPipeline)
+        }
         Vk.CmdPushConstants(Command, LightLayout, 32, 0, 92, &params)
         Vk.CmdDispatch(Command, (Extent.width + 7) / 8, (Extent.height + 7) / 8, 1)
         GpuMark(7)
+        if profile { EndLightProfile() }
         MemoryBarrier(0x800, 0x40, 0x800, 0x60) // UI blends over the lit frame
         LightCount = 0
         CasterCount = 0

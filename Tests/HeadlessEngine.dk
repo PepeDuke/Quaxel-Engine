@@ -311,3 +311,74 @@ QuaxelSocketTestGame : QuaxelGameInstance
         ItemXAfterStep = position.X
     }
 }
+
+// Records a performance trace of its run, with a scope of its own each step.
+QuaxelPerfTraceTestGame : QuaxelGameInstance
+{
+    int HeadlessSteps() { return 4 }
+
+    string PerfTracePath() { return "perf-trace-test.json" }
+
+    FixedStep(QuaxelWorld& world, QuaxelInputState& input, float deltaSeconds)
+    {
+        QuaxelPerfRecorder.Begin("Test scope")
+        QuaxelPerfRecorder.End()
+    }
+}
+T{
+    HeadlessRunWritesAPerformanceTrace()
+    {
+        QuaxelPerfTraceTestGame game()
+        T.IsTrue(QuaxelEngine.Run(game))
+        T.IsFalse(QuaxelPerfRecorder.IsRecording())
+        file written
+        T.IsTrue(written.Open("perf-trace-test.json"))
+        QuaxelJson json
+        T.IsTrue(json.ParseText(written.ReadText()))
+        written.Close()
+        int frames = 0
+        int scopes = 0
+        int depth = 0
+        bool balanced = true
+        for e : json.First(json.Find(0, "traceEvents")); e >= 0; e = json.Next(e) {
+            string ph = (string)json.Text(e, "ph")
+            if ph == "B" {
+                depth++
+                if (string)json.Text(e, "name") == "Frame" { frames++ }
+                if (string)json.Text(e, "name") == "Test scope" { scopes++ }
+            }
+            if ph == "E" { depth-- }
+            if depth < 0 { balanced = false }
+        }
+        T.AreEqual(frames, 4)
+        T.AreEqual(scopes, 4)
+        T.IsTrue(balanced && depth == 0)
+        // Every step's sections are scopes too.
+        T.IsTrue(json.Count(json.Find(0, "traceEvents")) > 4 * 6)
+    }
+}
+
+QuaxelVolumePreloadTests
+{
+}
+T{
+    AnimationFramesAskToBePreloadedUntilUploaded()
+    {
+        QuaxelWorld world()
+        int animation = world.CreateAnimation()
+        int frame = world.CreateVolume(2, 2, 2)
+        int plain = world.CreateVolume(2, 2, 2)
+        T.IsTrue(world.AddAnimationClip(animation, "idle", true))
+        T.IsTrue(world.AddAnimationFrame(animation, frame, 100))
+        T.IsTrue(world.WantsPreload(frame))
+        T.IsFalse(world.WantsPreload(plain))
+        world.PreloadVolume(plain)
+        T.IsTrue(world.WantsPreload(plain))
+        // Once on the GPU there is nothing left to preload.
+        world.SetVolumeHandle(frame, 0)
+        T.IsFalse(world.WantsPreload(frame))
+        // A held volume waits, as a node's would.
+        world.HoldVolume(plain, true)
+        T.IsFalse(world.WantsPreload(plain))
+    }
+}

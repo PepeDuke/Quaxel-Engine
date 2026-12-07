@@ -4,10 +4,10 @@ $ErrorActionPreference = 'Stop'
 $compiler = Join-Path $Sdk 'Bin/glslc.exe'
 
 # Returns the Duck lines of one method that creates a shader module.
-function Compile([string]$source, [string]$method) {
+function Compile([string]$source, [string]$method, [string[]]$defines = @()) {
     $tempFile = [IO.Path]::GetTempFileName()
     try {
-        & $compiler -O $source -o $tempFile
+        & $compiler -O @defines $source -o $tempFile
         if ($LASTEXITCODE) { throw "Failed to compile $source" }
         $bytes = [IO.File]::ReadAllBytes($tempFile)
         $words = for ($i = 0; $i -lt $bytes.Length; $i += 4) { [BitConverter]::ToUInt32($bytes, $i) }
@@ -32,6 +32,8 @@ foreach ($shader in 'Mesh', 'Voxel', 'VoxelLight', 'VoxelShadow', 'SunShadow', '
         $method = if ($stage -eq 'vert') { 'Vertex' } elseif ($stage -eq 'frag') { 'Fragment' } else { 'Compute' }
         $output += Compile (Join-Path $PSScriptRoot "$shader.$stage") $method
     }
+    # The light pass again with phase timers, for performance traces.
+    if ($shader -eq 'VoxelLight') { $output += Compile (Join-Path $PSScriptRoot 'VoxelLight.comp') 'ComputeProfiled' @('-DPROFILE') }
     $output += '}'
     $output | Set-Content (Join-Path $PSScriptRoot "../Source/Platform/Windows/Vulkan/${shader}Shaders.dk")
 }

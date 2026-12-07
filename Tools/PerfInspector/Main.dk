@@ -7,6 +7,7 @@
 //     PerfInspector.exe --write-sample Samples/demo.json
 //     PerfInspector.exe trace.json --summary
 //     PerfInspector.exe trace.json --frame 60 --mouse 300,150 --capture Renders/frame60.png
+//     PerfInspector.exe --perf-trace self.json --perf-frames 300
 //
 // Hovering explains a scope, a frame bar, a thread or a mark. The wheel
 // zooms the timeline and dragging pans it; a click or drag on the frame
@@ -35,7 +36,7 @@ Main(string [] args)
             inspector.Capture.HiddenWindow = false
             continue
         }
-        bool valued = option == "--write-sample" || option == "--frame" || option == "--highlight" || option == "--capture" || option == "--res" || option == "--mouse"
+        bool valued = option == "--write-sample" || option == "--frame" || option == "--highlight" || option == "--capture" || option == "--res" || option == "--mouse" || option == "--perf-trace" || option == "--perf-frames"
         if !valued {
             if Length(option) > 1 && (int)CodeUnitAt(option, 0) == 45 {
                 Print("Unknown option " + option + "; --help lists them")
@@ -72,6 +73,15 @@ Main(string [] args)
             frame = (int)number
         }
         if option == "--highlight" { highlight = value }
+        if option == "--perf-trace" { inspector.TracePath = value }
+        if option == "--perf-frames" {
+            if !QuaxelShot.ParseFloat(value, number) || number < 1.0 {
+                Print("--perf-frames needs a frame count")
+                QuaxelProcess.Exit(2)
+                return
+            }
+            inspector.TraceFrames = (int)number
+        }
         if option == "--capture" {
             inspector.Capture.Enabled = true
             inspector.Capture.VideoPath = value
@@ -145,6 +155,8 @@ Usage()
     Print("  --frame N               start on frame N (default: the worst)")
     Print("  --highlight SCOPE       highlight every scope with this name")
     Print("  --write-sample FILE     write the demo trace to a file and quit")
+    Print("  --perf-trace FILE       record this run's own performance trace (see QuaxelPerfRecorder)")
+    Print("  --perf-frames N         ...of N frames, then keep running; default: until it closes")
     Print("Capture a still:")
     Print("  --capture FILE.png      render the view offline to a picture")
     Print("  --res WIDTHxHEIGHT      its size (default 1920x1080)")

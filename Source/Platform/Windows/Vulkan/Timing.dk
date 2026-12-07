@@ -1,23 +1,42 @@
-// GPU timestamps for the benchmark. Each frame slot owns MaxGpuMarks
+// GPU timestamps for the benchmark and for performance traces (see
+// QuaxelPerfRecorder), which share the pool. Each frame slot owns MaxGpuMarks
 // queries of the pool. Mark 0 is written at the top of the frame; every later mark closes the section named by its id, which covers
 // the GPU time since the previous mark. Sections that a frame skips get no
 // mark, so their time falls into the next section that is marked.
+//
+// While a trace runs, a frame also gets sub-marks: section ids of 16 and up
+// close a part of section id & 15 (SubMark). The volume trace marks each
+// barrier batch this way, with its volume count in id >> 4. Totals roll the
+// parts up into their section. The light dispatch is one dispatch, so its
+// phases come from shader clocks instead (see LightProfile).
 QuaxelVulkan
 #{
     #int GpuSectionCount = 10
     #int GpuSectionLighting = 4 // first of the sections MeanLightingMs sums
-    #int MaxGpuMarks = 16
+    #int MaxGpuMarks = 64
+    // Marks kept free for the sections, so sub-marks never crowd them out.
+    #int ReservedGpuMarks = 12
     -int TimestampBits
     -float TimestampPeriod
     -long TimingPool
     -bool [2] TimingPending
     -bool TraceMarked
+    -bool TraceOpen // Between the volume trace's start and its end mark.
     -int MarkCount // Marks written so far in the frame being recorded.
     -int [2] SlotMarks // Marks the slot's last submitted frame wrote.
-    -int [32] MarkSections // MaxGpuMarks per frame slot.
+    -int [128] MarkSections // MaxGpuMarks per frame slot.
     -double [10] SectionTotals
     -int TimedFrames
     -double [] GpuTimes
+    // Who uses the pool: the benchmark's averages, a trace's frames, or both.
+    -bool BenchmarkTiming
+    -bool Tracing
+    // Per slot, the CPU clock just before its frame was submitted.
+    -long [2] SubmitClock
+    // Per frame traced: its submit clock, its mark count, the marks' GPU
+    // ticks, the section each mark closes (the first closes none), then the
+    // light dispatch's phase count and each phase's shader clock cycles.
+    -long [] TraceData
 
     name GpuSectionName(int section)
     {
@@ -63,6 +82,8 @@ QuaxelVulkan
     -BeginGpuMarks()
     {
         TraceMarked = false
+        TraceOpen = false
+        SlotProfiled[FrameSlot] = false
         MarkCount = 0
         if TimingPool == 0 { return }
         Vk.CmdResetQueryPool(Command, TimingPool, FrameSlot * MaxGpuMarks, MaxGpuMarks)
@@ -86,21 +107,87 @@ QuaxelVulkan
         if TraceMarked { return }
         TraceMarked = true
         GpuMark(1)
+        TraceOpen = true
+    }
+
+    // Closes a part of a section, while a trace runs and marks are to spare.
+    // Detail is what the trace labels the part with.
+    -SubMark(int section, int detail)
+    {
+        if !Tracing || MarkCount >= MaxGpuMarks - ReservedGpuMarks { return }
+        GpuMark(section + 16 * Math.Max(detail, 1))
     }
 
     bool StartGpuTiming()
     {
-        if Device == 0 || FrameOpen || TimingPool != 0 || TimestampBits == 0 { return false }
+        if BenchmarkTiming || !OpenTimingPool() { return false }
+        for s : 0; s < GpuSectionCount; s++ { SectionTotals[s] = 0.0 }
+        TimedFrames = 0
+        GpuTimes.Clear()
+        BenchmarkTiming = true
+        return true
+    }
+
+    // Keeps each frame's GPU marks from now on, for a performance trace.
+    bool StartGpuTrace()
+    {
+        if Tracing { return true }
+        if !OpenTimingPool() { return false }
+        TraceData.Clear()
+        Tracing = true
+        // Without the shader clock the light dispatch stays one scope.
+        CreateLightProfile()
+        return true
+    }
+
+    // Ends a trace, waiting for the frames in flight, and gives its frames
+    // as TraceData lays them out, with the nanoseconds a GPU tick takes.
+    bool StopGpuTrace(long []& frames, double& tickNanos)
+    {
+        if !Tracing { return false }
+        if !FrameOpen && WaitAllFrames() {
+            for k : 1; k <= FramesInFlight; k++ {
+                int slot = (FrameSlot + k) % FramesInFlight
+                if TimingPending[slot] { CollectGpuTime(slot) }
+            }
+        }
+        for value : TraceData { frames += value }
+        tickNanos = (double)TimestampPeriod
+        TraceData.Clear()
+        Tracing = false
+        CloseTimingPool()
+        if !FrameOpen && WaitAllFrames() { ReleaseLightProfile() }
+        return true
+    }
+
+    -bool OpenTimingPool()
+    {
+        if TimingPool != 0 { return true }
+        if Device == 0 || FrameOpen || TimestampBits == 0 { return false }
         VkTimestampProperties properties
         Vk.GetPhysicalDeviceProperties(Physical, &properties)
         TimestampPeriod = properties.timestampPeriod
         VkQueryPoolCreateInfo info
         info.queryCount = MaxGpuMarks * FramesInFlight
-        for s : 0; s < GpuSectionCount; s++ { SectionTotals[s] = 0.0 }
-        TimedFrames = 0
         MarkCount = 0
-        GpuTimes.Clear()
         return Vk.CreateQueryPool(Device, &info, null, &TimingPool) == 0
+    }
+
+    // Once neither the benchmark nor a trace uses it.
+    -CloseTimingPool()
+    {
+        if BenchmarkTiming || Tracing || TimingPool == 0 { return }
+        Vk.DestroyQueryPool(Device, TimingPool, null)
+        TimingPool = 0
+        MarkCount = 0
+    }
+
+    // Just before a frame is submitted, so its GPU work starts after this.
+    -NoteSubmit()
+    {
+        long now = 0
+        QuaxelPlatformBackend.ReadClock(now)
+        SubmitClock[FrameSlot] = now
     }
 
     // Called once the slot's fence has signaled. Slots are collected in the
@@ -110,14 +197,23 @@ QuaxelVulkan
         TimingPending[slot] = false
         int count = SlotMarks[slot]
         if count < 2 { return true }
-        long [16] ticks
+        long [64] ticks
         int first = slot * MaxGpuMarks
         if Vk.GetQueryPoolResults(Device, TimingPool, first, count, 128, &ticks[0], 8, 1) != 0 { return false }
-        for i : 1; i < count; i++ {
-            SectionTotals[MarkSections[first + i]] += TimestampMs(ticks[i] - ticks[i - 1])
+        if BenchmarkTiming {
+            for i : 1; i < count; i++ {
+                SectionTotals[MarkSections[first + i] & 15] += TimestampMs(ticks[i] - ticks[i - 1])
+            }
+            GpuTimes += TimestampMs(ticks[count - 1] - ticks[0])
+            TimedFrames++
         }
-        GpuTimes += TimestampMs(ticks[count - 1] - ticks[0])
-        TimedFrames++
+        if Tracing {
+            TraceData += SubmitClock[slot]
+            TraceData += (long)count
+            for i : 0; i < count; i++ { TraceData += TimestampBits < 64 ? ticks[i] & (((long)1 << TimestampBits) - 1) | ticks[i] }
+            for i : 0; i < count; i++ { TraceData += (long)MarkSections[first + i] }
+            AppendLightProfile(slot)
+        }
         return true
     }
 
@@ -129,7 +225,7 @@ QuaxelVulkan
 
     bool FinishGpuTiming(double []& samples)
     {
-        if TimingPool == 0 || FrameOpen { return false }
+        if !BenchmarkTiming || FrameOpen { return false }
         if !WaitAllFrames() { return false }
         // The current slot holds the newest frame, so the other one goes first.
         for k : 1; k <= FramesInFlight; k++ {
@@ -137,9 +233,165 @@ QuaxelVulkan
             if TimingPending[slot] && !CollectGpuTime(slot) { return false }
         }
         for ms : GpuTimes { samples += ms }
-        Vk.DestroyQueryPool(Device, TimingPool, null)
-        TimingPool = 0
-        MarkCount = 0
+        BenchmarkTiming = false
+        CloseTimingPool()
         return true
+    }
+
+    // ---- The light dispatch's phases, from Shaders/VoxelLight.comp built
+    // with PROFILE. Each frame slot has a buffer of LightProfileCopies copies
+    // of a 64-bit cycle count per phase, cleared before the dispatch and read
+    // once the slot's fence signals. The counts are summed over a sample of
+    // the pixels, so they give each phase's share of the dispatch, not its
+    // own start and end. ----
+    #int LightPhases = 5
+    #int LightProfileCopies = 32 // PROFILE_COPIES in the shader
+    -long LightProfilePipeline
+    -long LightProfileLayout
+    -VkStorage LightProfile0
+    -VkStorage LightProfile1
+    -void* LightProfileMapped0
+    -void* LightProfileMapped1
+    -bool [2] SlotProfiled // The slot's frame filled its profile buffer.
+
+    name GpuPhaseName(int phase)
+    {
+        Switch (phase)
+        {
+            case 0:
+                return "G-buffer read"
+            case 1:
+                return "Sun shadow"
+            case 2:
+                return "GI gather"
+            case 3:
+                return "Point lights"
+            default:
+                return "Shade and write"
+        }
+    }
+
+    // The section the phases split.
+    int GpuPhaseSection() { return 7 }
+
+    -bool LightProfiling() { return Tracing && LightProfilePipeline != 0 }
+
+    -long LightProfileBytes() { return (long)LightProfileCopies * LightPhases * 8 }
+
+    -long LightProfileBuffer(int slot) { return slot == 0 ? LightProfile0.Buffer | LightProfile1.Buffer }
+
+    -long LightProfileDescriptor(int slot) { return slot == 0 ? LightProfile0.Descriptor | LightProfile1.Descriptor }
+
+    -bool CreateLightProfile()
+    {
+        if LightProfilePipeline != 0 { return true }
+        if !ShaderClock || LightLayout == 0 || FrameOpen { return false }
+        long bytes = LightProfileBytes()
+        VkStorage first
+        VkStorage second
+        void* mappedFirst = null
+        void* mappedSecond = null
+        bool ok = CreateStorage(bytes, 2, 6, first) && Vk.MapMemory(Device, first.Memory, 0, bytes, 0, &mappedFirst) == 0
+        ok = ok && CreateStorage(bytes, 2, 6, second) && Vk.MapMemory(Device, second.Memory, 0, bytes, 0, &mappedSecond) == 0
+        LightProfile0 = first
+        LightProfile1 = second
+        LightProfileMapped0 = mappedFirst
+        LightProfileMapped1 = mappedSecond
+        if ok {
+            long [5] sets = {StorageLayout, StorageLayout, CasterLayout, StorageLayout, StorageLayout}
+            VkPushConstantRange params
+            params.stageFlags = 32
+            params.vkSize = 92
+            VkPipelineLayoutCreateInfo layout
+            layout.setLayoutCount = 5
+            layout.pSetLayouts = &sets[0]
+            layout.pushConstantRangeCount = 1
+            layout.pPushConstantRanges = &params
+            long created = 0
+            ok = Vk.CreatePipelineLayout(Device, &layout, null, &created) == 0
+            LightProfileLayout = created
+        }
+        long shader = ok ? VoxelLightShaders.ComputeProfiled(Device) | 0
+        if shader != 0 {
+            VkComputePipelineCreateInfo info
+            info.vkStage.vkStage = 32
+            info.vkStage.vkModule = shader
+            info.vkStage.pName = "main"
+            info.vkLayout = LightProfileLayout
+            long pipeline = 0
+            ok = Vk.CreateComputePipelines(Device, 0, 1, &info, null, &pipeline) == 0
+            LightProfilePipeline = ok ? pipeline | 0
+            Vk.DestroyShaderModule(Device, shader, null)
+        }
+        if LightProfilePipeline == 0 {
+            ReleaseLightProfile()
+            return false
+        }
+        return true
+    }
+
+    // Call with no frame on the GPU.
+    -ReleaseLightProfile()
+    {
+        if Device == 0 { return }
+        if LightProfilePipeline != 0 { Vk.DestroyPipeline(Device, LightProfilePipeline, null) }
+        if LightProfileLayout != 0 { Vk.DestroyPipelineLayout(Device, LightProfileLayout, null) }
+        LightProfilePipeline = 0
+        LightProfileLayout = 0
+        // Freeing the memory also unmaps it.
+        VkStorage first = LightProfile0
+        if first.Buffer != 0 { ReleaseStorage(first) }
+        VkStorage second = LightProfile1
+        if second.Buffer != 0 { ReleaseStorage(second) }
+        VkStorage none
+        LightProfile0 = none
+        LightProfile1 = none
+        LightProfileMapped0 = null
+        LightProfileMapped1 = null
+        for slot : 0; slot < FramesInFlight; slot++ { SlotProfiled[slot] = false }
+    }
+
+    // Before the light dispatch's scene upload: zeroes this frame's counts.
+    -ClearLightProfile()
+    {
+        Vk.CmdFillBuffer(Command, LightProfileBuffer(FrameSlot), 0, LightProfileBytes(), 0)
+    }
+
+    // Binds the timed light pass and its buffer; the push constants and
+    // sets 0 to 3 carry over, as both layouts agree on them.
+    -BindLightProfile()
+    {
+        Vk.CmdBindPipeline(Command, 1, LightProfilePipeline)
+        long set = LightProfileDescriptor(FrameSlot)
+        Vk.CmdBindDescriptorSets(Command, 1, LightProfileLayout, 4, 1, &set, 0, null)
+    }
+
+    // After the light dispatch: makes the counts visible to the host.
+    -EndLightProfile()
+    {
+        MemoryBarrier(0x800, 0x4000, 0x40, 0x2000) // compute write -> host read
+        SlotProfiled[FrameSlot] = true
+    }
+
+    // Adds the slot's phase count and cycle counts to TraceData.
+    -AppendLightProfile(int slot)
+    {
+        void* mapped = slot == 0 ? LightProfileMapped0 | LightProfileMapped1
+        if !SlotProfiled[slot] || mapped == null {
+            TraceData += (long)0
+            return
+        }
+        SlotProfiled[slot] = false
+        uint [320] words // LightProfileCopies * LightPhases * 2
+        memcpy(&words[0], mapped, LightProfileBytes())
+        TraceData += (long)LightPhases
+        for p : 0; p < LightPhases; p++ {
+            long cycles = 0
+            for copy : 0; copy < LightProfileCopies; copy++ {
+                int at = 2 * (copy * LightPhases + p)
+                cycles += (long)words[at] | ((long)words[at + 1] << 32)
+            }
+            TraceData += cycles
+        }
     }
 }

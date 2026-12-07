@@ -13,6 +13,9 @@ PerfInspector : QuaxelGameInstance
     // Where the pointer is for a capture, in UI pixels; -1 for the real one.
     int ForcedX = -1
     int ForcedY = -1
+    // --perf-trace: record this run's own performance trace, as any game can.
+    string TracePath = ""
+    int TraceFrames
 
     // The view: the time at the left edge and pixels per millisecond.
     -double ViewStart
@@ -110,6 +113,10 @@ PerfInspector : QuaxelGameInstance
     int WindowWidth() { return 1600 }
 
     int WindowHeight() { return 900 }
+
+    string PerfTracePath() { return TracePath }
+
+    int PerfTraceFrames() { return TraceFrames }
 
     bool Prepare(QuaxelWorld& world)
     {

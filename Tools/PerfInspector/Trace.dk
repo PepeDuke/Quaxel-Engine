@@ -256,7 +256,9 @@ QuaxelPerfTrace
             double start = Scopes[k].Start
             while stack.Len > 0 {
                 int top = stack[(int)stack.Len - 1]
-                if Scopes[top].Start + Scopes[top].Duration > start + 0.0000001 { break }
+                // Times come rounded to 0.1 us, so a scope must overlap
+                // its parent by more than half that to nest in it.
+                if Scopes[top].Start + Scopes[top].Duration > start + 0.00006 { break }
                 stack--
             }
             Scopes[k].Depth = (int)stack.Len

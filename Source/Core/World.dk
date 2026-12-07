@@ -172,6 +172,8 @@ QuaxelWorld
     -int [] VolumeHandles
     -bool [] VolumeDirty
     -bool [] VolumeHeld
+    // Volumes to reach the GPU before a node shows them; see PreloadVolume.
+    -bool [] VolumePreload
     -int [] MeshVolumes
     -QuaxelVoxelAnimation [] Animations
     -QuaxelAnimationCall [] AnimationCalls
@@ -395,6 +397,7 @@ QuaxelWorld
         VolumeHandles += -1
         VolumeDirty += true
         VolumeHeld += false
+        VolumePreload += false
         return index
     }
 
@@ -406,6 +409,20 @@ QuaxelWorld
         if index < 0 || index >= Volumes.Len { return }
         VolumeHeld[index] = held
     }
+
+    // Asks for a volume to reach the GPU before any node shows it, so showing
+    // it later costs nothing. The renderer uploads every such volume on its
+    // first frame and, after that, a few each frame. Animation frames ask
+    // this themselves: otherwise each frame would upload the first time it
+    // plays, in the middle of the game.
+    PreloadVolume(int index)
+    {
+        if index < 0 || index >= Volumes.Len { return }
+        VolumePreload[index] = true
+    }
+
+    // A volume asked for with PreloadVolume that has never reached the GPU.
+    bool WantsPreload(int index) { return VolumePreload[index] && VolumeHandles[index] < 0 && NeedsVolumeUpload(index) }
 
     // Empties a volume so its slot can be reused. Volumes are never released.
     bool ResetVolume(int index)
@@ -503,7 +520,9 @@ QuaxelWorld
     bool AddAnimationFrame(int animation, int volume, int milliseconds)
     {
         if animation < 0 || animation >= Animations.Len || volume < 0 || volume >= Volumes.Len { return false }
-        return Animations[animation].AddFrame(volume, milliseconds)
+        if !Animations[animation].AddFrame(volume, milliseconds) { return false }
+        PreloadVolume(volume)
+        return true
     }
 
     // Shows the first frame of the first clip, without playing it.
@@ -859,6 +878,7 @@ QuaxelWorld
         VolumeHandles.Clear()
         VolumeDirty.Clear()
         VolumeHeld.Clear()
+        VolumePreload.Clear()
         Animations.Clear()
         Effects.Clear()
         EffectPages = 0
@@ -1259,6 +1279,18 @@ QuaxelGameInstance
     // True while the game runs a benchmark. It must keep drawing, so a
     // minimized window is restored instead of pausing the game.
     bool IsBenchmarkEnabled() { return false }
+
+    // A file to record a performance trace of the run to, scope by scope and
+    // thread by thread (see QuaxelPerfRecorder; Tools/PerfInspector shows
+    // it), or "" for none. With no PerfTraceKey, recording starts with the
+    // first frame and the file is written after PerfTraceFrames frames, or
+    // when the run ends for 0. With a key (a virtual key code, such as 120
+    // for F9) the key starts the recording and a second press writes it.
+    string PerfTracePath() { return "" }
+
+    int PerfTraceFrames() { return 0 }
+
+    int PerfTraceKey() { return 0 }
 
     // Steps to simulate when no window is available, as there is nothing to close.
     int HeadlessSteps() { return 3 }

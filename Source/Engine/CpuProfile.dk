@@ -101,10 +101,25 @@ QuaxelCpuProfile
         Current = section >= 0 && section < SectionCount() ? section | Gameplay
         Valid = QuaxelPlatform.ReadClock(LastWall) && QuaxelRenderer.ReadThreadCycles(LastCycles)
         Active = Valid
-        if Active { QuaxelRenderer.SetEndFrameTimingHandler(MarkEndFrameStage) }
+        UpdateEndFrameStages()
     }
 
+    // Starts a section, ending the one before; QuaxelPerfRecorder records it too.
     Mark(int section)
+    {
+        QuaxelPerfRecorder.Section(section)
+        Charge(section)
+    }
+
+    // The renderer reports its end-of-frame stages (submit, present, the
+    // pacing fence) while either this profile or the recorder runs.
+    UpdateEndFrameStages()
+    {
+        if Active || QuaxelPerfRecorder.IsRecording() { QuaxelRenderer.SetEndFrameTimingHandler(MarkEndFrameStage) }
+        else { QuaxelRenderer.SetEndFrameTimingHandler(null) }
+    }
+
+    -Charge(int section)
     {
         if !Active || section < 0 || section >= SectionCount() { return }
         long now = 0
@@ -125,9 +140,9 @@ QuaxelCpuProfile
 
     Stop()
     {
-        QuaxelRenderer.SetEndFrameTimingHandler(null)
-        Mark(Current)
+        Charge(Current)
         Active = false
+        UpdateEndFrameStages()
     }
 
     Report(int frames, long frequency, long threadTicks)

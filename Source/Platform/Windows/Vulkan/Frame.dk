@@ -104,6 +104,7 @@ QuaxelVulkan
         submit.pSignalSemaphores = &Images.Finished[FrameImage]
         if CpuTiming.Stage != null { CpuTiming.Stage(0) }
         if Vk.ResetFences(Device, 1, &FrameFence) != 0 { return false }
+        NoteSubmit()
         if Vk.QueueSubmit(GraphicsQueue, 1, &submit, FrameFence) != 0 { return false }
         SubmitSerial++
         SlotSerial[FrameSlot] = SubmitSerial

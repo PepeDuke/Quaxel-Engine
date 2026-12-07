@@ -9,8 +9,19 @@ QuaxelRenderer
     // Per-section GPU means from the last timing run, in milliseconds.
     int GpuSectionCount() { return QuaxelPlatformBackend.GpuSectionCount() }
     name GpuSectionName(int section) { return QuaxelPlatformBackend.GpuSectionName(section) }
+    name GpuPhaseName(int phase) { return QuaxelPlatformBackend.GpuPhaseName(phase) }
+    int GpuPhaseSection() { return QuaxelPlatformBackend.GpuPhaseSection() }
     double MeanGpuSectionMs(int section) { return QuaxelPlatformBackend.MeanGpuSectionMs(section) }
     bool FinishGpuTiming(double []& samples) { return QuaxelPlatformBackend.FinishGpuTiming(samples) }
+    // A performance trace's GPU side: each frame's pass timestamps from Start
+    // to Stop. Stop gives per frame the CPU clock just before its submit, its
+    // mark count n, n GPU ticks, n section ids (GpuSectionName; the first
+    // mark closes none), then a phase count m and m cycle counts, and the
+    // nanoseconds a GPU tick takes. A section id of 16 or more closes a part
+    // of section id & 15, labelled with id >> 4. The phases split section
+    // GpuPhaseSection by their shares of the cycles (GpuPhaseName).
+    bool StartGpuTrace() { return QuaxelPlatformBackend.StartGpuTrace() }
+    bool StopGpuTrace(long []& frames, double& tickNanos) { return QuaxelPlatformBackend.StopGpuTrace(frames, tickNanos) }
     // EndFrame stages in order: queue submission, presentation, pacing fence.
     SetEndFrameTimingHandler(func (int) handler) { QuaxelPlatformBackend.SetEndFrameTimingHandler(handler) }
     bool ReadThreadCycles(long& cycles) { return QuaxelPlatformBackend.ReadThreadCycles(cycles) }

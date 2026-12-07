@@ -26,13 +26,20 @@ QuaxelAudioThread
     -int EffectsCount
     // Set by the thread when the device refuses a block; it then stops.
     -bool DeviceFailed
+    // The performance trace's labels for the thread's scopes, from QuaxelPerfRecorder.Label.
+    -int BlockLabel = -1
+    -int MusicLabel = -1
 
     // Starts the thread on an audio output that is already open. False where
     // there are no threads, and the caller mixes on its own thread instead.
     bool Start()
     {
         if Running { return true }
+        int block = QuaxelPerfRecorder.Label("Audio block")
+        int synthesis = QuaxelPerfRecorder.Label("Music synthesis")
         ${
+            BlockLabel = block
+            MusicLabel = synthesis
             EffectsFirst = 0
             EffectsCount = 0
             DeviceFailed = false
@@ -95,12 +102,20 @@ QuaxelAudioThread
         SetThreadPriority(GetCurrentThread(), 2)
         QuaxelMusicEngine music
         int16 [1600] block
+        int blockLabel = -1
+        int musicLabel = -1
+        ${
+            blockLabel = BlockLabel
+            musicLabel = MusicLabel
+        }
         while !P.Stopping
         {
             if !QuaxelAudioOutput.Ready() {
                 Sleep(2)
                 continue
             }
+            // Recorded as whole scopes, when a performance trace records.
+            long started = QuaxelPerfRecorder.Now()
             QuaxelMusicInbox wanted
             ${
                 wanted = QuaxelMusicLink.Inbox
@@ -109,7 +124,9 @@ QuaxelAudioThread
             music.Receive(wanted)
             float [1600] mix
             TakeEffects(mix)
+            long musicStarted = QuaxelPerfRecorder.Now()
             music.Mix(mix)
+            long musicEnded = QuaxelPerfRecorder.Now()
             for i : 0; i < 1600; i++ { block[i] = (int16)Math.Clamp(mix[i], -32768.0, 32767.0) }
             if !QuaxelAudioOutput.Submit(block) {
                 ${ DeviceFailed = true }
@@ -117,6 +134,8 @@ QuaxelAudioThread
             }
             QuaxelMusicStatus status = music.Publish()
             ${ QuaxelMusicLink.Status = status }
+            QuaxelPerfRecorder.Complete(QuaxelPerfRecorder.AudioThread, blockLabel, started, QuaxelPerfRecorder.Now())
+            QuaxelPerfRecorder.Complete(QuaxelPerfRecorder.AudioThread, musicLabel, musicStarted, musicEnded)
         }
     }
 }
