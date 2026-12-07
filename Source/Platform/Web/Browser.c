@@ -9,24 +9,8 @@
 static int input_state[264];
 
 // Duck strings cross the C ABI as zero-terminated UTF-16.
+// Files persist through browser.js, which wraps FS.close and FS.unlink.
 EM_JS_DEPS(qx_strings, "$UTF16ToString,$FS");
-EM_JS(int, persist, (int descriptor), {
-    const stream = FS.getStream(descriptor);
-    if (stream && stream.isWrite) {
-        return Quaxel.save(stream.path, FS.readFile(stream.path));
-    }
-    return 0;
-});
-int qx_close(FILE *stream) {
-    int result = fflush(stream);
-    if (!result) result = persist(fileno(stream));
-    return fclose(stream) || result;
-}
-EM_JS(int, qx_remove, (const char16_t *path), {
-    const name = UTF16ToString(Number(path));
-    try { FS.unlink(name); return Quaxel.save(name.startsWith('/') ? name : '/' + name, null); }
-    catch { return -1; }
-});
 
 EM_JS(void, qx_set_frame_rate_limit, (int fps), {
     Quaxel.frameRateLimit = fps;

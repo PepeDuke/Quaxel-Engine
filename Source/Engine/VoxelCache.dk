@@ -17,7 +17,7 @@ QuaxelCacheChecksum
 
 QuaxelAssets
 #{
-    -bool ReadFaceCache(QuaxelFile& cache, uint sourceHash, QuaxelWorld& world, int first)
+    -bool ReadFaceCache(file& cache, uint sourceHash, QuaxelWorld& world, int first)
     {
         uint [4] header
         if cache.Read(&header[0], 16) != 16 || header[0] != (uint)0x43585651 || header[1] != (uint)1 || header[2] != sourceHash { return false }

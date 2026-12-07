@@ -2,7 +2,7 @@ QuaxelAssets
 #{
     // Paths are relative to the working directory or any of its nearest parents,
     // so a game finds its assets when run from its build output directory.
-    -bool OpenNearby(QuaxelFile& source, string path, string& resolved)
+    -bool OpenNearby(file& source, string path, string& resolved)
     {
         string prefix = ""
         for level : 0; level <= 6; level++ {
@@ -17,7 +17,7 @@ QuaxelAssets
     // fall back to a stand-in without an error printed for the missing file.
     bool Exists(string path)
     {
-        QuaxelFile source
+        file source
         string resolved = ""
         return OpenNearby(source, path, resolved)
     }
@@ -46,13 +46,13 @@ QuaxelAssets
 
     -bool ReadModel(QuaxelWorld& world, string path, QuaxelVoxelModelParser& parser)
     {
-        QuaxelFile source
+        file source
         string resolved = ""
         if !OpenNearby(source, path, resolved) {
             Print("Asset not found: " + path)
             return false
         }
-        QuaxelFile cache
+        file cache
         bool cached = cache.Open(resolved + "c")
         QuaxelCacheChecksum checksum
         int first = world.VolumeCount

@@ -190,6 +190,21 @@ const Quaxel = {
                     for (const key of Object.keys(localStorage)) {
                         if (key.startsWith(this.prefix)) install(key.slice(this.prefix.length),Uint8Array.fromBase64(localStorage.getItem(key)));
                     }
+                    // From here on, files the game writes or removes outlive the page:
+                    // Duck's `file` closes through FS.close and file.Remove unlinks
+                    // through FS.unlink, so persisting here covers every write.
+                    const close = fs.close, unlink = fs.unlink;
+                    fs.close = stream => {
+                        const path = stream.isWrite ? stream.path : null;
+                        const result = close(stream);
+                        if (path) this.save(path, fs.readFile(path));
+                        return result;
+                    };
+                    fs.unlink = path => {
+                        const result = unlink(path);
+                        this.save(path.startsWith('/') ? path : '/' + path, null);
+                        return result;
+                    };
                 }]
             };
             const loader = document.createElement('script');

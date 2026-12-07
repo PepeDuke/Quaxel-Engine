@@ -55,79 +55,19 @@ QuaxelBytes
     }
 }
 
-QuaxelStreamNative
-#{
-    extern "C" long fread(void* bytes, long size, long count, void* stream)
-    extern "C" long fwrite(void* bytes, long size, long count, void* stream)
-}
-
-// Reads and writes byte counts. The platform opens paths in the game's filesystem.
-QuaxelFile
-{
-    -void* Stream
-
-    bool Open(string path)
-    {
-        Close()
-        Stream = QuaxelFileNative.Open(path, "rb")
-        return Stream != null
-    }
-
-    bool Create(string path)
-    {
-        Close()
-        Stream = QuaxelFileNative.Open(path, "wb")
-        return Stream != null
-    }
-
-    long Read(void* bytes, long count) { return QuaxelStreamNative.fread(bytes, 1, count, Stream) }
-    long Write(void* bytes, long count) { return QuaxelStreamNative.fwrite(bytes, 1, count, Stream) }
-
-    bool IsOpen() { return Stream != null }
-
-    // Writes Text as UTF-8. False when not all of it was written.
-    bool WriteText(string text)
-    {
-        name utf8 = (name)text
-        uint8 [4096] chunk
-        int filled = 0
-        long length = Length(utf8)
-        for i : (long)0; i < length; i++ {
-            chunk[filled] = (uint8)CodeUnitAt(utf8, i)
-            filled++
-            if filled == 4096 {
-                if Write(&chunk[0], 4096) != 4096 { return false }
-                filled = 0
-            }
-        }
-        if filled > 0 && Write(&chunk[0], filled) != (long)filled { return false }
-        return true
-    }
-
-    bool Close()
-    {
-        if Stream == null { return true }
-        int result = QuaxelFileNative.Close(Stream)
-        Stream = null
-        return result == 0
-    }
-
-    ~QuaxelFile() { Close() }
-}
-
 // Whole files. Paths are relative to the working directory, like `file`'s.
 QuaxelFiles
 #{
     bool Exists(string path)
     {
-        QuaxelFile probe
+        file probe
         return probe.Open(path)
     }
 
     // Appends the whole file to Bytes. False when it cannot be opened.
     bool ReadBytes(string path, uint8 []& bytes)
     {
-        QuaxelFile source
+        file source
         if !source.Open(path) { return false }
         uint8 [4096] chunk
         long count = source.Read(&chunk[0], 4096)
@@ -150,53 +90,34 @@ QuaxelFiles
     // Replaces the file with Bytes. False when it cannot be written in full.
     bool WriteBytes(string path, uint8 []& bytes)
     {
-        QuaxelFile target
+        file target
         if !target.Create(path) { return false }
         uint8 [4096] chunk
         int at = 0
         int total = (int)bytes.Len
-        while total - at >= 4096 {
-            for i : 0; i < 4096; i++ { chunk[i] = bytes[at + i] }
-            if target.Write(&chunk[0], 4096) != 4096 { return false }
-            at += 4096
-        }
         while at < total {
-            uint8 b = bytes[at]
-            if target.Write(&b, 1) != 1 { return false }
-            at++
+            int count = Math.Min(4096, total - at)
+            for i : 0; i < count; i++ { chunk[i] = bytes[at + i] }
+            if target.Write(&chunk[0], count) != (long)count { return false }
+            at += count
         }
-        return target.Close()
+        return true
     }
 
     // Deletes a file. False when it is not there or cannot be deleted.
-    bool Remove(string path) { return QuaxelFileNative.Remove(path) == 0 }
+    bool Remove(string path) { return file.Remove(path) }
 
     // The files in a folder whose names end with extension (such as ".qshot"),
     // as folder/name paths sorted by name. Empty when the folder is missing.
     string [] List(string folder, string extension)
     {
         string [] found
-        uint8 [560] entry
         string base = Length(folder) == 0 ? "" | folder + "/"
-        long handle = QuaxelFileNative.FindFirst(base + "*" + extension, &entry[0])
-        if handle == -1 { return found }
-        int more = 0
-        while more == 0 {
-            int attributes = (int)entry[0] | ((int)entry[1] << 8)
-            if (attributes & QuaxelFileNative.FindFolderBit) == 0 {
-                string fileName = ""
-                for i : 0; i < 260; i++ {
-                    int at = QuaxelFileNative.FindNameOffset + i * 2
-                    int c = (int)entry[at] | ((int)entry[at + 1] << 8)
-                    if c == 0 { break }
-                    fileName = fileName + (string)char(c)
-                }
-                // The pattern also matches longer extensions (*.qshot finds .qshotx), so check the end.
-                if QuaxelShot.EndsWith(QuaxelShot.Lower(fileName), QuaxelShot.Lower(extension)) { found += base + fileName }
-            }
-            more = QuaxelFileNative.FindNext(handle, &entry[0])
+        names : file.List(folder)
+        string wanted = QuaxelShot.Lower(extension)
+        for fileName : names {
+            if QuaxelShot.EndsWith(QuaxelShot.Lower(fileName), wanted) { found += base + fileName }
         }
-        QuaxelFileNative.FindClose(handle)
         // Insertion sort by code unit, so the order is the same on every machine.
         for i : 1; i < found.Len; i++ {
             int j = i
@@ -242,16 +163,7 @@ QuaxelFiles
 
     // Makes one folder, whose parent must exist. True when it is there
     // afterward, whether made now or before.
-    bool MakeFolder(string path)
-    {
-        QuaxelFileNative.MakeFolder(path)
-        QuaxelFile probe
-        string test = path + "/.quaxel-probe"
-        if !probe.Create(test) { return false }
-        probe.Close()
-        QuaxelFileNative.Remove(test)
-        return true
-    }
+    bool MakeFolder(string path) { return file.MakeFolder(path) }
 }
 T{
     ListFindsFilesByExtensionInNameOrder()
@@ -307,7 +219,7 @@ QuaxelProcess
 #{
     // Ends the program now with an exit code for the shell: 0 success, anything
     // else failure. Open files should be closed first. Does nothing on the web.
-    Exit(int code) { QuaxelFileNative.Exit(code) }
+    Exit(int code) { QuaxelProcessNative.Exit(code) }
 
     // Runs a command line through the shell, waiting for it, and gives its exit
     // code (-1 where processes cannot be started). Its output shares this console.
@@ -317,14 +229,14 @@ QuaxelProcess
         Print(null)
         // cmd.exe drops the first and last quote of a line that starts with one,
         // so the whole line goes in one more pair.
-        return QuaxelFileNative.RunCommand("\"" + command + "\"")
+        return QuaxelProcessNative.RunCommand("\"" + command + "\"")
     }
 
     // The full path of the running program, or "" where there is none.
     string ExecutablePath()
     {
         uint8 [2080] buffer
-        int length = QuaxelFileNative.ModuleFileName(null, &buffer[0], 1040)
+        int length = QuaxelProcessNative.ModuleFileName(null, &buffer[0], 1040)
         string path = ""
         for i : 0; i < length; i++ { path = path + (string)char((int)buffer[i * 2] | ((int)buffer[i * 2 + 1] << 8)) }
         return path

@@ -285,21 +285,7 @@ QuaxelPerfRecorder
         WriteGpu(out, origin, table)
         out.EndArray()
         out.EndObject()
-        file target
-        if !target.Create(path) { return false }
-        // In pieces, as the bytes are: no copy through Duck text.
-        uint8 [65536] chunk
-        int used = 0
-        for b : out.Bytes {
-            chunk[used] = b
-            used++
-            if used == 65536 {
-                target.Write(&chunk[0], used)
-                used = 0
-            }
-        }
-        if used > 0 { target.Write(&chunk[0], used) }
-        return true
+        return QuaxelFiles.WriteBytes(path, out.Bytes)
     }
 
     -ThreadName(QuaxelJsonWriter& out, int thread, string title)

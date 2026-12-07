@@ -18,4 +18,4 @@ sources = ["Source/Platform/Web/Backend/*.dk"]
 libraries = ["Source/Platform/Web/Browser.c"]
 
 [modules.quaxel_core]
-sources = ["Source/Core/**/*.dk", "Source/Platform/Web/Files.dk"]
+sources = ["Source/Core/**/*.dk", "Source/Platform/Web/Process.dk"]

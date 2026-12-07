@@ -1,0 +1,8 @@
+// The process calls behind QuaxelProcess. A page has no process to end, no
+// commands to run and no executable path, so each does nothing.
+QuaxelProcessNative
+#{
+    Exit(int code) {}
+    int RunCommand(string command) { return -1 }
+    int ModuleFileName(void* module, void* buffer, int size) { return 0 }
+}
