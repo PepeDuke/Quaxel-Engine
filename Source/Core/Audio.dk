@@ -211,6 +211,29 @@ QuaxelWorld
         return true
     }
 
+    // Removes a node's AudioSource, immediately silencing any voices attached to it.
+    RemoveAudioSource(int node)
+    {
+        if !Exists(node) { return }
+        Nodes[node - 1].Mask &= ~(int)QuaxelComponents.AudioSource
+        for i : 0; i < Voices.Len; i++ {
+            if Voices[i].Id != 0 && Voices[i].Node == node { Voices[i].Id = 0 }
+        }
+    }
+
+    // Moves a node's AudioSource and all active voices playing on it to toNode.
+    bool TransferAudioToNode(int fromNode, int toNode)
+    {
+        if !Has(fromNode, QuaxelComponents.AudioSource) || !Has(toNode, QuaxelComponents.Transform) { return false }
+        Nodes[toNode - 1].AudioSource = Nodes[fromNode - 1].AudioSource
+        Nodes[toNode - 1].Mask |= QuaxelComponents.AudioSource
+        for i : 0; i < Voices.Len; i++ {
+            if Voices[i].Id != 0 && Voices[i].Node == fromNode { Voices[i].Node = toNode }
+        }
+        Nodes[fromNode - 1].Mask &= ~(int)QuaxelComponents.AudioSource
+        return true
+    }
+
     // Sets the room every voice's reverb send plays into. A tail already ringing
     // carries on into the new room.
     bool SetReverb(QuaxelReverbSettings settings)

@@ -8,7 +8,22 @@ QuaxelComponents : int
     Animator: 1 << 4,
     SocketFollower: 1 << 5,
     PointLight: 1 << 6,
-    AudioSource: 1 << 7
+    AudioSource: 1 << 7,
+    Destructible: 1 << 8
+}
+
+// How a child node reacts when the parent's voxels supporting its anchor are
+// carved or split during voxel destruction.
+QuaxelAttachBreakPolicy : int
+#@{
+    // Reparent onto the detached clump if supported; destroy if pulverized.
+    ReparentOrDestroy,
+    // Reparent onto the detached clump if supported; spawn as own rigid body if pulverized.
+    ReparentOrPhysics,
+    // Destroy as soon as the supporting voxels are carved or split off.
+    DestroyOnCarve,
+    // Detach to world space (preserving world pose) when support is lost.
+    DetachAlways
 }
 
 // Offset is node-local. Radius is in world units and intensity scales linear RGB.
@@ -159,6 +174,14 @@ QuaxelNode
     bool Hidden
     // This node and its descendants let effect particles pass through.
     bool IgnoresEffects
+    // Destruction ECS attachment policy and local voxel anchors.
+    QuaxelAttachBreakPolicy BreakPolicy
+    bool HasVoxelAnchor
+    vec3 VoxelAnchor
+    bool HasPointLightAnchor
+    vec3 PointLightAnchor
+    float PointLightBurnoutSeconds
+    float PointLightInitialIntensity
 }
 
 // Node IDs are local to one world. An ID is never reused while the world lives
@@ -212,7 +235,158 @@ QuaxelWorld
 
     RemovePointLight(int id)
     {
-        if Exists(id) { Nodes[id - 1].Mask &= ~(int)QuaxelComponents.PointLight }
+        if !Exists(id) { return }
+        Nodes[id - 1].Mask &= ~(int)QuaxelComponents.PointLight
+        Nodes[id - 1].HasPointLightAnchor = false
+        Nodes[id - 1].PointLightBurnoutSeconds = 0.0
+        Nodes[id - 1].PointLightInitialIntensity = 0.0
+    }
+
+    // Anchors a node's PointLight to a solid voxel coordinate in the node's own
+    // volume (e.g. a brazier's ember bowl below the hovering light offset).
+    bool SetPointLightAnchor(int id, vec3 localVoxel)
+    {
+        if !Exists(id) { return false }
+        Nodes[id - 1].HasPointLightAnchor = true
+        Nodes[id - 1].PointLightAnchor = localVoxel
+        return true
+    }
+
+    bool HasPointLightAnchor(int id) { return Exists(id) && Nodes[id - 1].HasPointLightAnchor }
+    vec3 GetPointLightAnchor(int id) { return Exists(id) ? Nodes[id - 1].PointLightAnchor | vec3(0.0, 0.0, 0.0) }
+
+    // Schedules a node's PointLight (and any AudioSource on it) to dim and clear
+    // after seconds, used when burning embers transfer onto a detached debris clump.
+    bool SetPointLightBurnout(int id, float seconds)
+    {
+        if !Has(id, QuaxelComponents.PointLight) || seconds <= 0.0 { return false }
+        Nodes[id - 1].PointLightBurnoutSeconds = seconds
+        Nodes[id - 1].PointLightInitialIntensity = Nodes[id - 1].PointLight.Intensity
+        return true
+    }
+
+    bool SetDestructible(int id, bool enabled)
+    {
+        if !Exists(id) { return false }
+        if enabled { Nodes[id - 1].Mask |= QuaxelComponents.Destructible }
+        else { Nodes[id - 1].Mask &= ~(int)QuaxelComponents.Destructible }
+        return true
+    }
+
+    bool SetAttachBreakPolicy(int id, QuaxelAttachBreakPolicy policy)
+    {
+        if !Exists(id) { return false }
+        Nodes[id - 1].BreakPolicy = policy
+        return true
+    }
+
+    QuaxelAttachBreakPolicy GetAttachBreakPolicy(int id)
+    {
+        if !Exists(id) { return QuaxelAttachBreakPolicy.ReparentOrDestroy }
+        return Nodes[id - 1].BreakPolicy
+    }
+
+    bool SetVoxelAnchor(int id, vec3 parentLocalVoxel)
+    {
+        if !Exists(id) { return false }
+        Nodes[id - 1].HasVoxelAnchor = true
+        Nodes[id - 1].VoxelAnchor = parentLocalVoxel
+        return true
+    }
+
+    bool HasVoxelAnchor(int id) { return Exists(id) && Nodes[id - 1].HasVoxelAnchor }
+    vec3 GetVoxelAnchor(int id) { return Exists(id) ? Nodes[id - 1].VoxelAnchor | vec3(0.0, 0.0, 0.0) }
+
+    // Collects all live direct children of parent.
+    CollectDirectChildren(int parent, int []& outChildren)
+    {
+        outChildren.Clear()
+        if !Exists(parent) { return }
+        for i : 0; i < Nodes.Len; i++ {
+            if Nodes[i].Alive && Nodes[i].Parent == parent { outChildren += (int)i + 1 }
+        }
+    }
+
+    // Extracts a unit rotation quaternion from the upper-left 3x3 of a transform matrix.
+    quat RotationFromMatrix(mat4 m)
+    {
+        vec3 rx = vec3(m[0][0], m[0][1], m[0][2])
+        vec3 ry = vec3(m[1][0], m[1][1], m[1][2])
+        vec3 rz = vec3(m[2][0], m[2][1], m[2][2])
+        float lx = rx.Length()
+        float ly = ry.Length()
+        float lz = rz.Length()
+        quat q
+        if lx <= 0.00001 || ly <= 0.00001 || lz <= 0.00001 { return q }
+        rx = rx * (1.0 / lx)
+        ry = ry * (1.0 / ly)
+        rz = rz * (1.0 / lz)
+        float trace = rx.X + ry.Y + rz.Z
+        if trace > 0.0 {
+            float s = Math.Sqrt(trace + 1.0) * 2.0
+            q = quat((ry.Z - rz.Y) / s, (rz.X - rx.Z) / s, (rx.Y - ry.X) / s, 0.25 * s)
+        } else if rx.X > ry.Y && rx.X > rz.Z {
+            float s = Math.Sqrt(1.0 + rx.X - ry.Y - rz.Z) * 2.0
+            q = quat(0.25 * s, (ry.X + rx.Y) / s, (rz.X + rx.Z) / s, (ry.Z - rz.Y) / s)
+        } else if ry.Y > rz.Z {
+            float s = Math.Sqrt(1.0 + ry.Y - rx.X - rz.Z) * 2.0
+            q = quat((ry.X + rx.Y) / s, 0.25 * s, (rz.Y + ry.Z) / s, (rz.X - rx.Z) / s)
+        } else {
+            float s = Math.Sqrt(1.0 + rz.Z - rx.X - ry.Y) * 2.0
+            q = quat((rz.X + rx.Z) / s, (rz.Y + ry.Z) / s, 0.25 * s, (rx.Y - ry.X) / s)
+        }
+        q.Normalize()
+        return q
+    }
+
+    // Reparents child onto newParent (or 0 for world root) while preserving
+    // child's exact world position, rotation and scale.
+    bool TransferNodeToParent(int child, int newParent)
+    {
+        if !Exists(child) || (newParent != 0 && !Exists(newParent)) { return false }
+        mat4 worldChild = ModelMatrix(child)
+        if !SetParent(child, newParent) { return false }
+        if !Has(child, QuaxelComponents.Transform) { return true }
+        mat4 rel = newParent != 0 ? ModelMatrix(newParent).Inverse() * worldChild | worldChild
+        QuaxelTransform tr
+        tr.Position = vec3(rel[3][0], rel[3][1], rel[3][2])
+        tr.Scale = vec3(
+            vec3(rel[0][0], rel[0][1], rel[0][2]).Length(),
+            vec3(rel[1][0], rel[1][1], rel[1][2]).Length(),
+            vec3(rel[2][0], rel[2][1], rel[2][2]).Length())
+        tr.Rotation = RotationFromMatrix(rel)
+        tr.FacingX = 0.0
+        tr.FacingZ = 1.0
+        Nodes[child - 1].Transform = tr
+        return true
+    }
+
+    // True when node id has a visible voxel volume containing at least one solid
+    // cell within searchRadius of localVoxel (in 0..dims voxel coordinates).
+    bool HasSolidVoxelNear(int id, vec3 localVoxel, int searchRadius)
+    {
+        if !Has(id, QuaxelComponents.Voxels) || IsHidden(id) { return false }
+        int vol = VolumeOf(id)
+        ivec3 dims = VolumeCells(vol)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return false }
+        int cx = (int)Math.Floor(localVoxel.X)
+        int cy = (int)Math.Floor(localVoxel.Y)
+        int cz = (int)Math.Floor(localVoxel.Z)
+        int r = Math.Max(0, searchRadius)
+        int x0 = Math.Max(0, cx - r)
+        int x1 = Math.Min(dims.X - 1, cx + r)
+        int y0 = Math.Max(0, cy - r)
+        int y1 = Math.Min(dims.Y - 1, cy + r)
+        int z0 = Math.Max(0, cz - r)
+        int z1 = Math.Min(dims.Z - 1, cz + r)
+        for z : z0; z <= z1; z++ {
+            for y : y0; y <= y1; y++ {
+                for x : x0; x <= x1; x++ {
+                    if GetVoxel(vol, x, y, z) >= 0 { return true }
+                }
+            }
+        }
+        return false
     }
 
     bool IsActive(int id) { return Exists(id) && Nodes[id - 1].Active }
@@ -276,6 +450,7 @@ QuaxelWorld
         for i : 0; i < Nodes.Len; i++ {
             if Nodes[i].Alive && Nodes[i].Parent == id { RemoveTree(i + 1) }
         }
+        StopEffectsOnNode(id)
         QuaxelNode empty
         empty.Id = id
         Nodes[id - 1] = empty
@@ -432,6 +607,25 @@ QuaxelWorld
         return true
     }
 
+    // Empties and resizes an existing volume slot in place so pooled GPU
+    // handles can be reused for differently sized voxel clumps without leaking.
+    bool ReconfigureVolume(int index, int width, int height, int depth)
+    {
+        if index < 0 || index >= Volumes.Len || !Volumes[index].Configure(width, height, depth) { return false }
+        VolumeDirty[index] = true
+        return true
+    }
+
+    // Copies occupied bricks from source into dest, resizing dest to match.
+    bool CopyVolumeVoxels(int source, int dest)
+    {
+        if source < 0 || source >= Volumes.Len || dest < 0 || dest >= Volumes.Len || source == dest { return false }
+        if Volumes[source].Cells(0) <= 0 { return false }
+        Volumes[dest] = Volumes[source].Clone()
+        VolumeDirty[dest] = true
+        return true
+    }
+
     bool SetVoxel(int index, int x, int y, int z, int rgb)
     {
         if index < 0 || index >= Volumes.Len || !Volumes[index].SetVoxel(x, y, z, rgb) { return false }
@@ -484,6 +678,14 @@ QuaxelWorld
         VolumeDirty[index] = false
     }
     QuaxelVolumeBounds GetVolumeBounds(int index) { return Volumes[index].OccupiedBounds() }
+    QuaxelVolumeBounds TightVolumeBounds(int index)
+    {
+        if index < 0 || index >= Volumes.Len {
+            QuaxelVolumeBounds empty
+            return empty
+        }
+        return Volumes[index].TightBounds()
+    }
     CopyVolume(int index, void* destination) { Volumes[index].CopyTo(destination) }
     EnableFaceAo(int index) { Volumes[index].EnableFaceAo() }
     ClearFaceAo(int index) { Volumes[index].ClearFaceAo() }

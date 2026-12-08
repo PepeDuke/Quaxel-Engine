@@ -164,7 +164,7 @@ T{
             for row : -128; row < 128; row += 3 { built += terrain.ColumnHeight(column, row) }
         }
         // The terrain's own volumes are the first it creates.
-        for i : 0; i < QuaxelTerrain.ResidentChunks; i++ { words += world.VolumeWords(i) }
+        for i : 0; i < terrain.RenderSlotCount; i++ { words += world.VolumeWords(i) }
         vec3 middle = vec3(0.0, 0.0, 0.0)
         T.IsTrue(terrain.ViewFrom(world, vec3(1.0, -1.0, 1.0), middle))
         T.IsFalse(terrain.ViewIsPlay())
@@ -357,6 +357,7 @@ T{
         QuaxelTerrain terrain()
         T.IsTrue(terrain.Configure(config) && terrain.Start(world, vec3(0.0, 0.0, 0.0)))
         int nodes = world.NodeCount
+        int slots = terrain.ChunkCount
         QuaxelTerrainConfig below
         below.Seed = (uint)9
         below.SiteGrid = 3
@@ -367,7 +368,7 @@ T{
         T.AreEqual(terrain.ColumnKind(8000, -4000), QuaxelTerrainKind.Open)
         T.IsTrue(Math.Abs(terrain.GroundY(1000.0, -500.0)) <= 0.25)
         T.AreEqual(terrain.ColumnKind(0, 0), QuaxelTerrainKind.Unloaded)
-        T.AreEqual(terrain.ChunkCount, QuaxelTerrain.ResidentChunks)
+        T.AreEqual(terrain.ChunkCount, slots)
         T.IsTrue(world.NodeCount <= nodes)
         // And back again.
         T.IsTrue(terrain.Reconfigure(world, config, vec3(0.0, 0.0, 0.0)))
@@ -386,6 +387,62 @@ T{
         T.AreEqual(terrain.GroundY(5000.0, 0.0), 0.0)
     }
 
+    // A watched placement is reported as its chunk builds and is evicted, and
+    // one put at a fixed point stands on the ground built under it.
+    WatchedPlacementsReportTheirNodesComingAndGoing()
+    {
+        QuaxelTerrainConfig config
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        T.IsTrue(terrain.Configure(config))
+        int volume = world.CreateVolume(8, 8, 8)
+        int fixed = terrain.PlaceAt(volume, 1.0, 1.0, 2, 4, 0.125)
+        T.AreEqual(terrain.Placements[fixed].Site, -1)
+        terrain.WatchPlacement(fixed)
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        int [] placements
+        int [] nodes
+        terrain.DrainPlacementEvents(placements, nodes)
+        T.AreEqual(placements.Len, (long)1)
+        T.AreEqual(placements[0], fixed)
+        T.IsTrue(nodes[0] > 0)
+        T.AreEqual(nodes[0], terrain.PlacementNodeOf(fixed))
+        vec3 stands = terrain.PlacementPosition(fixed)
+        T.IsTrue(Math.Abs(stands.Y - terrain.GroundY(1.5, 1.5)) <= 0.25)
+        // Drained: nothing more until something changes.
+        terrain.DrainPlacementEvents(placements, nodes)
+        T.AreEqual(placements.Len, (long)0)
+        // Walking far off evicts its chunk.
+        vec3 far = vec3(200.0, 0.0, 0.0)
+        int calls = 0
+        while !terrain.IsReady(far) && calls < 100000 {
+            T.IsTrue(terrain.Stream(world, far, 100000))
+            calls++
+        }
+        terrain.DrainPlacementEvents(placements, nodes)
+        T.AreEqual(placements.Len, (long)1)
+        T.AreEqual(placements[0], fixed)
+        T.AreEqual(nodes[0], 0)
+        T.AreEqual(terrain.PlacementNodeOf(fixed), 0)
+        // Coming back shows it again on a new node.
+        vec3 home = vec3(0.0, 0.0, 0.0)
+        calls = 0
+        while !terrain.IsReady(home) && calls < 100000 {
+            T.IsTrue(terrain.Stream(world, home, 100000))
+            calls++
+        }
+        terrain.DrainPlacementEvents(placements, nodes)
+        T.AreEqual(placements.Len, (long)1)
+        T.IsTrue(nodes[0] > 0)
+        T.AreEqual(nodes[0], terrain.PlacementNodeOf(fixed))
+        // A new layout takes it down with everything else.
+        T.IsTrue(terrain.Reconfigure(world, config, home))
+        terrain.DrainPlacementEvents(placements, nodes)
+        T.AreEqual(placements.Len, (long)1)
+        T.AreEqual(placements[0], fixed)
+        T.AreEqual(nodes[0], 0)
+    }
+
     StreamingFollowsTheFocusWithoutGrowingThePool()
     {
         QuaxelTerrainConfig config
@@ -402,11 +459,135 @@ T{
         }
         T.IsTrue(terrain.IsReady(focus))
         T.IsTrue(calls > 3)
-        T.AreEqual(terrain.ChunkCount, QuaxelTerrain.ResidentChunks)
+        int slots = terrain.ChunkCount
         T.AreEqual(world.NodeCount, nodes)
-        // Chunk 3 arrived and chunk -2 made room for it.
-        T.AreNotEqual(terrain.ColumnKind(3 * 128, 0), QuaxelTerrainKind.Unloaded)
-        T.AreEqual(terrain.ColumnKind(-2 * 128, 0), QuaxelTerrainKind.Unloaded)
+        // Chunk 3 is shown now, and chunk -2, beyond the show window, is not.
+        T.AreEqual(terrain.ChunkState(3, 0), QuaxelTerrainChunkState.Shown)
+        T.AreNotEqual(terrain.ChunkState(-2, 0), QuaxelTerrainChunkState.Shown)
+        // Far off, everything here is let go and the pool still holds.
+        vec3 far = vec3(300.0, 0.0, 0.0)
+        calls = 0
+        while !terrain.IsReady(far) && calls < 100000 {
+            T.IsTrue(terrain.Stream(world, far, 100000))
+            calls++
+        }
+        T.AreEqual(terrain.ChunkState(0, 0), QuaxelTerrainChunkState.Empty)
+        T.AreEqual(terrain.ColumnKind(0, 0), QuaxelTerrainKind.Unloaded)
+        T.AreEqual(terrain.ChunkCount, slots)
+        T.AreEqual(world.NodeCount, nodes)
+    }
+
+    // Around the focus the ground is shown, a ring further it is loaded in but
+    // hidden, and further still it is data only; ground with data answers
+    // queries whether or not it is drawn.
+    ChunksAreShownLoadedAndGeneratedInRings()
+    {
+        QuaxelTerrainConfig config
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        T.IsTrue(terrain.Configure(config) && terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        // Until every chunk in the generate window has its data and every one in the load window is loaded.
+        for settle : 0; settle < 400; settle++ { T.IsTrue(terrain.Stream(world, vec3(0.0, 0.0, 0.0), 1000000)) }
+        T.AreEqual(terrain.ChunkState(0, 0), QuaxelTerrainChunkState.Shown)
+        T.AreEqual(terrain.ChunkState(-2, 2), QuaxelTerrainChunkState.Shown)
+        T.AreEqual(terrain.ChunkState(-3, 0), QuaxelTerrainChunkState.Loaded)
+        T.AreEqual(terrain.ChunkState(-4, 0), QuaxelTerrainChunkState.Generated)
+        T.AreEqual(terrain.ChunkState(-6, 0), QuaxelTerrainChunkState.Empty)
+        T.AreNotEqual(terrain.ColumnKind(-4 * 128 + 5, 5), QuaxelTerrainKind.Unloaded)
+        T.IsTrue(terrain.HasChunksWithin(vec3(0.0, 0.0, 0.0), 3))
+        T.IsFalse(terrain.HasChunksWithin(vec3(0.0, 0.0, 0.0), 4))
+    }
+
+    // Jumping far away, the ground under the focus and around it is shown by
+    // the very next Stream, however small its budget; the rest follows at
+    // most ChunkStepsPerStream chunk stages a call.
+    TheGroundAroundTheFocusIsForcedAndTheRestIsQueued()
+    {
+        QuaxelTerrainConfig config
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        T.IsTrue(terrain.Configure(config) && terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        vec3 far = vec3(160.0, 0.0, 160.0)
+        T.IsTrue(terrain.Stream(world, far, 1))
+        for z : 9; z <= 11; z++ {
+            for x : 9; x <= 11; x++ { T.AreEqual(terrain.ChunkState(x, z), QuaxelTerrainChunkState.Shown) }
+        }
+        T.IsFalse(terrain.IsReady(far))
+        int shown = 0
+        for z : 7; z <= 13; z++ {
+            for x : 7; x <= 13; x++ {
+                if terrain.ChunkState(x, z) == QuaxelTerrainChunkState.Shown { shown++ }
+            }
+        }
+        T.AreEqual(shown, 9)
+        // A rich budget still finishes no more than two chunk stages a call.
+        T.IsTrue(terrain.Stream(world, far, 100000000))
+        int changed = 0
+        for z : 6; z <= 14; z++ {
+            for x : 6; x <= 14; x++ {
+                if (x < 9 || x > 11 || z < 9 || z > 11) && terrain.ChunkState(x, z) != QuaxelTerrainChunkState.Empty { changed++ }
+            }
+        }
+        T.IsTrue(changed <= 2)
+        int calls = 0
+        while !terrain.IsReady(far) && calls < 100000 {
+            T.IsTrue(terrain.Stream(world, far, 4000))
+            calls++
+        }
+        T.IsTrue(terrain.IsReady(far))
+    }
+
+    // A node given to the terrain hangs under the chunk it stands on: shown
+    // with it, hidden with it, moved along as it walks, and destroyed and
+    // reported when its chunk is let go. Given back, it is a root again.
+    OwnedNodesComeAndGoWithTheirChunk()
+    {
+        QuaxelTerrainConfig config
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        T.IsTrue(terrain.Configure(config) && terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        int walker = world.CreateNode()
+        world.AttachTransform(walker, QuaxelTransform.Make(vec3(2.0, 0.0, 2.0), vec3(1.0, 1.0, 1.0)))
+        int kept = world.CreateNode()
+        world.AttachTransform(kept, QuaxelTransform.Make(vec3(3.0, 0.0, 3.0), vec3(1.0, 1.0, 1.0)))
+        int nowhere = world.CreateNode()
+        world.AttachTransform(nowhere, QuaxelTransform.Make(vec3(5000.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)))
+        T.IsTrue(terrain.Own(world, walker))
+        T.IsTrue(terrain.Own(world, kept))
+        T.IsFalse(terrain.Own(world, nowhere))
+        T.IsFalse(terrain.Own(world, walker))
+        T.IsTrue(terrain.Owns(world, walker))
+        T.IsFalse(world.IsHidden(walker))
+        T.AreEqual(world.GetPosition(walker), vec3(2.0, 0.0, 2.0))
+        // Walked out to ground loaded in but not shown: hidden there.
+        QuaxelTransform moved = world.GetTransform(walker)
+        moved.Position = vec3(-40.0, 0.0, 2.0)
+        world.SetTransform(walker, moved)
+        // Until every chunk in the generate window has its data and every one in the load window is loaded.
+        for settle : 0; settle < 400; settle++ { T.IsTrue(terrain.Stream(world, vec3(0.0, 0.0, 0.0), 1000000)) }
+        T.AreEqual(terrain.ChunkState(-3, 0), QuaxelTerrainChunkState.Loaded)
+        T.IsTrue(terrain.Owns(world, walker))
+        T.IsTrue(world.IsHidden(walker))
+        T.AreEqual(world.WorldPosition(walker), vec3(-40.0, 0.0, 2.0))
+        // Given back, the kept one is a root and the terrain forgets it.
+        T.IsTrue(terrain.Disown(world, kept))
+        T.AreEqual(world.ParentOf(kept), 0)
+        T.IsFalse(terrain.Owns(world, kept))
+        // Far off, the walker's chunk is let go and the walker with it.
+        vec3 far = vec3(300.0, 0.0, 0.0)
+        int calls = 0
+        while !terrain.IsReady(far) && calls < 100000 {
+            T.IsTrue(terrain.Stream(world, far, 100000))
+            calls++
+        }
+        int [] removed
+        terrain.DrainRemovedNodes(removed)
+        T.AreEqual(removed.Len, (long)1)
+        T.AreEqual(removed[0], walker)
+        T.IsFalse(world.Exists(walker))
+        T.IsTrue(world.Exists(kept))
+        terrain.DrainRemovedNodes(removed)
+        T.AreEqual(removed.Len, (long)0)
     }
 
     SurroundingsAreSharesOfTheNearbyGround()

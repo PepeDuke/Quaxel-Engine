@@ -1,0 +1,42 @@
+// Lightweight callback bridge letting quaxel_core subsystems (such as physics
+// and destruction) emit nested scopes into QuaxelPerfRecorder without depending
+// on quaxel_engine. Costs a single bool branch when no trace is recording.
+QuaxelPerfScopeHandlers
+{
+    func(string) Begin
+    func() End
+}
+
+QuaxelPerfScope
+#{
+    -bool Active
+    -QuaxelPerfScopeHandlers Handlers
+
+    Attach(func(string) onBegin, func() onEnd)
+    {
+        Handlers.Begin = onBegin
+        Handlers.End = onEnd
+        Active = onBegin != null && onEnd != null
+    }
+
+    Detach()
+    {
+        Active = false
+        Handlers.Begin = null
+        Handlers.End = null
+    }
+
+    bool IsActive() { return Active }
+
+    Begin(string label)
+    {
+        if !Active { return }
+        Handlers.Begin(label)
+    }
+
+    End()
+    {
+        if !Active { return }
+        Handlers.End()
+    }
+}

@@ -1,0 +1,254 @@
+// Material categories for voxel destruction filtering and physical properties.
+// Combined as bitmasks on break requests and target definitions.
+QuaxelVoxelMaterial : int
+#@{
+    None: 0,
+    Wood: 1 << 0,
+    Stone: 1 << 1,
+    Earth: 1 << 2,
+    Metal: 1 << 3,
+    Foliage: 1 << 4,
+    Bone: 1 << 5,
+    Debris: 1 << 6,
+    All: 127
+}
+
+// Physical and fracture properties for a destructible voxel template or terrain surface.
+QuaxelDestructibleMaterial
+{
+    int MaterialFlags = 1
+    // Minimum BreakPower required to carve voxels of this material.
+    int Hardness = 10
+    // Mass density in kg per cubic world unit.
+    float Density = 450.0
+    float Restitution = 0.22
+    float Friction = 0.68
+    // Detached islands smaller than this turn into GPU voxel particles instead of rigid bodies.
+    int MinClumpVoxels = 4
+    // Oversized detached islands subdivide into clumps of roughly this voxel span per axis.
+    int MaxClumpSpan = 10
+    // Anchored objects keep any voxels still connected to their base layer static.
+    bool AnchoredToGround = true
+    // When true, connectivity flood-fill detaches unsupported upper/side parts.
+    bool StructuralCollapse = true
+    // When true, uses 26-neighbor connectivity (keeps thin diagonal branches whole).
+    bool Connect26
+    // Maximum terrain voxels removable from the original surface (0 = indestructible subsoil/rock).
+    int MaxTopsoilDepth
+    bool Indestructible
+}
+#{
+    QuaxelDestructibleMaterial Wood()
+    {
+        QuaxelDestructibleMaterial m
+        m.MaterialFlags = QuaxelVoxelMaterial.Wood
+        m.Hardness = 12
+        m.Density = 420.0
+        m.Restitution = 0.24
+        m.Friction = 0.65
+        m.MinClumpVoxels = 4
+        m.MaxClumpSpan = 10
+        m.Connect26 = true
+        return m
+    }
+
+    QuaxelDestructibleMaterial Stone()
+    {
+        QuaxelDestructibleMaterial m
+        m.MaterialFlags = QuaxelVoxelMaterial.Stone
+        m.Hardness = 26
+        m.Density = 950.0
+        m.Restitution = 0.16
+        m.Friction = 0.78
+        m.MinClumpVoxels = 4
+        m.MaxClumpSpan = 9
+        return m
+    }
+
+    QuaxelDestructibleMaterial Masonry()
+    {
+        QuaxelDestructibleMaterial m = Stone()
+        m.Hardness = 36
+        m.Density = 1050.0
+        m.MaxClumpSpan = 10
+        return m
+    }
+
+    QuaxelDestructibleMaterial Structure()
+    {
+        QuaxelDestructibleMaterial m = Stone()
+        m.Hardness = 44
+        m.Density = 1100.0
+        m.MaxClumpSpan = 12
+        return m
+    }
+
+    QuaxelDestructibleMaterial Earth()
+    {
+        QuaxelDestructibleMaterial m
+        m.MaterialFlags = QuaxelVoxelMaterial.Earth
+        m.Hardness = 28
+        m.Density = 720.0
+        m.Restitution = 0.12
+        m.Friction = 0.85
+        m.MinClumpVoxels = 3
+        m.MaxClumpSpan = 5
+        m.AnchoredToGround = false
+        m.StructuralCollapse = false
+        m.MaxTopsoilDepth = 1
+        return m
+    }
+
+    // Mountain outer rock crust ("top soil"): up to 4 destructible voxel layers
+    // over an indestructible mountain core so ledges chip cleanly without tunneling.
+    QuaxelDestructibleMaterial MountainRock()
+    {
+        QuaxelDestructibleMaterial m = Stone()
+        m.MaterialFlags = QuaxelVoxelMaterial.Stone
+        m.Hardness = 26
+        m.Density = 980.0
+        m.Restitution = 0.16
+        m.Friction = 0.80
+        m.MinClumpVoxels = 3
+        m.MaxClumpSpan = 5
+        m.AnchoredToGround = false
+        m.StructuralCollapse = false
+        m.MaxTopsoilDepth = 4
+        return m
+    }
+
+    QuaxelDestructibleMaterial Foliage()
+    {
+        QuaxelDestructibleMaterial m
+        m.MaterialFlags = QuaxelVoxelMaterial.Foliage
+        m.Hardness = 4
+        m.Density = 180.0
+        m.Restitution = 0.15
+        m.Friction = 0.75
+        m.MinClumpVoxels = 4
+        m.MaxClumpSpan = 8
+        m.Connect26 = true
+        return m
+    }
+
+    QuaxelDestructibleMaterial Indestructible()
+    {
+        QuaxelDestructibleMaterial m
+        m.Hardness = 999999
+        m.Indestructible = true
+        return m
+    }
+}
+
+// Quaternion and inertia tensor helpers for 3D rigid bodies.
+QuaxelQuatMath
+#{
+    // Integrates orientation q by world-space angular velocity omega (rad/s) over dt.
+    quat Integrate(quat q, vec3 omega, float dt)
+    {
+        float speed = omega.Length()
+        if speed <= 0.00001 || dt <= 0.0 { return q }
+        float halfAngle = speed * dt * 0.5
+        float s = Math.Sin(halfAngle) / speed
+        quat dq = quat(omega.X * s, omega.Y * s, omega.Z * s, Math.Cos(halfAngle))
+        quat next = dq * q
+        return next.Normalize()
+    }
+
+    // Applies world-space inverse inertia tensor R * diag(localInvI) * R^T to v.
+    vec3 ApplyWorldInvInertia(quat orientation, vec3 localInvInertia, vec3 v)
+    {
+        vec3 local = orientation.Inverse().Rotate(v)
+        vec3 scaled = vec3(local.X * localInvInertia.X, local.Y * localInvInertia.Y, local.Z * localInvInertia.Z)
+        return orientation.Rotate(scaled)
+    }
+
+    // Computes solid cuboid inverse principal inertia from mass and half-extents.
+    vec3 BoxInvInertia(float mass, vec3 halfExtents)
+    {
+        if mass <= 0.0 { return vec3(0.0, 0.0, 0.0) }
+        float wx = Math.Max(0.05, halfExtents.X * 2.0)
+        float wy = Math.Max(0.05, halfExtents.Y * 2.0)
+        float wz = Math.Max(0.05, halfExtents.Z * 2.0)
+        float ix = mass * (wy * wy + wz * wz) / 12.0
+        float iy = mass * (wx * wx + wz * wz) / 12.0
+        float iz = mass * (wx * wx + wy * wy) / 12.0
+        return vec3(1.0 / Math.Max(0.0001, ix), 1.0 / Math.Max(0.0001, iy), 1.0 / Math.Max(0.0001, iz))
+    }
+
+    // World-space AABB half-extents enclosing an OBB with local halfExtents and orientation.
+    vec3 WorldAabbHalfExtents(quat orientation, vec3 halfExtents)
+    {
+        vec3 ax = orientation.Rotate(vec3(1.0, 0.0, 0.0))
+        vec3 ay = orientation.Rotate(vec3(0.0, 1.0, 0.0))
+        vec3 az = orientation.Rotate(vec3(0.0, 0.0, 1.0))
+        return vec3(
+            Math.Abs(ax.X) * halfExtents.X + Math.Abs(ay.X) * halfExtents.Y + Math.Abs(az.X) * halfExtents.Z,
+            Math.Abs(ax.Y) * halfExtents.X + Math.Abs(ay.Y) * halfExtents.Y + Math.Abs(az.Y) * halfExtents.Z,
+            Math.Abs(ax.Z) * halfExtents.X + Math.Abs(ay.Z) * halfExtents.Y + Math.Abs(az.Z) * halfExtents.Z)
+    }
+}
+
+// One simulated rigid-body voxel clump. Its volume is tightly centered on its
+// center of mass so Position and Orientation map directly to its QuaxelWorld node.
+QuaxelRigidBody
+{
+    int Id
+    bool Alive
+    int Node
+    int Volume
+    float VoxelSize = 0.0625
+    int MaterialFlags = 65
+    int Hardness = 12
+    int VoxelCount
+
+    vec3 Position
+    quat Orientation
+    vec3 LinearVelocity
+    vec3 AngularVelocity
+    vec3 HalfExtents
+    // Local-space positions of actual occupied surface voxels for real-voxel
+    // terrain and placement collisions (avoids hovering on empty OBB corners).
+    vec3 [14] SupportPoints
+    int SupportCount
+
+    float Mass = 1.0
+    float InvMass = 1.0
+    vec3 LocalInvInertia = vec3(1.0, 1.0, 1.0)
+    float Restitution = 0.22
+    float Friction = 0.68
+    float LinearDamping = 0.35
+    float AngularDamping = 0.55
+
+    // Sleep and terrain-chunk registration state.
+    bool Sleeping
+    bool Supported
+    float SleepTimer
+    int HomeChunkX
+    int HomeChunkZ
+    int ChunkMinX
+    int ChunkMaxX
+    int ChunkMinZ
+    int ChunkMaxZ
+    int ChunkRevisionChecksum
+    int ActiveStamp
+
+    Wake(int stamp)
+    {
+        Sleeping = false
+        SleepTimer = 0.0
+        ActiveStamp = stamp
+    }
+
+    // Updates mass and principal inverse inertia from voxel count, voxel size and density.
+    ConfigureMass(int voxels, float voxelSize, float density, vec3 halfExtents)
+    {
+        VoxelCount = Math.Max(1, voxels)
+        VoxelSize = voxelSize
+        HalfExtents = vec3(Math.Max(voxelSize * 0.5, halfExtents.X), Math.Max(voxelSize * 0.5, halfExtents.Y), Math.Max(voxelSize * 0.5, halfExtents.Z))
+        float cellVolume = voxelSize * voxelSize * voxelSize
+        Mass = Math.Clamp((float)VoxelCount * cellVolume * density, 0.25, 2500.0)
+        InvMass = 1.0 / Mass
+        LocalInvInertia = QuaxelQuatMath.BoxInvInertia(Mass, HalfExtents)
+    }
+}

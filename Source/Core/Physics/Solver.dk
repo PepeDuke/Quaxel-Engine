@@ -1,0 +1,142 @@
+// Sequential Impulse (Projected Gauss-Seidel) rigid-body constraint solver.
+// Default iteration count is 6 for crisp stacking, friction and bounce stability.
+QuaxelPhysicsSolver
+#{
+    #int DefaultIterations = 6
+    #float BaumgarteFactor = 0.22
+    #float PenetrationSlop = 0.005
+    #float RestitutionThreshold = 1.2
+
+    // Builds an orthonormal tangent basis (t1, t2) perpendicular to unit normal n.
+    TangentBasis(vec3 n, vec3& t1, vec3& t2)
+    {
+        if Math.Abs(n.X) < 0.7 {
+            t1 = Math.Normalize(vec3(0.0, -n.Z, n.Y))
+        } else {
+            t1 = Math.Normalize(vec3(-n.Z, 0.0, n.X))
+        }
+        t2 = n.Cross(t1)
+    }
+}
+
+QuaxelTerrain
+{
+    -float EffectiveMass(int a, int b, vec3 rA, vec3 rB, vec3 dir)
+    {
+        float k = 0.0
+        if !PhysicsBodies[a].Sleeping {
+            k += PhysicsBodies[a].InvMass
+            vec3 iA = QuaxelQuatMath.ApplyWorldInvInertia(PhysicsBodies[a].Orientation, PhysicsBodies[a].LocalInvInertia, rA.Cross(dir))
+            k += iA.Cross(rA).Dot(dir)
+        }
+        if b >= 0 && !PhysicsBodies[b].Sleeping {
+            k += PhysicsBodies[b].InvMass
+            vec3 iB = QuaxelQuatMath.ApplyWorldInvInertia(PhysicsBodies[b].Orientation, PhysicsBodies[b].LocalInvInertia, rB.Cross(dir))
+            k += iB.Cross(rB).Dot(dir)
+        }
+        return k > 0.000001 ? 1.0 / k | 0.0
+    }
+
+    -ApplyImpulsePair(int a, int b, bool dynA, bool dynB, vec3 rA, vec3 rB, vec3 impulse)
+    {
+        if dynA {
+            PhysicsBodies[a].LinearVelocity = PhysicsBodies[a].LinearVelocity + impulse * PhysicsBodies[a].InvMass
+            vec3 dOmegaA = QuaxelQuatMath.ApplyWorldInvInertia(PhysicsBodies[a].Orientation, PhysicsBodies[a].LocalInvInertia, rA.Cross(impulse))
+            PhysicsBodies[a].AngularVelocity = PhysicsBodies[a].AngularVelocity + dOmegaA
+        }
+        if dynB {
+            PhysicsBodies[b].LinearVelocity = PhysicsBodies[b].LinearVelocity - impulse * PhysicsBodies[b].InvMass
+            vec3 dOmegaB = QuaxelQuatMath.ApplyWorldInvInertia(PhysicsBodies[b].Orientation, PhysicsBodies[b].LocalInvInertia, rB.Cross(impulse))
+            PhysicsBodies[b].AngularVelocity = PhysicsBodies[b].AngularVelocity - dOmegaB
+        }
+    }
+
+    // Precomputes effective masses, tangent axes, Baumgarte bias and restitution.
+    -PrepareContacts(QuaxelContact []& contacts, float deltaSeconds)
+    {
+        if deltaSeconds <= 0.00001 { return }
+        float invDt = 1.0 / deltaSeconds
+        for c : 0; c < contacts.Len; c++ {
+            int a = contacts[c].BodyA
+            int b = contacts[c].BodyB
+            vec3 rA = contacts[c].Point - PhysicsBodies[a].Position
+            vec3 rB = b >= 0 ? contacts[c].Point - PhysicsBodies[b].Position | vec3(0.0, 0.0, 0.0)
+            vec3 n = contacts[c].Normal
+            vec3 t1 = vec3(1.0, 0.0, 0.0)
+            vec3 t2 = vec3(0.0, 0.0, 1.0)
+            QuaxelPhysicsSolver.TangentBasis(n, t1, t2)
+            contacts[c].Tangent1 = t1
+            contacts[c].Tangent2 = t2
+            contacts[c].NormalMass = EffectiveMass(a, b, rA, rB, n)
+            contacts[c].TangentMass1 = EffectiveMass(a, b, rA, rB, t1)
+            contacts[c].TangentMass2 = EffectiveMass(a, b, rA, rB, t2)
+            contacts[c].NormalImpulse = 0.0
+            contacts[c].TangentImpulse1 = 0.0
+            contacts[c].TangentImpulse2 = 0.0
+
+            float baumgarte = QuaxelPhysicsSolver.BaumgarteFactor * invDt * Math.Max(0.0, contacts[c].Penetration - QuaxelPhysicsSolver.PenetrationSlop)
+            vec3 vRel = PhysicsBodies[a].Sleeping ? vec3(0.0, 0.0, 0.0) | PhysicsBodies[a].LinearVelocity + PhysicsBodies[a].AngularVelocity.Cross(rA)
+            if b >= 0 && !PhysicsBodies[b].Sleeping { vRel = vRel - (PhysicsBodies[b].LinearVelocity + PhysicsBodies[b].AngularVelocity.Cross(rB)) }
+            float vn = vRel.Dot(n)
+            float bounce = vn < -QuaxelPhysicsSolver.RestitutionThreshold ? -contacts[c].Restitution * vn | 0.0
+            contacts[c].Bias = Math.Max(baumgarte, bounce)
+        }
+    }
+
+    // Runs `iterations` (default 6) sequential impulse passes over all active contacts.
+    -SolveVelocities(QuaxelContact []& contacts, int iterations)
+    {
+        int count = Math.Max(1, iterations)
+        for iter : 0; iter < count; iter++ {
+            for c : 0; c < contacts.Len; c++ {
+                int a = contacts[c].BodyA
+                int b = contacts[c].BodyB
+                bool dynA = !PhysicsBodies[a].Sleeping
+                bool dynB = b >= 0 && !PhysicsBodies[b].Sleeping
+                if !dynA && !dynB { continue }
+
+                vec3 rA = contacts[c].Point - PhysicsBodies[a].Position
+                vec3 rB = b >= 0 ? contacts[c].Point - PhysicsBodies[b].Position | vec3(0.0, 0.0, 0.0)
+
+                // 1. Normal non-penetration + restitution impulse (clamped >= 0).
+                vec3 vRel = dynA ? PhysicsBodies[a].LinearVelocity + PhysicsBodies[a].AngularVelocity.Cross(rA) | vec3(0.0, 0.0, 0.0)
+                if dynB { vRel = vRel - (PhysicsBodies[b].LinearVelocity + PhysicsBodies[b].AngularVelocity.Cross(rB)) }
+                float vn = vRel.Dot(contacts[c].Normal)
+                float dLambda = -(vn - contacts[c].Bias) * contacts[c].NormalMass
+                float oldNormal = contacts[c].NormalImpulse
+                float newNormal = Math.Max(0.0, oldNormal + dLambda)
+                contacts[c].NormalImpulse = newNormal
+                float deltaNormal = newNormal - oldNormal
+                if deltaNormal != 0.0 {
+                    ApplyImpulsePair(a, b, dynA, dynB, rA, rB, contacts[c].Normal * deltaNormal)
+                }
+
+                // 2. Coulomb friction along Tangent1 and Tangent2.
+                float maxFriction = contacts[c].Friction * contacts[c].NormalImpulse
+                if maxFriction > 0.0 {
+                    vRel = dynA ? PhysicsBodies[a].LinearVelocity + PhysicsBodies[a].AngularVelocity.Cross(rA) | vec3(0.0, 0.0, 0.0)
+                    if dynB { vRel = vRel - (PhysicsBodies[b].LinearVelocity + PhysicsBodies[b].AngularVelocity.Cross(rB)) }
+                    float vt1 = vRel.Dot(contacts[c].Tangent1)
+                    float oldT1 = contacts[c].TangentImpulse1
+                    float newT1 = Math.Clamp(oldT1 - vt1 * contacts[c].TangentMass1, -maxFriction, maxFriction)
+                    contacts[c].TangentImpulse1 = newT1
+                    float deltaT1 = newT1 - oldT1
+                    if deltaT1 != 0.0 {
+                        ApplyImpulsePair(a, b, dynA, dynB, rA, rB, contacts[c].Tangent1 * deltaT1)
+                    }
+
+                    vRel = dynA ? PhysicsBodies[a].LinearVelocity + PhysicsBodies[a].AngularVelocity.Cross(rA) | vec3(0.0, 0.0, 0.0)
+                    if dynB { vRel = vRel - (PhysicsBodies[b].LinearVelocity + PhysicsBodies[b].AngularVelocity.Cross(rB)) }
+                    float vt2 = vRel.Dot(contacts[c].Tangent2)
+                    float oldT2 = contacts[c].TangentImpulse2
+                    float newT2 = Math.Clamp(oldT2 - vt2 * contacts[c].TangentMass2, -maxFriction, maxFriction)
+                    contacts[c].TangentImpulse2 = newT2
+                    float deltaT2 = newT2 - oldT2
+                    if deltaT2 != 0.0 {
+                        ApplyImpulsePair(a, b, dynA, dynB, rA, rB, contacts[c].Tangent2 * deltaT2)
+                    }
+                }
+            }
+        }
+    }
+}

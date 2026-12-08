@@ -1,0 +1,442 @@
+// One contact point between BodyA (dynamic) and BodyB (dynamic, or -1 for static
+// terrain / placement geometry). Normal points from B toward A.
+QuaxelContact
+{
+    int BodyA = -1
+    int BodyB = -1
+    vec3 Point
+    vec3 Normal
+    float Penetration
+    float Restitution
+    float Friction
+
+    vec3 Tangent1
+    vec3 Tangent2
+    float NormalMass
+    float TangentMass1
+    float TangentMass2
+    float Bias
+    float NormalImpulse
+    float TangentImpulse1
+    float TangentImpulse2
+}
+
+// Narrowphase collision detection: 15-axis SAT OBB-vs-OBB with Sutherland-Hodgman
+// face clipping, plus real-voxel Terrain and Placement narrowphase on QuaxelTerrain.
+QuaxelCollision
+#{
+    #int MaxTerrainContactsPerBody = 4
+    #int MaxPairContacts = 4
+
+    // Computes the 8 world-space corners of an oriented bounding box.
+    ObbCorners(QuaxelRigidBody body, vec3 [8]& corners)
+    {
+        vec3 ax = body.Orientation.Rotate(vec3(body.HalfExtents.X, 0.0, 0.0))
+        vec3 ay = body.Orientation.Rotate(vec3(0.0, body.HalfExtents.Y, 0.0))
+        vec3 az = body.Orientation.Rotate(vec3(0.0, 0.0, body.HalfExtents.Z))
+        int k = 0
+        for sx : -1; sx <= 1; sx += 2 {
+            for sy : -1; sy <= 1; sy += 2 {
+                for sz : -1; sz <= 1; sz += 2 {
+                    corners[k] = body.Position + ax * (float)sx + ay * (float)sy + az * (float)sz
+                    k++
+                }
+            }
+        }
+    }
+
+    -float ProjectRadius(vec3 [3]& axes, vec3 half, vec3 axis)
+    {
+        return Math.Abs(axes[0].Dot(axis)) * half.X + Math.Abs(axes[1].Dot(axis)) * half.Y + Math.Abs(axes[2].Dot(axis)) * half.Z
+    }
+
+    -vec3 SupportPoint(vec3 center, vec3 [3]& axes, vec3 half, vec3 dir)
+    {
+        vec3 p = center
+        p = p + axes[0] * (axes[0].Dot(dir) >= 0.0 ? half.X | -half.X)
+        p = p + axes[1] * (axes[1].Dot(dir) >= 0.0 ? half.Y | -half.Y)
+        p = p + axes[2] * (axes[2].Dot(dir) >= 0.0 ? half.Z | -half.Z)
+        return p
+    }
+
+    -IncidentFace(vec3 center, vec3 [3]& axes, vec3 half, vec3 refNormal, vec3 [4]& outQuad)
+    {
+        int bestAxis = 0
+        float bestDot = 0.0
+        float bestSign = 1.0
+        for i : 0; i < 3; i++ {
+            float d = axes[i].Dot(refNormal)
+            if Math.Abs(d) > Math.Abs(bestDot) {
+                bestDot = d
+                bestAxis = i
+                bestSign = d > 0.0 ? -1.0 | 1.0
+            }
+        }
+        int u = (bestAxis + 1) % 3
+        int v = (bestAxis + 2) % 3
+        float hN = bestAxis == 0 ? half.X | (bestAxis == 1 ? half.Y | half.Z)
+        float hU = u == 0 ? half.X | (u == 1 ? half.Y | half.Z)
+        float hV = v == 0 ? half.X | (v == 1 ? half.Y | half.Z)
+        vec3 fc = center + axes[bestAxis] * (bestSign * hN)
+        vec3 du = axes[u] * hU
+        vec3 dv = axes[v] * hV
+        outQuad[0] = fc - du - dv
+        outQuad[1] = fc + du - dv
+        outQuad[2] = fc + du + dv
+        outQuad[3] = fc - du + dv
+    }
+
+    -int ClipAgainstPlane(vec3 [16]& inVerts, int inCount, vec3 normal, float offset, vec3 [16]& outVerts)
+    {
+        if inCount <= 0 { return 0 }
+        int outCount = 0
+        vec3 prev = inVerts[inCount - 1]
+        float prevDist = prev.Dot(normal) - offset
+        for i : 0; i < inCount; i++ {
+            vec3 cur = inVerts[i]
+            float curDist = cur.Dot(normal) - offset
+            if curDist <= 0.0 {
+                if prevDist > 0.0 && outCount < 16 {
+                    float t = prevDist / (prevDist - curDist)
+                    outVerts[outCount] = prev + (cur - prev) * t
+                    outCount++
+                }
+                if outCount < 16 {
+                    outVerts[outCount] = cur
+                    outCount++
+                }
+            } else if prevDist <= 0.0 && outCount < 16 {
+                float t = prevDist / (prevDist - curDist)
+                outVerts[outCount] = prev + (cur - prev) * t
+                outCount++
+            }
+            prev = cur
+            prevDist = curDist
+        }
+        return outCount
+    }
+
+    // Full 15-axis SAT OBB-vs-OBB narrowphase with Sutherland-Hodgman face clipping.
+    bool CollideBodyWithBody(QuaxelRigidBody a, int idxA, QuaxelRigidBody b, int idxB, QuaxelContact []& contacts)
+    {
+        vec3 [3] axesA
+        axesA[0] = a.Orientation.Rotate(vec3(1.0, 0.0, 0.0))
+        axesA[1] = a.Orientation.Rotate(vec3(0.0, 1.0, 0.0))
+        axesA[2] = a.Orientation.Rotate(vec3(0.0, 0.0, 1.0))
+
+        vec3 [3] axesB
+        axesB[0] = b.Orientation.Rotate(vec3(1.0, 0.0, 0.0))
+        axesB[1] = b.Orientation.Rotate(vec3(0.0, 1.0, 0.0))
+        axesB[2] = b.Orientation.Rotate(vec3(0.0, 0.0, 1.0))
+
+        vec3 toA = a.Position - b.Position
+        float minOverlap = 1000000.0
+        vec3 bestAxis = vec3(0.0, 1.0, 0.0)
+        int bestCode = -1
+
+        // 3 face axes of A (codes 0..2).
+        for i : 0; i < 3; i++ {
+            vec3 ax = axesA[i]
+            float rA = i == 0 ? a.HalfExtents.X | (i == 1 ? a.HalfExtents.Y | a.HalfExtents.Z)
+            float rB = ProjectRadius(axesB, b.HalfExtents, ax)
+            float overlap = rA + rB - Math.Abs(toA.Dot(ax))
+            if overlap <= 0.0 { return false }
+            if overlap < minOverlap {
+                minOverlap = overlap
+                bestAxis = ax
+                bestCode = i
+            }
+        }
+        // 3 face axes of B (codes 3..5).
+        for i : 0; i < 3; i++ {
+            vec3 ax = axesB[i]
+            float rA = ProjectRadius(axesA, a.HalfExtents, ax)
+            float rB = i == 0 ? b.HalfExtents.X | (i == 1 ? b.HalfExtents.Y | b.HalfExtents.Z)
+            float overlap = rA + rB - Math.Abs(toA.Dot(ax))
+            if overlap <= 0.0 { return false }
+            if overlap < minOverlap {
+                minOverlap = overlap
+                bestAxis = ax
+                bestCode = 3 + i
+            }
+        }
+        // 9 edge-cross axes (codes 6..14).
+        for i : 0; i < 3; i++ {
+            for j : 0; j < 3; j++ {
+                vec3 cross = axesA[i].Cross(axesB[j])
+                float lenSq = cross.Dot(cross)
+                if lenSq < 0.0001 { continue }
+                vec3 ax = cross * (1.0 / Math.Sqrt(lenSq))
+                float rA = ProjectRadius(axesA, a.HalfExtents, ax)
+                float rB = ProjectRadius(axesB, b.HalfExtents, ax)
+                float overlap = rA + rB - Math.Abs(toA.Dot(ax))
+                if overlap <= 0.0 { return false }
+                if overlap * 1.04 < minOverlap {
+                    minOverlap = overlap
+                    bestAxis = ax
+                    bestCode = 6 + i * 3 + j
+                }
+            }
+        }
+
+        if bestAxis.Dot(toA) < 0.0 { bestAxis = bestAxis * -1.0 }
+        float restitution = Math.Min(a.Restitution, b.Restitution)
+        float friction = Math.Sqrt(a.Friction * b.Friction)
+
+        if bestCode >= 6 {
+            vec3 ptA = SupportPoint(a.Position, axesA, a.HalfExtents, bestAxis * -1.0)
+            vec3 ptB = SupportPoint(b.Position, axesB, b.HalfExtents, bestAxis)
+            QuaxelContact c
+            c.BodyA = idxA
+            c.BodyB = idxB
+            c.Point = (ptA + ptB) * 0.5
+            c.Normal = bestAxis
+            c.Penetration = minOverlap
+            c.Restitution = restitution
+            c.Friction = friction
+            contacts += c
+            return true
+        }
+
+        bool refIsA = bestCode < 3
+        int refIdx = refIsA ? bestCode | bestCode - 3
+        vec3 refCenter = refIsA ? a.Position | b.Position
+        vec3 refHalf = refIsA ? a.HalfExtents | b.HalfExtents
+        vec3 refNormal = refIsA ? bestAxis * -1.0 | bestAxis
+        int uIdx = (refIdx + 1) % 3
+        int vIdx = (refIdx + 2) % 3
+        float refHN = refIdx == 0 ? refHalf.X | (refIdx == 1 ? refHalf.Y | refHalf.Z)
+        float refHU = uIdx == 0 ? refHalf.X | (uIdx == 1 ? refHalf.Y | refHalf.Z)
+        float refHV = vIdx == 0 ? refHalf.X | (vIdx == 1 ? refHalf.Y | refHalf.Z)
+        vec3 faceOrigin = refCenter + refNormal * refHN
+
+        vec3 [4] incQuad
+        if refIsA { IncidentFace(b.Position, axesB, b.HalfExtents, refNormal, incQuad) }
+        else { IncidentFace(a.Position, axesA, a.HalfExtents, refNormal, incQuad) }
+
+        vec3 [16] polyA
+        vec3 [16] polyB
+        for k : 0; k < 4; k++ { polyA[k] = incQuad[k] }
+        int count = 4
+        vec3 uAxis = refIsA ? axesA[uIdx] | axesB[uIdx]
+        vec3 vAxis = refIsA ? axesA[vIdx] | axesB[vIdx]
+        float foU = faceOrigin.Dot(uAxis)
+        float foV = faceOrigin.Dot(vAxis)
+        count = ClipAgainstPlane(polyA, count, uAxis, foU + refHU, polyB)
+        count = ClipAgainstPlane(polyB, count, uAxis * -1.0, -foU + refHU, polyA)
+        count = ClipAgainstPlane(polyA, count, vAxis, foV + refHV, polyB)
+        count = ClipAgainstPlane(polyB, count, vAxis * -1.0, -foV + refHV, polyA)
+
+        float refPlane = faceOrigin.Dot(refNormal)
+        int emitted = 0
+        for k : 0; k < count && emitted < MaxPairContacts; k++ {
+            vec3 v = polyA[k]
+            float sep = v.Dot(refNormal) - refPlane
+            if sep > 0.002 { continue }
+            QuaxelContact c
+            c.BodyA = idxA
+            c.BodyB = idxB
+            c.Point = v - refNormal * (sep * 0.5)
+            c.Normal = bestAxis
+            c.Penetration = Math.Max(0.001, -sep)
+            c.Restitution = restitution
+            c.Friction = friction
+            contacts += c
+            emitted++
+        }
+        if emitted == 0 {
+            QuaxelContact c
+            c.BodyA = idxA
+            c.BodyB = idxB
+            c.Point = (a.Position + b.Position) * 0.5
+            c.Normal = bestAxis
+            c.Penetration = minOverlap
+            c.Restitution = restitution
+            c.Friction = friction
+            contacts += c
+        }
+        return true
+    }
+}
+
+// Direct terrain and placement narrowphase contact generation on QuaxelTerrain.
+QuaxelTerrain
+{
+    // Collides a dynamic rigid body against terrain columns (ground, craters,
+    // and cliffs) using its real occupied voxel SupportPoints when available.
+    -CollideBodyWithTerrain(QuaxelRigidBody body, int bodyIndex, QuaxelContact []& contacts)
+    {
+        vec3 [14] samples
+        int sampleCount = 0
+        float cellMargin = 0.0
+        if body.SupportCount >= 4 {
+            sampleCount = Math.Min(14, body.SupportCount)
+            cellMargin = body.VoxelSize * 0.5
+            for i : 0; i < sampleCount; i++ {
+                samples[i] = body.Position + body.Orientation.Rotate(body.SupportPoints[i])
+            }
+        } else {
+            vec3 [8] corners
+            QuaxelCollision.ObbCorners(body, corners)
+            for i : 0; i < 8; i++ { samples[i] = corners[i] }
+            vec3 dy = body.Orientation.Rotate(vec3(0.0, -body.HalfExtents.Y, 0.0))
+            vec3 dx = body.Orientation.Rotate(vec3(-body.HalfExtents.X, 0.0, 0.0))
+            vec3 dz = body.Orientation.Rotate(vec3(0.0, 0.0, -body.HalfExtents.Z))
+            samples[8] = body.Position + dy
+            samples[9] = body.Position - dy
+            samples[10] = body.Position + dx
+            samples[11] = body.Position - dx
+            samples[12] = body.Position + dz
+            samples[13] = body.Position - dz
+            sampleCount = 14
+        }
+
+        float centerGround = TerrainHeightAt(body.Position.X, body.Position.Z)
+        QuaxelContact [14] found
+        int foundCount = 0
+
+        for i : 0; i < sampleCount; i++ {
+            vec3 p = samples[i]
+            float groundY = TerrainHeightAt(p.X, p.Z)
+            if groundY < -9000.0 { continue }
+            float bottomY = p.Y - cellMargin
+            float depth = groundY - bottomY
+            if depth <= 0.0 { continue }
+            QuaxelContact c
+            c.BodyA = bodyIndex
+            c.BodyB = -1
+            c.Restitution = body.Restitution
+            c.Friction = body.Friction
+            bool cliffWall = centerGround > -9000.0 && groundY > centerGround + 0.16 && body.Position.Y < groundY - 0.08 && depth > 0.18
+            if cliffWall {
+                vec3 horiz = vec3(body.Position.X - p.X, 0.0, body.Position.Z - p.Z)
+                float hLen = horiz.Length()
+                if hLen > 0.001 {
+                    c.Normal = horiz * (1.0 / hLen)
+                    c.Penetration = Math.Min(depth, QuaxelTerrain.Cell)
+                    c.Point = p
+                } else {
+                    c.Normal = TerrainNormalAt(p.X, p.Z)
+                    c.Penetration = depth
+                    c.Point = vec3(p.X, groundY, p.Z)
+                }
+            } else {
+                vec3 n = TerrainNormalAt(p.X, p.Z)
+                if n.Y > 0.92 { n = vec3(0.0, 1.0, 0.0) }
+                c.Normal = n
+                c.Penetration = depth
+                c.Point = vec3(p.X, groundY, p.Z)
+            }
+            found[foundCount] = c
+            foundCount++
+        }
+        if foundCount == 0 { return }
+
+        bool [14] used
+        int emitted = 0
+        while emitted < QuaxelCollision.MaxTerrainContactsPerBody && emitted < foundCount {
+            int best = -1
+            float bestDepth = -1.0
+            for i : 0; i < foundCount; i++ {
+                if used[i] { continue }
+                if found[i].Penetration > bestDepth {
+                    bestDepth = found[i].Penetration
+                    best = i
+                }
+            }
+            if best < 0 { break }
+            used[best] = true
+            bool tooClose = false
+            int baseIdx = (int)contacts.Len - emitted
+            for prev : baseIdx; prev < contacts.Len; prev++ {
+                vec3 d = contacts[prev].Point - found[best].Point
+                if d.Dot(d) < 0.0016 {
+                    tooClose = true
+                    break
+                }
+            }
+            if tooClose { continue }
+            contacts += found[best]
+            emitted++
+        }
+    }
+
+    // Collides a dynamic rigid body against nearby intact or partially carved
+    // terrain placements using their exact rotated VolumeModel voxel occupancy.
+    -CollideBodyWithPlacements(QuaxelWorld& world, QuaxelRigidBody body, int bodyIndex, QuaxelContact []& contacts)
+    {
+        vec3 aabbHalf = QuaxelQuatMath.WorldAabbHalfExtents(body.Orientation, body.HalfExtents)
+        int [] placements
+        int [] nodes
+        CollectPlacementsInBox(world, body.Position - aabbHalf, body.Position + aabbHalf, placements, nodes)
+        if nodes.Len == 0 { return }
+
+        vec3 [14] samples
+        int sampleCount = 0
+        if body.SupportCount >= 4 {
+            sampleCount = Math.Min(14, body.SupportCount)
+            for i : 0; i < sampleCount; i++ {
+                samples[i] = body.Position + body.Orientation.Rotate(body.SupportPoints[i])
+            }
+        } else {
+            vec3 [8] corners
+            QuaxelCollision.ObbCorners(body, corners)
+            for i : 0; i < 8; i++ { samples[i] = corners[i] }
+            samples[8] = body.Position
+            sampleCount = 9
+        }
+
+        for p : 0; p < nodes.Len; p++ {
+            int pNode = nodes[p]
+            int pVol = world.VolumeOf(pNode)
+            ivec3 cells = world.VolumeCells(pVol)
+            if cells.X <= 0 || cells.Y <= 0 || cells.Z <= 0 { continue }
+            mat4 volModel = world.VolumeModel(pNode)
+            if Math.Abs(volModel.Determinant()) < 0.0000001 { continue }
+            float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)cells.Y
+            if vox <= 0.0001 { continue }
+            mat4 invVol = volModel.Inverse()
+            vec3 nodeCenter = vec3(volModel[3][0], volModel[3][1], volModel[3][2])
+            int added = 0
+            for k : 0; k < sampleCount && added < 2; k++ {
+                vec3 pt = samples[k]
+                vec3 norm = vec3(invVol * vec4(pt, 1.0))
+                float fx = (norm.X + 0.5) * (float)cells.X
+                float fy = (norm.Y + 0.5) * (float)cells.Y
+                float fz = (norm.Z + 0.5) * (float)cells.Z
+                int vx = (int)Math.Floor(fx)
+                int vy = (int)Math.Floor(fy)
+                int vz = (int)Math.Floor(fz)
+                if vx < 0 || vy < 0 || vz < 0 || vx >= cells.X || vy >= cells.Y || vz >= cells.Z { continue }
+                if world.GetVoxel(pVol, vx, vy, vz) < 0 { continue }
+                vec3 normal = vec3(0.0, 1.0, 0.0)
+                float pen = vox * 0.5
+                if world.GetVoxel(pVol, vx, vy + 1, vz) < 0 && body.Position.Y >= pt.Y {
+                    normal = vec3(0.0, 1.0, 0.0)
+                    pen = ((float)(vy + 1) - fy) * vox
+                } else {
+                    vec3 flat = vec3(body.Position.X - nodeCenter.X, 0.0, body.Position.Z - nodeCenter.Z)
+                    float fLen = flat.Length()
+                    if fLen > 0.001 {
+                        normal = flat * (1.0 / fLen)
+                    } else {
+                        vec3 away = body.Position - pt
+                        float aLen = away.Length()
+                        if aLen > 0.001 { normal = away * (1.0 / aLen) }
+                    }
+                    pen = Math.Min(vox, Math.Max(0.01, vox * 0.5))
+                }
+                QuaxelContact c
+                c.BodyA = bodyIndex
+                c.BodyB = -1
+                c.Point = pt
+                c.Normal = normal
+                c.Penetration = Math.Max(0.002, pen)
+                c.Restitution = body.Restitution
+                c.Friction = body.Friction
+                contacts += c
+                added++
+            }
+        }
+    }
+}

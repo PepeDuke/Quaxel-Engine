@@ -120,6 +120,7 @@ QuaxelPerfRecorder
         GpuFrames.Clear()
         GpuTracing = QuaxelRenderer.StartGpuTrace()
         Recording = true
+        QuaxelPerfScope.Attach(Begin, End)
         QuaxelCpuProfile.UpdateEndFrameStages()
         return true
     }
@@ -138,6 +139,7 @@ QuaxelPerfRecorder
         Current = -1
         FrameOpen = false
         Recording = false
+        QuaxelPerfScope.Detach()
         ${ SharedRecording = false }
         if GpuTracing {
             long [] frames

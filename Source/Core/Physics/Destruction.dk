@@ -1,0 +1,1889 @@
+// 3D break geometry shapes for weapons, spells, projectiles and shockwaves.
+QuaxelBreakShape : int
+#@{
+    Sphere,
+    Capsule,
+    OrientedBox,
+    Ring,
+    Cone
+}
+
+// How detached clumps and loose debris are launched by a break event.
+QuaxelImpulseMode : int
+#@{
+    Directional,
+    RadialOutward,
+    Upward,
+    Shear
+}
+
+// Data-driven description of a single weapon swing, ability impact or blast.
+QuaxelBreakRequest
+{
+    QuaxelBreakShape Shape = QuaxelBreakShape.Sphere
+    vec3 Origin
+    // Capsule segment end point.
+    vec3 End
+    // Forward axis for Cone / Shear / Directional.
+    vec3 Direction = vec3(0.0, 0.0, 1.0)
+    // Orientation and half-extents for OrientedBox.
+    quat Orientation
+    vec3 HalfExtents = vec3(0.5, 0.5, 0.5)
+    // Primary radius (Sphere/Capsule/Ring outer/Cone length).
+    float Radius = 0.8
+    // Ring inner radius.
+    float InnerRadius
+    // Vertical height for Ring and Cone.
+    float Height = 1.6
+    // Cone half-angle in radians.
+    float HalfAngle = 0.7853982
+
+    // Attack/ability breaking value compared against target Hardness.
+    int BreakPower = 20
+    // Bitmask of QuaxelVoxelMaterial values this attack can damage.
+    int TargetFlags = 127
+    bool AllowTerrainCarve = false
+
+    QuaxelImpulseMode ImpulseMode = QuaxelImpulseMode.RadialOutward
+    vec3 ImpulseDirection = vec3(0.0, 0.0, 1.0)
+    float ImpulseStrength = 4.5
+    float UpwardLift = 2.4
+    float AngularImpulse = 4.5
+    // 0.0 = crisp blade cut; 0.35 = jagged fracture/explosion.
+    float CarveNoise = 0.2
+    // Target max voxel span per spawned rigid-body clump (0 uses material default).
+    int ClumpSize = 8
+    // When true, directly carved voxels also spawn physical clumps (not just detached islands).
+    bool CarveToDebris = true
+    int MaxClumpsPerHit = 12
+    // Optional terrain crater depth cap in terrain cells (0.125m each).
+    int MaxTerrainDrop = 5
+}
+
+QuaxelBreakResult
+{
+    bool HitAnything
+    int VoxelsRemoved
+    int ClumpsSpawned
+    int BodiesWoken
+    int TerrainColumnsCarved
+    vec3 HitCenter
+    int HitMaterialFlags
+}
+
+// Tracks where removed voxels of a carved/split node went (into a spawned
+// clump node ID > 0, or 0 if pulverized) so ECS attachments reconcile accurately.
+QuaxelDetachedClumpMap
+{
+    int [] X
+    int [] Y
+    int [] Z
+    int [] DestNode
+    int [] ClumpNodes
+    ivec3 [] ClumpMin
+    ivec3 [] ClumpDims
+}
+
+// Engine-level voxel destruction pipeline merged onto QuaxelTerrain:
+// Copy-on-Write placement & ECS node carving, exact ground-seeded connectivity
+// flood-fill, Voronoi clump subdivision, two-layer topsoil carving, and full
+// ECS attachment reconciliation.
+QuaxelTerrain
+{
+    // Template volume -> material profile registry.
+    -int [] DestructTemplateVolumes
+    -QuaxelDestructibleMaterial [] DestructTemplateMaterials
+    // Terrain surface ID -> material profile overrides.
+    -int [] DestructSurfaceIds
+    -QuaxelDestructibleMaterial [] DestructSurfaceMaterials
+    QuaxelDestructibleMaterial DefaultTerrainMaterial = QuaxelDestructibleMaterial.Earth()
+    QuaxelDestructibleMaterial MountainTerrainMaterial = QuaxelDestructibleMaterial.MountainRock()
+
+    // Copy-on-Write pool of editable placement & standalone ECS node volumes.
+    QuaxelVolumePool EditedPlacementPool
+    -int [] EditedPlacementIds
+    -int [] EditedPlacementVolumes
+    -int [] EditedNodeIds
+    -int [] EditedNodeVolumes
+    -int [] EditedNodeTemplates
+    int MaxEditedPlacements = 192
+
+    RegisterDestructibleVolume(int volume, QuaxelDestructibleMaterial mat)
+    {
+        if volume < 0 { return }
+        for i : 0; i < DestructTemplateVolumes.Len; i++ {
+            if DestructTemplateVolumes[i] == volume {
+                DestructTemplateMaterials[i] = mat
+                return
+            }
+        }
+        DestructTemplateVolumes += volume
+        DestructTemplateMaterials += mat
+    }
+
+    RegisterDestructibleSurface(int surfaceId, QuaxelDestructibleMaterial mat)
+    {
+        for i : 0; i < DestructSurfaceIds.Len; i++ {
+            if DestructSurfaceIds[i] == surfaceId {
+                DestructSurfaceMaterials[i] = mat
+                return
+            }
+        }
+        DestructSurfaceIds += surfaceId
+        DestructSurfaceMaterials += mat
+    }
+
+    bool MaterialOfVolume(int volume, QuaxelDestructibleMaterial& outMat)
+    {
+        for i : 0; i < DestructTemplateVolumes.Len; i++ {
+            if DestructTemplateVolumes[i] == volume {
+                outMat = DestructTemplateMaterials[i]
+                return true
+            }
+        }
+        return false
+    }
+
+    QuaxelDestructibleMaterial MaterialOfTerrain(int surfaceId, QuaxelTerrainKind kind)
+    {
+        if kind == QuaxelTerrainKind.Mountain || surfaceId == QuaxelTerrainSurface.Rock {
+            return MountainTerrainMaterial
+        }
+        for i : 0; i < DestructSurfaceIds.Len; i++ {
+            if DestructSurfaceIds[i] == surfaceId { return DestructSurfaceMaterials[i] }
+        }
+        return DefaultTerrainMaterial
+    }
+
+    // Releases all rigid bodies and CoW placement/node volumes back to pools on level travel.
+    ClearPhysicsAndDestruction(QuaxelWorld& world)
+    {
+        ClearPhysicsBodies(world)
+        for i : 0; i < EditedPlacementVolumes.Len; i++ {
+            EditedPlacementPool.Release(world, EditedPlacementVolumes[i])
+        }
+        EditedPlacementIds.Clear()
+        EditedPlacementVolumes.Clear()
+        for i : 0; i < EditedNodeVolumes.Len; i++ {
+            EditedPlacementPool.Release(world, EditedNodeVolumes[i])
+        }
+        EditedNodeIds.Clear()
+        EditedNodeVolumes.Clear()
+        EditedNodeTemplates.Clear()
+    }
+
+    ResetDestructionForNewWorld(QuaxelWorld& world)
+    {
+        ClearPhysicsBodies(world)
+        DebrisPool.ResetForNewWorld()
+        DestructTemplateVolumes.Clear()
+        DestructTemplateMaterials.Clear()
+        DestructSurfaceIds.Clear()
+        DestructSurfaceMaterials.Clear()
+        EditedPlacementIds.Clear()
+        EditedPlacementVolumes.Clear()
+        EditedNodeIds.Clear()
+        EditedNodeVolumes.Clear()
+        EditedNodeTemplates.Clear()
+        EditedPlacementPool.ResetForNewWorld()
+    }
+
+    -float DestructCellHash(int x, int y, int z)
+    {
+        int h = x * 73856093 ^ y * 19349663 ^ z * 83492791
+        h = (h ^ (h >> 13)) * 1274126177
+        h = (h ^ (h >> 16)) & 65535
+        return (float)h / 65536.0
+    }
+
+    -BreakRequestBounds(QuaxelBreakRequest req, vec3& outMin, vec3& outMax)
+    {
+        float noisePad = 1.0 + Math.Max(0.0, req.CarveNoise)
+        if req.Shape == QuaxelBreakShape.Sphere {
+            float r = req.Radius * noisePad
+            outMin = req.Origin - vec3(r, r, r)
+            outMax = req.Origin + vec3(r, r, r)
+            return
+        }
+        if req.Shape == QuaxelBreakShape.Capsule {
+            float r = req.Radius * noisePad
+            outMin = vec3(Math.Min(req.Origin.X, req.End.X) - r, Math.Min(req.Origin.Y, req.End.Y) - r, Math.Min(req.Origin.Z, req.End.Z) - r)
+            outMax = vec3(Math.Max(req.Origin.X, req.End.X) + r, Math.Max(req.Origin.Y, req.End.Y) + r, Math.Max(req.Origin.Z, req.End.Z) + r)
+            return
+        }
+        if req.Shape == QuaxelBreakShape.OrientedBox {
+            vec3 half = QuaxelQuatMath.WorldAabbHalfExtents(req.Orientation, req.HalfExtents * noisePad)
+            outMin = req.Origin - half
+            outMax = req.Origin + half
+            return
+        }
+        if req.Shape == QuaxelBreakShape.Ring {
+            float r = req.Radius * noisePad
+            float hy = Math.Max(0.3, req.Height * 0.5) * noisePad
+            outMin = req.Origin - vec3(r, hy, r)
+            outMax = req.Origin + vec3(r, hy, r)
+            return
+        }
+        float r = req.Radius * noisePad
+        float hy = Math.Max(req.Height * 0.5, r * 0.7)
+        outMin = req.Origin - vec3(r, hy, r)
+        outMax = req.Origin + vec3(r, hy, r)
+    }
+
+    -vec3 BreakRequestCenter(QuaxelBreakRequest req)
+    {
+        if req.Shape == QuaxelBreakShape.Capsule { return (req.Origin + req.End) * 0.5 }
+        return req.Origin
+    }
+
+    bool PointInBreakRequest(QuaxelBreakRequest req, vec3 point, float noiseUnit)
+    {
+        float scale = 1.0 + req.CarveNoise * (noiseUnit * 2.0 - 1.0)
+        if req.Shape == QuaxelBreakShape.Sphere {
+            float r = req.Radius * scale
+            vec3 d = point - req.Origin
+            return d.Dot(d) <= r * r
+        }
+        if req.Shape == QuaxelBreakShape.Capsule {
+            vec3 ab = req.End - req.Origin
+            float abLenSq = ab.Dot(ab)
+            float t = abLenSq > 0.00001 ? Math.Clamp((point - req.Origin).Dot(ab) / abLenSq, 0.0, 1.0) | 0.0
+            vec3 closest = req.Origin + ab * t
+            vec3 d = point - closest
+            float r = req.Radius * scale
+            return d.Dot(d) <= r * r
+        }
+        if req.Shape == QuaxelBreakShape.OrientedBox {
+            vec3 local = req.Orientation.Inverse().Rotate(point - req.Origin)
+            vec3 h = req.HalfExtents * scale
+            return Math.Abs(local.X) <= h.X && Math.Abs(local.Y) <= h.Y && Math.Abs(local.Z) <= h.Z
+        }
+        if req.Shape == QuaxelBreakShape.Ring {
+            float dy = Math.Abs(point.Y - req.Origin.Y)
+            if dy > req.Height * 0.5 * scale { return false }
+            float dist = Math.Hypot(point.X - req.Origin.X, point.Z - req.Origin.Z)
+            return dist >= req.InnerRadius && dist <= req.Radius * scale
+        }
+        vec3 delta = point - req.Origin
+        if Math.Abs(delta.Y) > Math.Max(req.Height * 0.5, req.Radius * 0.65) { return false }
+        float dist = Math.Hypot(delta.X, delta.Z)
+        if dist > req.Radius * scale { return false }
+        if dist < 0.15 { return true }
+        vec3 dir = Math.Normalize(vec3(req.Direction.X, 0.0, req.Direction.Z))
+        if dir.Length() < 0.01 { dir = vec3(0.0, 0.0, 1.0) }
+        float dot = (delta.X * dir.X + delta.Z * dir.Z) / dist
+        return dot >= Math.Cos(req.HalfAngle)
+    }
+
+    -ComputeBreakImpulse(QuaxelBreakRequest req, vec3 clumpPos, int seed, vec3& outLinVel, vec3& outAngVel)
+    {
+        float rx = DestructCellHash(seed, 17, 3) * 2.0 - 1.0
+        float ry = DestructCellHash(seed, 31, 7)
+        float rz = DestructCellHash(seed, 53, 11) * 2.0 - 1.0
+        vec3 center = BreakRequestCenter(req)
+        if req.ImpulseMode == QuaxelImpulseMode.Directional {
+            vec3 dir = Math.Normalize(req.ImpulseDirection)
+            if dir.Length() < 0.01 { dir = vec3(0.0, 0.0, 1.0) }
+            vec3 side = vec3(-dir.Z, 0.0, dir.X)
+            outLinVel = dir * req.ImpulseStrength + side * (rx * req.ImpulseStrength * 0.35) + vec3(0.0, req.UpwardLift * (0.7 + 0.6 * ry), 0.0)
+        } else if req.ImpulseMode == QuaxelImpulseMode.Upward {
+            vec3 away = vec3(clumpPos.X - center.X, 0.0, clumpPos.Z - center.Z)
+            if away.Length() > 0.02 { away = Math.Normalize(away) }
+            else { away = Math.Normalize(vec3(rx + 0.01, 0.0, rz)) }
+            outLinVel = away * (req.ImpulseStrength * 0.45) + vec3(0.0, req.UpwardLift + req.ImpulseStrength * (0.65 + 0.35 * ry), 0.0)
+        } else if req.ImpulseMode == QuaxelImpulseMode.Shear {
+            vec3 fwd = Math.Normalize(req.ImpulseDirection)
+            if fwd.Length() < 0.01 { fwd = vec3(0.0, 0.0, 1.0) }
+            vec3 right = vec3(-fwd.Z, 0.0, fwd.X)
+            float sideSign = (clumpPos - center).Dot(right) >= 0.0 ? 1.0 | -1.0
+            outLinVel = fwd * (req.ImpulseStrength * 0.75) + right * (sideSign * req.ImpulseStrength * 0.55) + vec3(0.0, req.UpwardLift * (0.6 + 0.5 * ry), 0.0)
+        } else {
+            vec3 away = clumpPos - center
+            vec3 flat = vec3(away.X, 0.0, away.Z)
+            if flat.Length() > 0.02 { flat = Math.Normalize(flat) }
+            else { flat = Math.Normalize(vec3(rx + 0.01, 0.0, rz)) }
+            outLinVel = flat * (req.ImpulseStrength * (0.75 + 0.45 * ry)) + vec3(0.0, req.UpwardLift * (0.65 + 0.6 * ry), 0.0)
+        }
+        outAngVel = vec3(rx * req.AngularImpulse, (ry * 2.0 - 1.0) * req.AngularImpulse * 0.6, rz * req.AngularImpulse)
+    }
+
+    -EmitPulverizedParticles(QuaxelWorld& world, vec3 at, vec3 dir, int avgColor, int count)
+    {
+        QuaxelEffectStyle style = QuaxelEffectStyle.Dust()
+        style.VoxelSize = 0.04
+        style.Burst = Math.Clamp(count * 3, 8, 48)
+        style.MaxParticles = style.Burst + 8
+        style.SpeedMin = 1.2
+        style.SpeedMax = 3.8
+        style.Spread = 95.0
+        style.Gravity = -9.5
+        style.Drag = 1.6
+        style.LifeMin = 0.25
+        style.LifeMax = 0.65
+        style.SizeStart = 1.0
+        style.SizeEnd = 0.35
+        style.ColorStart = avgColor
+        style.ColorMiddle = avgColor
+        style.ColorEnd = avgColor
+        style.Contact = QuaxelEffectContact.Bounce
+        style.Bounciness = 0.3
+        world.StartEffect(style, at, dir)
+    }
+
+    -int EnsureEditablePlacement(QuaxelWorld& world, int placementIndex)
+    {
+        QuaxelTerrainPlacement p = PlacementAt(placementIndex)
+        if p.ShownVolume >= 0 { return p.ShownVolume }
+        EditedPlacementPool.Capacity = MaxEditedPlacements
+        ivec3 dims = world.VolumeCells(p.Volume)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return -1 }
+        int edited = EditedPlacementPool.Acquire(world, dims.X, dims.Y, dims.Z)
+        if edited < 0 { return -1 }
+        if !world.CopyVolumeVoxels(p.Volume, edited) {
+            EditedPlacementPool.Release(world, edited)
+            return -1
+        }
+        if !ReplacePlacement(world, placementIndex, edited) {
+            EditedPlacementPool.Release(world, edited)
+            return -1
+        }
+        EditedPlacementIds += placementIndex
+        EditedPlacementVolumes += edited
+        return edited
+    }
+
+    -int EnsureEditableNode(QuaxelWorld& world, int node, int& outTemplateVol)
+    {
+        for i : 0; i < EditedNodeIds.Len; i++ {
+            if EditedNodeIds[i] == node {
+                outTemplateVol = EditedNodeTemplates[i]
+                return EditedNodeVolumes[i]
+            }
+        }
+        int curVol = world.VolumeOf(node)
+        outTemplateVol = curVol
+        ivec3 dims = world.VolumeCells(curVol)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return -1 }
+        EditedPlacementPool.Capacity = MaxEditedPlacements
+        int edited = EditedPlacementPool.Acquire(world, dims.X, dims.Y, dims.Z)
+        if edited < 0 { return -1 }
+        if !world.CopyVolumeVoxels(curVol, edited) {
+            EditedPlacementPool.Release(world, edited)
+            return -1
+        }
+        world.StopClip(node)
+        if !world.AttachVoxels(node, edited) {
+            EditedPlacementPool.Release(world, edited)
+            return -1
+        }
+        EditedNodeIds += node
+        EditedNodeVolumes += edited
+        EditedNodeTemplates += curVol
+        return edited
+    }
+
+    -int TemplateVolumeOfNode(QuaxelWorld& world, int node)
+    {
+        for i : 0; i < EditedNodeIds.Len; i++ {
+            if EditedNodeIds[i] == node { return EditedNodeTemplates[i] }
+        }
+        return world.VolumeOf(node)
+    }
+
+    -bool IsTerrainPlacementOrPhysicsNode(int node)
+    {
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if PhysicsBodies[i].Alive && PhysicsBodies[i].Node == node { return true }
+        }
+        for i : 0; i < Chunks.Len; i++ {
+            if !Chunks[i].Valid { continue }
+            for n : 0; n < Chunks[i].PlacementNodes.Len; n++ {
+                if Chunks[i].PlacementNodes[n] == node { return true }
+            }
+        }
+        return false
+    }
+
+    // True when parentNode has any ECS children, attached effects, PointLight, or AudioSource.
+    -bool HasAnyNodeAttachments(QuaxelWorld& world, int parentNode)
+    {
+        if parentNode <= 0 || !world.Exists(parentNode) { return false }
+        if world.Has(parentNode, QuaxelComponents.PointLight) || world.Has(parentNode, QuaxelComponents.AudioSource) { return true }
+        int [] kids
+        world.CollectDirectChildren(parentNode, kids)
+        if kids.Len > 0 { return true }
+        int [] effs
+        world.CollectEffectsOnNode(parentNode, effs)
+        return effs.Len > 0
+    }
+
+    // Computes world position and orientation of a sub-box [cMin..cMin+cDims)
+    // inside a parent volume (dims, volModel) or raw baseOrigin/baseOrientation.
+    -vec3 VoxelCenterWorld(mat4 volModel, ivec3 dims, float fx, float fy, float fz)
+    {
+        vec3 uvw = vec3(fx / (float)dims.X - 0.5, fy / (float)dims.Y - 0.5, fz / (float)dims.Z - 0.5)
+        return vec3(volModel * vec4(uvw, 1.0))
+    }
+
+    // Subdivides detached/carved voxels into Voronoi clumps <= ClumpSize and spawns rigid bodies.
+    // When recordMap is true, records every voxel's destination clump node (or 0 if pulverized).
+    -int SpawnVoxelClumps(QuaxelWorld& world, QuaxelBreakRequest req, QuaxelDestructibleMaterial mat, vec3 baseOrigin, quat baseOrientation, float voxelSize, int []& vx, int []& vy, int []& vz, int []& vColor, int maxToSpawn, bool recordMap, QuaxelDetachedClumpMap& clumpMap)
+    {
+        int total = (int)vx.Len
+        if total == 0 { return 0 }
+        if total < mat.MinClumpVoxels || maxToSpawn <= 0 {
+            vec3 avg = vec3(0.0, 0.0, 0.0)
+            for i : 0; i < total; i++ {
+                avg = avg + vec3((float)vx[i] + 0.5, (float)vy[i] + 0.5, (float)vz[i] + 0.5)
+                if recordMap {
+                    clumpMap.X += vx[i]
+                    clumpMap.Y += vy[i]
+                    clumpMap.Z += vz[i]
+                    clumpMap.DestNode += 0
+                }
+            }
+            avg = avg * (1.0 / (float)total) * voxelSize
+            EmitPulverizedParticles(world, baseOrigin + baseOrientation.Rotate(avg), vec3(0.0, 1.0, 0.0), vColor[0], total)
+            return 0
+        }
+
+        int minX = vx[0]
+        int maxX = vx[0]
+        int minY = vy[0]
+        int maxY = vy[0]
+        int minZ = vz[0]
+        int maxZ = vz[0]
+        for i : 1; i < total; i++ {
+            if vx[i] < minX { minX = vx[i] }
+            if vx[i] > maxX { maxX = vx[i] }
+            if vy[i] < minY { minY = vy[i] }
+            if vy[i] > maxY { maxY = vy[i] }
+            if vz[i] < minZ { minZ = vz[i] }
+            if vz[i] > maxZ { maxZ = vz[i] }
+        }
+        int spanX = maxX - minX + 1
+        int spanY = maxY - minY + 1
+        int spanZ = maxZ - minZ + 1
+        int targetSpan = Math.Max(3, req.ClumpSize > 0 ? req.ClumpSize | mat.MaxClumpSpan)
+
+        int nx = Math.Max(1, (spanX + targetSpan - 1) / targetSpan)
+        int ny = Math.Max(1, (spanY + targetSpan - 1) / targetSpan)
+        int nz = Math.Max(1, (spanZ + targetSpan - 1) / targetSpan)
+        while nx * ny * nz > maxToSpawn {
+            if ny >= nx && ny >= nz && ny > 1 { ny-- }
+            else if nx >= nz && nx > 1 { nx-- }
+            else if nz > 1 { nz-- }
+            else { break }
+        }
+        int seedCount = nx * ny * nz
+
+        vec3 [] seeds
+        for sx : 0; sx < nx; sx++ {
+            for sy : 0; sy < ny; sy++ {
+                for sz : 0; sz < nz; sz++ {
+                    float jx = (DestructCellHash(minX + sx * 13, minY + sy * 7, minZ + sz * 5) - 0.5) * 0.45
+                    float jy = (DestructCellHash(minX + sx * 3, minY + sy * 19, minZ + sz * 11) - 0.5) * 0.45
+                    float jz = (DestructCellHash(minX + sx * 17, minY + sy * 23, minZ + sz * 29) - 0.5) * 0.45
+                    float cx = (float)minX + ((float)sx + 0.5 + jx) * (float)spanX / (float)nx
+                    float cy = (float)minY + ((float)sy + 0.5 + jy) * (float)spanY / (float)ny
+                    float cz = (float)minZ + ((float)sz + 0.5 + jz) * (float)spanZ / (float)nz
+                    seeds += vec3(cx, cy, cz)
+                }
+            }
+        }
+
+        int [] assign
+        int [] clumpCounts
+        for s : 0; s < seedCount; s++ { clumpCounts += 0 }
+        for i : 0; i < total; i++ {
+            int best = 0
+            if seedCount > 1 {
+                float bestDist = 1000000000.0
+                float fx = (float)vx[i]
+                float fy = (float)vy[i]
+                float fz = (float)vz[i]
+                for s : 0; s < seedCount; s++ {
+                    float dx = fx - seeds[s].X
+                    float dy = fy - seeds[s].Y
+                    float dz = fz - seeds[s].Z
+                    float d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < bestDist {
+                        bestDist = d2
+                        best = s
+                    }
+                }
+            }
+            assign += best
+            clumpCounts[best]++
+        }
+
+        int spawned = 0
+        int particleBursts = 0
+        for s : 0; s < seedCount; s++ {
+            int count = clumpCounts[s]
+            if count == 0 { continue }
+            bool canSpawn = spawned < maxToSpawn && count >= mat.MinClumpVoxels
+            int spawnedNode = 0
+            if canSpawn {
+                int cMinX = 2147483647
+                int cMaxX = -2147483647
+                int cMinY = 2147483647
+                int cMaxY = -2147483647
+                int cMinZ = 2147483647
+                int cMaxZ = -2147483647
+                for i : 0; i < total; i++ {
+                    if assign[i] != s { continue }
+                    if vx[i] < cMinX { cMinX = vx[i] }
+                    if vx[i] > cMaxX { cMaxX = vx[i] }
+                    if vy[i] < cMinY { cMinY = vy[i] }
+                    if vy[i] > cMaxY { cMaxY = vy[i] }
+                    if vz[i] < cMinZ { cMinZ = vz[i] }
+                    if vz[i] > cMaxZ { cMaxZ = vz[i] }
+                }
+                int cw = cMaxX - cMinX + 1
+                int ch = cMaxY - cMinY + 1
+                int cd = cMaxZ - cMinZ + 1
+                int vol = AcquireDebrisVolume(world, cw, ch, cd)
+                if vol >= 0 {
+                    for i : 0; i < total; i++ {
+                        if assign[i] != s { continue }
+                        world.SetVoxel(vol, vx[i] - cMinX, vy[i] - cMinY, vz[i] - cMinZ, vColor[i])
+                    }
+                    vec3 localCenter = vec3(
+                        ((float)cMinX + (float)cw * 0.5) * voxelSize,
+                        ((float)cMinY + (float)ch * 0.5) * voxelSize,
+                        ((float)cMinZ + (float)cd * 0.5) * voxelSize)
+                    vec3 worldPos = baseOrigin + baseOrientation.Rotate(localCenter)
+                    vec3 halfExtents = vec3((float)cw * voxelSize * 0.5, (float)ch * voxelSize * 0.5, (float)cd * voxelSize * 0.5)
+                    vec3 linVel = vec3(0.0, 0.0, 0.0)
+                    vec3 angVel = vec3(0.0, 0.0, 0.0)
+                    ComputeBreakImpulse(req, worldPos, cMinX * 37 + cMinY * 17 + cMinZ * 13 + s * 7, linVel, angVel)
+                    int bodySlot = SpawnDebrisBody(world, vol, worldPos, baseOrientation, voxelSize, count, halfExtents, mat, linVel, angVel)
+                    if bodySlot >= 0 {
+                        spawned++
+                        spawnedNode = PhysicsBodyNode(bodySlot)
+                        if recordMap && spawnedNode > 0 {
+                            clumpMap.ClumpNodes += spawnedNode
+                            clumpMap.ClumpMin += ivec3(cMinX, cMinY, cMinZ)
+                            clumpMap.ClumpDims += ivec3(cw, ch, cd)
+                        }
+                    }
+                }
+            }
+            if spawnedNode == 0 && particleBursts < 3 {
+                EmitPulverizedParticles(world, baseOrigin + baseOrientation.Rotate(seeds[s] * voxelSize), vec3(0.0, 1.0, 0.0), vColor[0], count)
+                particleBursts++
+            }
+            if recordMap {
+                for i : 0; i < total; i++ {
+                    if assign[i] != s { continue }
+                    clumpMap.X += vx[i]
+                    clumpMap.Y += vy[i]
+                    clumpMap.Z += vz[i]
+                    clumpMap.DestNode += spawnedNode
+                }
+            }
+        }
+        return spawned
+    }
+
+    // Splits carved topsoil cells into 8-neighbor connected patches before
+    // spawning compact clods so scattered columns never form hollow sticks.
+    -int SpawnConnectedTopsoilClumps(QuaxelWorld& world, QuaxelBreakRequest req, QuaxelDestructibleMaterial mat, int []& vx, int []& vy, int []& vz, int []& vColor, int maxToSpawn)
+    {
+        int total = (int)vx.Len
+        if total == 0 { return 0 }
+        bool [] visited
+        for i : 0; i < total; i++ { visited += false }
+        quat identity
+        vec3 terrainOrigin = vec3(0.0, SurfaceY(0), 0.0)
+        QuaxelBreakRequest clumpReq = req
+        clumpReq.ClumpSize = Math.Min(req.ClumpSize > 0 ? req.ClumpSize | 4, 4)
+        QuaxelDetachedClumpMap unusedMap
+        int spawned = 0
+        int particleBursts = 0
+
+        for start : 0; start < total; start++ {
+            if visited[start] { continue }
+            int [] q
+            q += start
+            visited[start] = true
+            int [] px
+            int [] py
+            int [] pz
+            int [] pc
+            int qh = 0
+            while qh < q.Len {
+                int cur = q[qh]
+                qh++
+                px += vx[cur]
+                py += vy[cur]
+                pz += vz[cur]
+                pc += vColor[cur]
+                for other : 0; other < total; other++ {
+                    if visited[other] { continue }
+                    if Math.Abs(vx[other] - vx[cur]) <= 1 && Math.Abs(vy[other] - vy[cur]) <= 1 && Math.Abs(vz[other] - vz[cur]) <= 1 {
+                        visited[other] = true
+                        q += other
+                    }
+                }
+            }
+            int pMinX = px[0]
+            int pMaxX = px[0]
+            int pMinY = py[0]
+            int pMaxY = py[0]
+            int pMinZ = pz[0]
+            int pMaxZ = pz[0]
+            for m : 1; m < px.Len; m++ {
+                if px[m] < pMinX { pMinX = px[m] }
+                if px[m] > pMaxX { pMaxX = px[m] }
+                if py[m] < pMinY { pMinY = py[m] }
+                if py[m] > pMaxY { pMaxY = py[m] }
+                if pz[m] < pMinZ { pMinZ = pz[m] }
+                if pz[m] > pMaxZ { pMaxZ = pz[m] }
+            }
+            // Reject tall single-column 1xNx1 slivers so they turn into crisp
+            // rock/soil particles instead of spawning thin vertical sticks.
+            bool skinnyStick = pMinX == pMaxX && pMinZ == pMaxZ && (pMaxY - pMinY) >= 2
+            if !skinnyStick && spawned < maxToSpawn && px.Len >= mat.MinClumpVoxels {
+                spawned += SpawnVoxelClumps(world, clumpReq, mat, terrainOrigin, identity, QuaxelTerrain.Cell, px, py, pz, pc, maxToSpawn - spawned, false, unusedMap)
+            } else if particleBursts < 3 {
+                vec3 mid = vec3(((float)px[0] + 0.5) * QuaxelTerrain.Cell, SurfaceY(py[0]) + QuaxelTerrain.Cell * 0.5, ((float)pz[0] + 0.5) * QuaxelTerrain.Cell)
+                EmitPulverizedParticles(world, mid, vec3(0.0, 1.0, 0.0), pc[0], (int)px.Len)
+                particleBursts++
+            }
+        }
+        return spawned
+    }
+
+    // Exact 1-voxel connectivity flood-fill from verified ground-contact base
+    // cells (y <= 2 and resting on terrain). Guarantees 100% of unanchored
+    // islands are erased from activeVol (zero floating voxels ever), spawning
+    // rigid-body clumps largest-first and turning overflow/twigs into particles.
+    -int DetachUnsupportedIslands(QuaxelWorld& world, int parentNode, int activeVol, QuaxelDestructibleMaterial mat, QuaxelBreakRequest req, int maxClumps, bool recordMap, QuaxelDetachedClumpMap& clumpMap)
+    {
+        if !mat.StructuralCollapse || !mat.AnchoredToGround { return 0 }
+        QuaxelVolumeBounds tight = world.TightVolumeBounds(activeVol)
+        if !tight.Occupied { return 0 }
+        ivec3 dims = tight.Dims
+        int spanX = tight.High.X - tight.Low.X
+        int spanY = tight.High.Y - tight.Low.Y
+        int spanZ = tight.High.Z - tight.Low.Z
+        if spanX <= 0 || spanY <= 0 || spanZ <= 0 { return 0 }
+
+        mat4 volModel = world.VolumeModel(parentNode)
+        if Math.Abs(volModel.Determinant()) < 0.0000001 { return 0 }
+        quat worldOrient = world.RotationFromMatrix(world.ModelMatrix(parentNode))
+        float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)dims.Y
+        if vox <= 0.0001 { return 0 }
+        vec3 centerW = vec3(volModel[3][0], volModel[3][1], volModel[3][2])
+        vec3 gridOrigin = centerW - worldOrient.Rotate(vec3((float)dims.X * vox * 0.5, (float)dims.Y * vox * 0.5, (float)dims.Z * vox * 0.5))
+
+        int gTotal = spanX * spanY * spanZ
+        int [] grid
+        for i : 0; i < gTotal; i++ { grid += -1 }
+
+        int [] queue
+        // Anchor ONLY to original volume ground-contact layer (y <= 2) verified against terrain.
+        // Never anchor relative to tight.Low.Y, which jumps up when a trunk/base is cut!
+        int anchorMaxY = Math.Min(dims.Y - 1, 2)
+        for z : tight.Low.Z; z < tight.High.Z; z++ {
+            int gz = z - tight.Low.Z
+            for y : tight.Low.Y; y < tight.High.Y; y++ {
+                int gy = y - tight.Low.Y
+                for x : tight.Low.X; x < tight.High.X; x++ {
+                    if world.VolumeBlockOccupancy(activeVol, x, y, z, 8) == 0 {
+                        x = (x / 8) * 8 + 7
+                        continue
+                    }
+                    if world.GetVoxel(activeVol, x, y, z) < 0 { continue }
+                    int gx = x - tight.Low.X
+                    int cellIdx = gx + spanX * (gy + spanY * gz)
+                    bool anchored = false
+                    if y <= anchorMaxY {
+                        vec3 cellW = VoxelCenterWorld(volModel, dims, (float)x + 0.5, (float)y + 0.5, (float)z + 0.5)
+                        float terrainY = TerrainHeightAt(cellW.X, cellW.Z)
+                        if terrainY < -9000.0 || cellW.Y <= terrainY + 0.25 { anchored = true }
+                    }
+                    if anchored {
+                        grid[cellIdx] = 1
+                        queue += cellIdx
+                    } else {
+                        grid[cellIdx] = 0
+                    }
+                }
+            }
+        }
+
+        int head = 0
+        int [6] dx6 = {1, -1, 0, 0, 0, 0}
+        int [6] dy6 = {0, 0, 1, -1, 0, 0}
+        int [6] dz6 = {0, 0, 0, 0, 1, -1}
+        while head < queue.Len {
+            int cur = queue[head]
+            head++
+            int gx = cur % spanX
+            int rem = cur / spanX
+            int gy = rem % spanY
+            int gz = rem / spanY
+            if mat.Connect26 {
+                for oz : -1; oz <= 1; oz++ {
+                    int nz = gz + oz
+                    if nz < 0 || nz >= spanZ { continue }
+                    for oy : -1; oy <= 1; oy++ {
+                        int ny = gy + oy
+                        if ny < 0 || ny >= spanY { continue }
+                        for ox : -1; ox <= 1; ox++ {
+                            if ox == 0 && oy == 0 && oz == 0 { continue }
+                            int nx = gx + ox
+                            if nx < 0 || nx >= spanX { continue }
+                            int nIdx = nx + spanX * (ny + spanY * nz)
+                            if grid[nIdx] != 0 { continue }
+                            grid[nIdx] = 1
+                            queue += nIdx
+                        }
+                    }
+                }
+            } else {
+                for d : 0; d < 6; d++ {
+                    int nx = gx + dx6[d]
+                    int ny = gy + dy6[d]
+                    int nz = gz + dz6[d]
+                    if nx < 0 || ny < 0 || nz < 0 || nx >= spanX || ny >= spanY || nz >= spanZ { continue }
+                    int nIdx = nx + spanX * (ny + spanY * nz)
+                    if grid[nIdx] != 0 { continue }
+                    grid[nIdx] = 1
+                    queue += nIdx
+                }
+            }
+        }
+
+        // Visit and IMMEDIATELY ERASE 100% of detached islands from activeVol,
+        // collecting them so largest real pieces claim rigid-body slots first.
+        int [] allX
+        int [] allY
+        int [] allZ
+        int [] allC
+        int [] islandStart
+        int [] islandLen
+        int nextLabel = 2
+
+        for start : 0; start < gTotal; start++ {
+            if grid[start] != 0 { continue }
+            int label = nextLabel
+            nextLabel++
+            queue.Clear()
+            grid[start] = label
+            queue += start
+            int qh = 0
+            int startOffset = (int)allX.Len
+            while qh < queue.Len {
+                int cur = queue[qh]
+                qh++
+                int gx = cur % spanX
+                int rem = cur / spanX
+                int gy = rem % spanY
+                int gz = rem / spanY
+                int cx = tight.Low.X + gx
+                int cy = tight.Low.Y + gy
+                int cz = tight.Low.Z + gz
+                int color = world.GetVoxel(activeVol, cx, cy, cz)
+                if color >= 0 {
+                    allX += cx
+                    allY += cy
+                    allZ += cz
+                    allC += color
+                    world.SetVoxel(activeVol, cx, cy, cz, -1)
+                }
+                if mat.Connect26 {
+                    for oz : -1; oz <= 1; oz++ {
+                        int nz = gz + oz
+                        if nz < 0 || nz >= spanZ { continue }
+                        for oy : -1; oy <= 1; oy++ {
+                            int ny = gy + oy
+                            if ny < 0 || ny >= spanY { continue }
+                            for ox : -1; ox <= 1; ox++ {
+                                if ox == 0 && oy == 0 && oz == 0 { continue }
+                                int nx = gx + ox
+                                if nx < 0 || nx >= spanX { continue }
+                                int nIdx = nx + spanX * (ny + spanY * nz)
+                                if grid[nIdx] != 0 { continue }
+                                grid[nIdx] = label
+                                queue += nIdx
+                            }
+                        }
+                    }
+                } else {
+                    for d : 0; d < 6; d++ {
+                        int nx = gx + dx6[d]
+                        int ny = gy + dy6[d]
+                        int nz = gz + dz6[d]
+                        if nx < 0 || ny < 0 || nz < 0 || nx >= spanX || ny >= spanY || nz >= spanZ { continue }
+                        int nIdx = nx + spanX * (ny + spanY * nz)
+                        if grid[nIdx] != 0 { continue }
+                        grid[nIdx] = label
+                        queue += nIdx
+                    }
+                }
+            }
+            int count = (int)allX.Len - startOffset
+            if count > 0 {
+                islandStart += startOffset
+                islandLen += count
+            }
+        }
+
+        if islandStart.Len == 0 { return 0 }
+
+        // Process islands largest-first so main canopies/trunks/bowls always get rigid bodies.
+        bool [] handled
+        for k : 0; k < islandStart.Len; k++ { handled += false }
+        int spawned = 0
+        int overflowParticles = 0
+        for pass : 0; pass < islandStart.Len; pass++ {
+            int best = -1
+            int bestCount = -1
+            for k : 0; k < islandStart.Len; k++ {
+                if handled[k] { continue }
+                if islandLen[k] > bestCount {
+                    bestCount = islandLen[k]
+                    best = (int)k
+                }
+            }
+            if best < 0 { break }
+            handled[best] = true
+            int off = islandStart[best]
+            int len = islandLen[best]
+            if spawned < maxClumps && len >= mat.MinClumpVoxels {
+                int [] ix
+                int [] iy
+                int [] iz
+                int [] ic
+                for m : 0; m < len; m++ {
+                    ix += allX[off + m]
+                    iy += allY[off + m]
+                    iz += allZ[off + m]
+                    ic += allC[off + m]
+                }
+                spawned += SpawnVoxelClumps(world, req, mat, gridOrigin, worldOrient, vox, ix, iy, iz, ic, maxClumps - spawned, recordMap, clumpMap)
+            } else {
+                if overflowParticles < 3 {
+                    vec3 mid = VoxelCenterWorld(volModel, dims, (float)allX[off] + 0.5, (float)allY[off] + 0.5, (float)allZ[off] + 0.5)
+                    EmitPulverizedParticles(world, mid, vec3(0.0, 1.0, 0.0), allC[off], len)
+                    overflowParticles++
+                }
+                if recordMap {
+                    for m : 0; m < len; m++ {
+                        clumpMap.X += allX[off + m]
+                        clumpMap.Y += allY[off + m]
+                        clumpMap.Z += allZ[off + m]
+                        clumpMap.DestNode += 0
+                    }
+                }
+            }
+        }
+        return spawned
+    }
+
+    // Determines whether an attachment anchored at anchorVoxel (in 0..dims) is:
+    //   -1 : still supported by solid voxels in activeVol
+    //  > 0 : carried by spawned clump node ID (sets outClumpIdx)
+    //    0 : pulverized / lost all support
+    -int ResolveVoxelSupport(QuaxelWorld& world, int activeVol, vec3 anchorVoxel, int searchRadius, QuaxelDetachedClumpMap& clumpMap, int& outClumpIdx)
+    {
+        outClumpIdx = -1
+        if activeVol >= 0 {
+            ivec3 dims = world.VolumeCells(activeVol)
+            if dims.X > 0 && dims.Y > 0 && dims.Z > 0 {
+                int cx = (int)Math.Floor(anchorVoxel.X)
+                int cy = (int)Math.Floor(anchorVoxel.Y)
+                int cz = (int)Math.Floor(anchorVoxel.Z)
+                int r = Math.Max(0, searchRadius)
+                int x0 = Math.Max(0, cx - r)
+                int x1 = Math.Min(dims.X - 1, cx + r)
+                int y0 = Math.Max(0, cy - r)
+                int y1 = Math.Min(dims.Y - 1, cy + r)
+                int z0 = Math.Max(0, cz - r)
+                int z1 = Math.Min(dims.Z - 1, cz + r)
+                for z : z0; z <= z1; z++ {
+                    for y : y0; y <= y1; y++ {
+                        for x : x0; x <= x1; x++ {
+                            if world.GetVoxel(activeVol, x, y, z) >= 0 { return -1 }
+                        }
+                    }
+                }
+            }
+        }
+        float maxDist = (float)(searchRadius + (activeVol < 0 ? 6 | 3))
+        float bestDistSq = maxDist * maxDist
+        int bestNode = 0
+        for i : 0; i < clumpMap.X.Len; i++ {
+            float dx = (float)clumpMap.X[i] + 0.5 - anchorVoxel.X
+            float dy = (float)clumpMap.Y[i] + 0.5 - anchorVoxel.Y
+            float dz = (float)clumpMap.Z[i] + 0.5 - anchorVoxel.Z
+            float d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= bestDistSq {
+                bestDistSq = d2
+                bestNode = clumpMap.DestNode[i]
+            }
+        }
+        if bestNode > 0 {
+            for k : 0; k < clumpMap.ClumpNodes.Len; k++ {
+                if clumpMap.ClumpNodes[k] == bestNode {
+                    outClumpIdx = (int)k
+                    return bestNode
+                }
+            }
+        }
+        return 0
+    }
+
+    // Converts a child voxel node whose parent backing was pulverized into its
+    // own independent dynamic rigid-body clump (for ReparentOrPhysics policy).
+    -PromoteChildToPhysicsBody(QuaxelWorld& world, int childNode, QuaxelBreakRequest req, QuaxelDestructibleMaterial mat)
+    {
+        if !world.Has(childNode, QuaxelComponents.Voxels) || !world.Has(childNode, QuaxelComponents.Transform) {
+            world.DestroyNode(childNode)
+            return
+        }
+        int srcVol = world.VolumeOf(childNode)
+        QuaxelVolumeBounds tight = world.TightVolumeBounds(srcVol)
+        if !tight.Occupied {
+            world.DestroyNode(childNode)
+            return
+        }
+        int cw = tight.High.X - tight.Low.X
+        int ch = tight.High.Y - tight.Low.Y
+        int cd = tight.High.Z - tight.Low.Z
+        int vol = AcquireDebrisVolume(world, cw, ch, cd)
+        if vol < 0 {
+            world.DestroyNode(childNode)
+            return
+        }
+        int voxCount = 0
+        for z : tight.Low.Z; z < tight.High.Z; z++ {
+            for y : tight.Low.Y; y < tight.High.Y; y++ {
+                for x : tight.Low.X; x < tight.High.X; x++ {
+                    int color = world.GetVoxel(srcVol, x, y, z)
+                    if color < 0 { continue }
+                    world.SetVoxel(vol, x - tight.Low.X, y - tight.Low.Y, z - tight.Low.Z, color)
+                    voxCount++
+                }
+            }
+        }
+        mat4 childModel = world.ModelMatrix(childNode)
+        mat4 volModel = world.VolumeModel(childNode)
+        quat worldOrient = world.RotationFromMatrix(childModel)
+        float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)Math.Max(1, tight.Dims.Y)
+        vec3 worldPos = VoxelCenterWorld(volModel, tight.Dims, (float)tight.Low.X + (float)cw * 0.5, (float)tight.Low.Y + (float)ch * 0.5, (float)tight.Low.Z + (float)cd * 0.5)
+        vec3 halfExtents = vec3((float)cw * vox * 0.5, (float)ch * vox * 0.5, (float)cd * vox * 0.5)
+        vec3 linVel = vec3(0.0, 0.0, 0.0)
+        vec3 angVel = vec3(0.0, 0.0, 0.0)
+        ComputeBreakImpulse(req, worldPos, childNode * 41 + 13, linVel, angVel)
+        int bodySlot = SpawnDebrisBody(world, vol, worldPos, worldOrient, vox, voxCount, halfExtents, mat, linVel, angVel)
+        int newBodyNode = PhysicsBodyNode(bodySlot)
+        if newBodyNode > 0 {
+            int [] grandKids
+            world.CollectDirectChildren(childNode, grandKids)
+            for gk : 0; gk < grandKids.Len; gk++ {
+                world.TransferNodeToParent(grandKids[gk], newBodyNode)
+            }
+            int [] effs
+            world.CollectEffectsOnNode(childNode, effs)
+            for e : 0; e < effs.Len; e++ {
+                vec3 off = world.EffectLocalOffset(effs[e])
+                world.TransferEffectToNode(effs[e], newBodyNode, off, vec3(0.0, 0.0, 0.0), false, true)
+            }
+            if world.Has(childNode, QuaxelComponents.PointLight) {
+                QuaxelPointLight light = world.GetPointLight(childNode)
+                world.SetPointLight(newBodyNode, light)
+                world.SetPointLightBurnout(newBodyNode, 2.5)
+                world.RemovePointLight(childNode)
+            }
+            world.TransferAudioToNode(childNode, newBodyNode)
+        }
+        world.DestroyNode(childNode)
+    }
+
+    // Reconciles direct ECS children, node-bound effects, PointLights, and
+    // AudioSources on parentNode after carving/splitting voxels. Pass activeVol < 0
+    // when parentNode is being completely shattered (e.g. secondary debris shatter).
+    -ReconcileNodeAttachments(QuaxelWorld& world, int parentNode, int activeVol, ivec3 parentDims, QuaxelBreakRequest req, QuaxelDestructibleMaterial mat, QuaxelDetachedClumpMap& clumpMap)
+    {
+        if parentNode <= 0 || !world.Exists(parentNode) { return }
+        vec3 halfDims = vec3((float)parentDims.X * 0.5, (float)parentDims.Y * 0.5, (float)parentDims.Z * 0.5)
+
+        // 1. Direct child nodes.
+        int [] children
+        world.CollectDirectChildren(parentNode, children)
+        for i : 0; i < children.Len; i++ {
+            int child = children[i]
+            QuaxelAttachBreakPolicy policy = world.GetAttachBreakPolicy(child)
+            vec3 anchor = world.HasVoxelAnchor(child) ? world.GetVoxelAnchor(child) | (world.GetPosition(child) + halfDims)
+            int clumpIdx = -1
+            int dest = ResolveVoxelSupport(world, activeVol, anchor, 3, clumpMap, clumpIdx)
+            if dest == -1 { continue }
+            if dest > 0 && clumpIdx >= 0 {
+                if policy == QuaxelAttachBreakPolicy.DestroyOnCarve {
+                    world.DestroyNode(child)
+                } else if policy == QuaxelAttachBreakPolicy.DetachAlways {
+                    world.TransferNodeToParent(child, 0)
+                } else {
+                    if world.TransferNodeToParent(child, dest) {
+                        ivec3 cMin = clumpMap.ClumpMin[clumpIdx]
+                        world.SetVoxelAnchor(child, vec3(anchor.X - (float)cMin.X, anchor.Y - (float)cMin.Y, anchor.Z - (float)cMin.Z))
+                    }
+                }
+            } else {
+                if policy == QuaxelAttachBreakPolicy.ReparentOrPhysics && world.Has(child, QuaxelComponents.Voxels) {
+                    PromoteChildToPhysicsBody(world, child, req, mat)
+                } else if policy == QuaxelAttachBreakPolicy.DetachAlways {
+                    world.TransferNodeToParent(child, 0)
+                } else {
+                    world.DestroyNode(child)
+                }
+            }
+        }
+
+        // 2. Node-bound GPU voxel effects (fire, smoke, embers, etc.).
+        int [] effects
+        world.CollectEffectsOnNode(parentNode, effects)
+        for i : 0; i < effects.Len; i++ {
+            int eff = effects[i]
+            vec3 localOff = world.EffectLocalOffset(eff)
+            vec3 anchor = world.EffectHasLocalAnchor(eff) ? world.EffectLocalAnchor(eff) | (localOff + halfDims)
+            int clumpIdx = -1
+            int dest = ResolveVoxelSupport(world, activeVol, anchor, 3, clumpMap, clumpIdx)
+            if dest == -1 { continue }
+            if dest > 0 && clumpIdx >= 0 {
+                ivec3 cMin = clumpMap.ClumpMin[clumpIdx]
+                ivec3 cDims = clumpMap.ClumpDims[clumpIdx]
+                vec3 voxelPos = localOff + halfDims
+                vec3 newOff = vec3(
+                    voxelPos.X - (float)cMin.X - (float)cDims.X * 0.5,
+                    voxelPos.Y - (float)cMin.Y - (float)cDims.Y * 0.5,
+                    voxelPos.Z - (float)cMin.Z - (float)cDims.Z * 0.5)
+                vec3 newAnchor = vec3(anchor.X - (float)cMin.X, anchor.Y - (float)cMin.Y, anchor.Z - (float)cMin.Z)
+                world.TransferEffectToNode(eff, dest, newOff, newAnchor, true, true)
+            } else {
+                world.StopEffect(eff)
+            }
+        }
+
+        // 3. PointLight and AudioSource (e.g. brazier light + fire crackle).
+        bool hadLight = world.Has(parentNode, QuaxelComponents.PointLight)
+        if hadLight {
+            QuaxelPointLight light = world.GetPointLight(parentNode)
+            vec3 anchor = world.HasPointLightAnchor(parentNode) ? world.GetPointLightAnchor(parentNode) | (light.Offset + halfDims)
+            int clumpIdx = -1
+            int dest = ResolveVoxelSupport(world, activeVol, anchor, 3, clumpMap, clumpIdx)
+            // Fallback for unanchored lights hovering above a bowl/hearth: search down up to 8 voxels.
+            if dest == 0 && !world.HasPointLightAnchor(parentNode) {
+                for drop : 2; drop <= 8 && dest == 0; drop += 2 {
+                    dest = ResolveVoxelSupport(world, activeVol, anchor - vec3(0.0, (float)drop, 0.0), 3, clumpMap, clumpIdx)
+                }
+            }
+            if dest > 0 && clumpIdx >= 0 {
+                ivec3 cMin = clumpMap.ClumpMin[clumpIdx]
+                ivec3 cDims = clumpMap.ClumpDims[clumpIdx]
+                vec3 lightVox = light.Offset + halfDims
+                light.Offset = vec3(
+                    lightVox.X - (float)cMin.X - (float)cDims.X * 0.5,
+                    lightVox.Y - (float)cMin.Y - (float)cDims.Y * 0.5,
+                    lightVox.Z - (float)cMin.Z - (float)cDims.Z * 0.5)
+                world.SetPointLight(dest, light)
+                world.SetPointLightAnchor(dest, vec3(anchor.X - (float)cMin.X, anchor.Y - (float)cMin.Y, anchor.Z - (float)cMin.Z))
+                world.SetPointLightBurnout(dest, 2.5)
+                world.RemovePointLight(parentNode)
+                world.TransferAudioToNode(parentNode, dest)
+            } else if dest == 0 {
+                world.RemovePointLight(parentNode)
+                world.RemoveAudioSource(parentNode)
+            }
+        } else if world.Has(parentNode, QuaxelComponents.AudioSource) {
+            bool parentEmpty = activeVol < 0
+            if !parentEmpty {
+                QuaxelVolumeBounds tb = world.TightVolumeBounds(activeVol)
+                parentEmpty = !tb.Occupied
+            }
+            if parentEmpty { world.RemoveAudioSource(parentNode) }
+        }
+    }
+
+    // Carves a single voxel node (terrain placement or standalone ECS node),
+    // detaches unsupported islands, and reconciles all ECS attachments.
+    -bool CarveVoxelNode(QuaxelWorld& world, int node, int activeVol, QuaxelDestructibleMaterial mat, QuaxelBreakRequest req, vec3 minW, vec3 maxW, int& clumpBudgetRemaining, QuaxelBreakResult& result, vec3& hitSum, int& hitSamples, bool& outBecameEmpty)
+    {
+        outBecameEmpty = false
+        ivec3 dims = world.VolumeCells(activeVol)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return false }
+        mat4 volModel = world.VolumeModel(node)
+        if Math.Abs(volModel.Determinant()) < 0.0000001 { return false }
+        mat4 invVol = volModel.Inverse()
+        quat worldOrient = world.RotationFromMatrix(world.ModelMatrix(node))
+        float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)dims.Y
+        if vox <= 0.0001 { return false }
+        vec3 centerW = vec3(volModel[3][0], volModel[3][1], volModel[3][2])
+        vec3 gridOrigin = centerW - worldOrient.Rotate(vec3((float)dims.X * vox * 0.5, (float)dims.Y * vox * 0.5, (float)dims.Z * vox * 0.5))
+
+        // Transform the 8 corners of [minW, maxW] into exact voxel index bounds.
+        int x0 = dims.X
+        int x1 = -1
+        int y0 = dims.Y
+        int y1 = -1
+        int z0 = dims.Z
+        int z1 = -1
+        for cx : 0; cx < 2; cx++ | cy : 0; cy < 2; cy++ | cz : 0; cz < 2; cz++ {
+            vec3 corner = vec3(cx == 0 ? minW.X | maxW.X, cy == 0 ? minW.Y | maxW.Y, cz == 0 ? minW.Z | maxW.Z)
+            vec3 norm = vec3(invVol * vec4(corner, 1.0))
+            int gx = (int)Math.Floor((norm.X + 0.5) * (float)dims.X)
+            int gy = (int)Math.Floor((norm.Y + 0.5) * (float)dims.Y)
+            int gz = (int)Math.Floor((norm.Z + 0.5) * (float)dims.Z)
+            if gx < x0 { x0 = gx }
+            if gx > x1 { x1 = gx }
+            if gy < y0 { y0 = gy }
+            if gy > y1 { y1 = gy }
+            if gz < z0 { z0 = gz }
+            if gz > z1 { z1 = gz }
+        }
+        x0 = Math.Max(0, x0 - 1)
+        x1 = Math.Min(dims.X - 1, x1 + 1)
+        y0 = Math.Max(0, y0 - 1)
+        y1 = Math.Min(dims.Y - 1, y1 + 1)
+        z0 = Math.Max(0, z0 - 1)
+        z1 = Math.Min(dims.Z - 1, z1 + 1)
+        if x0 > x1 || y0 > y1 || z0 > z1 { return false }
+
+        int [] carvedX
+        int [] carvedY
+        int [] carvedZ
+        int [] carvedC
+        for z : z0; z <= z1; z++ {
+            for y : y0; y <= y1; y++ {
+                for x : x0; x <= x1; x++ {
+                    if world.VolumeBlockOccupancy(activeVol, x, y, z, 8) == 0 {
+                        x = (x / 8) * 8 + 7
+                        continue
+                    }
+                    int color = world.GetVoxel(activeVol, x, y, z)
+                    if color < 0 { continue }
+                    vec3 cellW = VoxelCenterWorld(volModel, dims, (float)x + 0.5, (float)y + 0.5, (float)z + 0.5)
+                    if !PointInBreakRequest(req, cellW, DestructCellHash(x, y, z)) { continue }
+                    world.SetVoxel(activeVol, x, y, z, -1)
+                    carvedX += x
+                    carvedY += y
+                    carvedZ += z
+                    carvedC += color
+                    hitSum = hitSum + cellW
+                    hitSamples++
+                }
+            }
+        }
+        if carvedX.Len == 0 { return false }
+
+        result.HitAnything = true
+        result.VoxelsRemoved += (int)carvedX.Len
+        result.HitMaterialFlags |= mat.MaterialFlags
+
+        bool trackAttachments = HasAnyNodeAttachments(world, node)
+        QuaxelDetachedClumpMap clumpMap
+
+        int detached = DetachUnsupportedIslands(world, node, activeVol, mat, req, clumpBudgetRemaining, trackAttachments, clumpMap)
+        result.ClumpsSpawned += detached
+        clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - detached)
+
+        if req.CarveToDebris && clumpBudgetRemaining > 0 {
+            int carvedClumps = SpawnVoxelClumps(world, req, mat, gridOrigin, worldOrient, vox, carvedX, carvedY, carvedZ, carvedC, Math.Min(4, clumpBudgetRemaining), trackAttachments, clumpMap)
+            result.ClumpsSpawned += carvedClumps
+            clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - carvedClumps)
+        } else {
+            if trackAttachments {
+                for i : 0; i < carvedX.Len; i++ {
+                    clumpMap.X += carvedX[i]
+                    clumpMap.Y += carvedY[i]
+                    clumpMap.Z += carvedZ[i]
+                    clumpMap.DestNode += 0
+                }
+            }
+            vec3 mid = hitSum * (1.0 / (float)Math.Max(1, hitSamples))
+            EmitPulverizedParticles(world, mid, vec3(0.0, 1.0, 0.0), carvedC[0], (int)carvedC.Len)
+        }
+
+        if trackAttachments {
+            ReconcileNodeAttachments(world, node, activeVol, dims, req, mat, clumpMap)
+        }
+
+        QuaxelVolumeBounds remaining = world.TightVolumeBounds(activeVol)
+        if !remaining.Occupied {
+            outBecameEmpty = true
+            world.StopEffectsOnNode(node)
+            world.RemovePointLight(node)
+            world.RemoveAudioSource(node)
+            world.SetHidden(node, true)
+        }
+        return true
+    }
+
+    // Quick touch test before allocating a CoW edited volume for a placement/node.
+    -bool NodeTouchesBreakRequest(QuaxelWorld& world, int node, int curVol, QuaxelBreakRequest req, vec3 minW, vec3 maxW)
+    {
+        ivec3 dims = world.VolumeCells(curVol)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return false }
+        mat4 volModel = world.VolumeModel(node)
+        if Math.Abs(volModel.Determinant()) < 0.0000001 { return false }
+        mat4 invVol = volModel.Inverse()
+        int x0 = dims.X
+        int x1 = -1
+        int y0 = dims.Y
+        int y1 = -1
+        int z0 = dims.Z
+        int z1 = -1
+        for cx : 0; cx < 2; cx++ | cy : 0; cy < 2; cy++ | cz : 0; cz < 2; cz++ {
+            vec3 corner = vec3(cx == 0 ? minW.X | maxW.X, cy == 0 ? minW.Y | maxW.Y, cz == 0 ? minW.Z | maxW.Z)
+            vec3 norm = vec3(invVol * vec4(corner, 1.0))
+            int gx = (int)Math.Floor((norm.X + 0.5) * (float)dims.X)
+            int gy = (int)Math.Floor((norm.Y + 0.5) * (float)dims.Y)
+            int gz = (int)Math.Floor((norm.Z + 0.5) * (float)dims.Z)
+            if gx < x0 { x0 = gx }
+            if gx > x1 { x1 = gx }
+            if gy < y0 { y0 = gy }
+            if gy > y1 { y1 = gy }
+            if gz < z0 { z0 = gz }
+            if gz > z1 { z1 = gz }
+        }
+        x0 = Math.Max(0, x0 - 1)
+        x1 = Math.Min(dims.X - 1, x1 + 1)
+        y0 = Math.Max(0, y0 - 1)
+        y1 = Math.Min(dims.Y - 1, y1 + 1)
+        z0 = Math.Max(0, z0 - 1)
+        z1 = Math.Min(dims.Z - 1, z1 + 1)
+        if x0 > x1 || y0 > y1 || z0 > z1 { return false }
+        for z : z0; z <= z1; z++ {
+            for y : y0; y <= y1; y++ {
+                for x : x0; x <= x1; x++ {
+                    if world.VolumeBlockOccupancy(curVol, x, y, z, 8) == 0 {
+                        x = (x / 8) * 8 + 7
+                        continue
+                    }
+                    if world.GetVoxel(curVol, x, y, z) < 0 { continue }
+                    vec3 cellW = VoxelCenterWorld(volModel, dims, (float)x + 0.5, (float)y + 0.5, (float)z + 0.5)
+                    if PointInBreakRequest(req, cellW, DestructCellHash(x, y, z)) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    // Applies a QuaxelBreakRequest against terrain placements, standalone ECS
+    // destructible nodes, two-layer topsoil terrain, and dynamic rigid-body debris.
+    QuaxelBreakResult ApplyBreak(QuaxelWorld& world, QuaxelBreakRequest req)
+    {
+        QuaxelBreakResult result
+        if req.BreakPower <= 0 { return result }
+        vec3 minW = vec3(0.0, 0.0, 0.0)
+        vec3 maxW = vec3(0.0, 0.0, 0.0)
+        BreakRequestBounds(req, minW, maxW)
+        int clumpBudgetRemaining = Math.Max(1, req.MaxClumpsPerHit)
+        vec3 hitSum = vec3(0.0, 0.0, 0.0)
+        int hitSamples = 0
+
+        // 1a. Carve destructible terrain placements (props and structures).
+        int [] placements
+        int [] nodes
+        CollectPlacementsInBox(world, minW, maxW, placements, nodes)
+        for p : 0; p < placements.Len; p++ {
+            int pIdx = placements[p]
+            int pNode = nodes[p]
+            QuaxelTerrainPlacement info = PlacementAt(pIdx)
+            QuaxelDestructibleMaterial mat
+            if !MaterialOfVolume(info.Volume, mat) { continue }
+            if mat.Indestructible { continue }
+            if (req.TargetFlags & mat.MaterialFlags) == 0 { continue }
+            if req.BreakPower < mat.Hardness { continue }
+
+            int curVol = world.VolumeOf(pNode)
+            if !NodeTouchesBreakRequest(world, pNode, curVol, req, minW, maxW) { continue }
+            int activeVol = EnsureEditablePlacement(world, pIdx)
+            if activeVol < 0 { continue }
+
+            bool becameEmpty = false
+            if CarveVoxelNode(world, pNode, activeVol, mat, req, minW, maxW, clumpBudgetRemaining, result, hitSum, hitSamples, becameEmpty) {
+                if becameEmpty { Placements[pIdx].Destroyed = true }
+                // Refresh collision footprint AFTER structural detachment & hiding!
+                RefreshPlacementFootprint(world, pIdx)
+            }
+        }
+
+        // 1b. Carve standalone ECS destructible nodes (QuaxelComponents.Destructible).
+        int dMask = QuaxelComponents.Destructible | QuaxelComponents.Voxels | QuaxelComponents.Transform
+        for id : world.NextWith(0, dMask); id != 0; id = world.NextWith(id, dMask) {
+            if world.IsHidden(id) || IsTerrainPlacementOrPhysicsNode(id) { continue }
+            int tmplVol = TemplateVolumeOfNode(world, id)
+            QuaxelDestructibleMaterial mat = QuaxelDestructibleMaterial.Stone()
+            MaterialOfVolume(tmplVol, mat)
+            if mat.Indestructible { continue }
+            if (req.TargetFlags & mat.MaterialFlags) == 0 { continue }
+            if req.BreakPower < mat.Hardness { continue }
+
+            int curVol = world.VolumeOf(id)
+            if !NodeTouchesBreakRequest(world, id, curVol, req, minW, maxW) { continue }
+            int unusedTmpl = -1
+            int activeVol = EnsureEditableNode(world, id, unusedTmpl)
+            if activeVol < 0 { continue }
+
+            bool becameEmpty = false
+            CarveVoxelNode(world, id, activeVol, mat, req, minW, maxW, clumpBudgetRemaining, result, hitSum, hitSamples, becameEmpty)
+        }
+
+        // 2. Carve destructible topsoil on Open ground (1 layer) and Mountain crust
+        // (up to 4 layers), with indestructible subsoil & mountain cores underneath.
+        if req.AllowTerrainCarve {
+            int col0 = ColumnAt(minW.X)
+            int col1 = ColumnAt(maxW.X)
+            int row0 = ColumnAt(minW.Z)
+            int row1 = ColumnAt(maxW.Z)
+            int [] tVx
+            int [] tVy
+            int [] tVz
+            int [] tVc
+            vec3 reqCenter = BreakRequestCenter(req)
+            QuaxelDestructibleMaterial lastTerrainMat = DefaultTerrainMaterial
+            for col : col0; col <= col1; col++ {
+                float wx = ((float)col + 0.5) * QuaxelTerrain.Cell
+                for row : row0; row <= row1; row++ {
+                    QuaxelTerrainKind kind = ColumnKind(col, row)
+                    if kind != QuaxelTerrainKind.Open && kind != QuaxelTerrainKind.Mountain { continue }
+                    int surf = ColumnSurface(col, row)
+                    QuaxelDestructibleMaterial tMat = MaterialOfTerrain(surf, kind)
+                    if tMat.Indestructible || tMat.MaxTopsoilDepth <= 0 { continue }
+                    if (req.TargetFlags & tMat.MaterialFlags) == 0 || req.BreakPower < tMat.Hardness { continue }
+                    int curH = ColumnHeight(col, row)
+                    if curH <= 2 { continue }
+                    float wz = ((float)row + 0.5) * QuaxelTerrain.Cell
+                    float topY = SurfaceY(curH)
+                    int powerBonus = kind == QuaxelTerrainKind.Mountain ? (req.BreakPower - tMat.Hardness) / 8 | (req.BreakPower - tMat.Hardness) / 14
+                    int maxDrop = Math.Max(1, Math.Min(tMat.MaxTopsoilDepth, Math.Min(req.MaxTerrainDrop, 1 + powerBonus)))
+                    int drop = 0
+                    for d : 0; d < maxDrop; d++ {
+                        float sampleY = topY - ((float)d + 0.5) * QuaxelTerrain.Cell
+                        if PointInBreakRequest(req, vec3(wx, sampleY, wz), DestructCellHash(col, curH - d, row)) { drop++ }
+                    }
+                    // When an attack strikes the exposed side face of a mountain terrace
+                    // slightly below its crest, chip the terrace's outer rock crust cleanly.
+                    if drop == 0 && kind == QuaxelTerrainKind.Mountain && topY > minW.Y && topY <= maxW.Y + 0.65 {
+                        float sideY = Math.Clamp(reqCenter.Y, minW.Y, topY - QuaxelTerrain.Cell * 0.5)
+                        if PointInBreakRequest(req, vec3(wx, sideY, wz), DestructCellHash(col, curH, row)) {
+                            drop = Math.Min(maxDrop, 2)
+                        }
+                    }
+                    if drop <= 0 { continue }
+                    int [] remY
+                    int [] remC
+                    if CarveTerrainColumn(world, col, row, drop, tMat.MaxTopsoilDepth, remY, remC) {
+                        result.HitAnything = true
+                        result.TerrainColumnsCarved++
+                        result.VoxelsRemoved += (int)remY.Len
+                        result.HitMaterialFlags |= tMat.MaterialFlags
+                        lastTerrainMat = tMat
+                        for k : 0; k < remY.Len; k++ {
+                            tVx += col
+                            tVy += remY[k]
+                            tVz += row
+                            tVc += remC[k]
+                            vec3 cw = vec3(wx, SurfaceY(remY[k]) + QuaxelTerrain.Cell * 0.5, wz)
+                            hitSum = hitSum + cw
+                            hitSamples++
+                        }
+                    }
+                }
+            }
+            if tVx.Len > 0 && clumpBudgetRemaining > 0 {
+                int soilSpawned = SpawnConnectedTopsoilClumps(world, req, lastTerrainMat, tVx, tVy, tVz, tVc, Math.Min(5, clumpBudgetRemaining))
+                result.ClumpsSpawned += soilSpawned
+                clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - soilSpawned)
+            }
+        }
+
+        // 3. Interact with existing dynamic rigid bodies (wake, push, or secondary-shatter
+        // with full ECS attachment reconciliation!).
+        int [] hitBodies
+        CollectBodiesInBox(minW, maxW, hitBodies)
+        for i : 0; i < hitBodies.Len; i++ {
+            int b = hitBodies[i]
+            if !PhysicsBodies[b].Alive { continue }
+            vec3 pos = PhysicsBodies[b].Position
+            if !PointInBreakRequest(req, pos, 0.5) { continue }
+            WakeBody(b)
+            result.BodiesWoken++
+            result.HitAnything = true
+            result.HitMaterialFlags |= PhysicsBodies[b].MaterialFlags
+            hitSum = hitSum + pos
+            hitSamples++
+
+            vec3 addLin = vec3(0.0, 0.0, 0.0)
+            vec3 addAng = vec3(0.0, 0.0, 0.0)
+            ComputeBreakImpulse(req, pos, b * 29 + 7, addLin, addAng)
+            if req.BreakPower >= PhysicsBodies[b].Hardness + 6 && PhysicsBodies[b].VoxelCount >= 16 && clumpBudgetRemaining > 0 {
+                int bNode = PhysicsBodies[b].Node
+                int bVol = PhysicsBodies[b].Volume
+                float bVox = PhysicsBodies[b].VoxelSize
+                quat bOrient = PhysicsBodies[b].Orientation
+                ivec3 dims = world.VolumeCells(bVol)
+                int [] sX
+                int [] sY
+                int [] sZ
+                int [] sC
+                for z : 0; z < dims.Z; z++ | y : 0; y < dims.Y; y++ | x : 0; x < dims.X; x++ {
+                    int color = world.GetVoxel(bVol, x, y, z)
+                    if color < 0 { continue }
+                    sX += x
+                    sY += y
+                    sZ += z
+                    sC += color
+                }
+                QuaxelDestructibleMaterial subMat
+                subMat.MaterialFlags = PhysicsBodies[b].MaterialFlags
+                subMat.Hardness = PhysicsBodies[b].Hardness
+                subMat.Restitution = PhysicsBodies[b].Restitution
+                subMat.Friction = PhysicsBodies[b].Friction
+                subMat.MinClumpVoxels = 3
+                subMat.MaxClumpSpan = Math.Max(3, Math.Max(dims.X, Math.Max(dims.Y, dims.Z)) / 2)
+                vec3 bOrigin = pos - bOrient.Rotate(vec3((float)dims.X * bVox * 0.5, (float)dims.Y * bVox * 0.5, (float)dims.Z * bVox * 0.5))
+                bool trackAttachments = HasAnyNodeAttachments(world, bNode)
+                QuaxelDetachedClumpMap subMap
+                QuaxelBreakRequest subReq = req
+                subReq.ClumpSize = subMat.MaxClumpSpan
+                int subSpawned = SpawnVoxelClumps(world, subReq, subMat, bOrigin, bOrient, bVox, sX, sY, sZ, sC, Math.Min(4, clumpBudgetRemaining), trackAttachments, subMap)
+                result.ClumpsSpawned += subSpawned
+                clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - subSpawned)
+                if trackAttachments {
+                    ReconcileNodeAttachments(world, bNode, -1, dims, subReq, subMat, subMap)
+                }
+                DestroyPhysicsBody(world, b)
+            } else {
+                PhysicsBodies[b].LinearVelocity = PhysicsBodies[b].LinearVelocity + addLin
+                PhysicsBodies[b].AngularVelocity = PhysicsBodies[b].AngularVelocity + addAng
+            }
+        }
+
+        // 4. Wake any sleeping debris in affected terrain chunks.
+        if result.HitAnything {
+            result.HitCenter = hitSamples > 0 ? hitSum * (1.0 / (float)hitSamples) | BreakRequestCenter(req)
+            float wakeR = Math.Max(1.2, Math.Max(maxW.X - minW.X, maxW.Z - minW.Z) * 0.65)
+            result.BodiesWoken += WakePhysicsRegion(result.HitCenter, wakeR)
+        }
+        return result
+    }
+}
+
+QuaxelDestructTestTerrain : QuaxelTerrain
+{
+    int PillarVolume = -1
+
+    ModulePlace(int id, QuaxelTerrainSite site, QuaxelTerrainPlacer& placer)
+    {
+        if id == 0 && PillarVolume >= 0 {
+            for k : 0; k < 12; k++ {
+                float a = (float)k * 0.5235988
+                placer.OfferProp(1, PillarVolume, Math.Cos(a) * 5.0, Math.Sin(a) * 5.0, 4, 14, 0.0625)
+            }
+        }
+    }
+}
+T{
+    TerrainCraterCarveSpawnsClumpsAndRespectsHardness()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)17
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        // Weak attack (BreakPower = 10 < Earth Hardness 28) must not carve terrain.
+        QuaxelBreakRequest weak
+        weak.Shape = QuaxelBreakShape.Sphere
+        weak.Origin = vec3(0.0, groundY, 0.0)
+        weak.Radius = 0.9
+        weak.BreakPower = 10
+        weak.TargetFlags = QuaxelVoxelMaterial.All
+        weak.AllowTerrainCarve = true
+        QuaxelBreakResult weakRes = terrain.ApplyBreak(world, weak)
+        T.AreEqual(weakRes.TerrainColumnsCarved, 0)
+        T.AreEqual(terrain.TerrainHeightAt(0.0, 0.0), groundY)
+
+        // Heavy blast carves a watertight crater and spawns clumps that settle to sleep.
+        QuaxelBreakRequest blast
+        blast.Shape = QuaxelBreakShape.Sphere
+        blast.Origin = vec3(0.0, groundY, 0.0)
+        blast.Radius = 0.85
+        blast.BreakPower = 55
+        blast.TargetFlags = QuaxelVoxelMaterial.All
+        blast.AllowTerrainCarve = true
+        blast.ImpulseMode = QuaxelImpulseMode.RadialOutward
+        blast.ImpulseStrength = 4.0
+        blast.UpwardLift = 3.0
+        blast.ClumpSize = 5
+
+        QuaxelBreakResult res = terrain.ApplyBreak(world, blast)
+        T.IsTrue(res.HitAnything)
+        T.IsTrue(res.TerrainColumnsCarved > 0)
+        T.IsTrue(res.ClumpsSpawned > 0)
+        T.IsTrue(terrain.TerrainHeightAt(0.0, 0.0) < groundY)
+        T.IsTrue(terrain.ColumnHeight(terrain.ColumnAt(0.0), terrain.ColumnAt(0.0)) >= 2)
+
+        for step : 0; step < 240; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.SleepingBodyCount() > 0)
+    }
+
+    WeaponCapsuleCutCarvesPillarAndDetachesUpperClumps()
+    {
+        QuaxelWorld world()
+        int pillarVol = world.CreateVolume(8, 28, 8)
+        for y : 0; y < 28; y++ | x : 2; x < 6; x++ | z : 2; z < 6; z++ {
+            world.SetVoxel(pillarVol, x, y, z, 0x8b5a2b)
+        }
+        QuaxelDestructTestTerrain terrain()
+        terrain.PillarVolume = pillarVol
+        QuaxelTerrainConfig config
+        config.Seed = (uint)33
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        T.IsTrue(terrain.Placements.Len > 0)
+
+        int targetIdx = -1
+        int pNode = 0
+        for i : 0; i < terrain.Placements.Len; i++ {
+            int n = terrain.PlacementNodeOf((int)i)
+            if n > 0 {
+                targetIdx = (int)i
+                pNode = n
+                break
+            }
+        }
+        T.IsTrue(targetIdx >= 0 && pNode > 0)
+        vec3 pCenter = world.GetPosition(pNode)
+
+        terrain.RegisterDestructibleVolume(pillarVol, QuaxelDestructibleMaterial.Wood())
+
+        QuaxelBreakRequest cut
+        cut.Shape = QuaxelBreakShape.Capsule
+        cut.Origin = pCenter + vec3(-0.6, 0.0, 0.0)
+        cut.End = pCenter + vec3(0.6, 0.0, 0.0)
+        cut.Radius = 0.24
+        cut.BreakPower = 24
+        cut.TargetFlags = QuaxelVoxelMaterial.Wood | QuaxelVoxelMaterial.Debris
+        cut.ImpulseMode = QuaxelImpulseMode.Shear
+        cut.ImpulseDirection = vec3(1.0, 0.0, 0.0)
+        cut.ImpulseStrength = 3.5
+        cut.UpwardLift = 1.8
+        cut.CarveNoise = 0.05
+        cut.ClumpSize = 6
+        cut.CarveToDebris = false
+
+        QuaxelBreakResult res = terrain.ApplyBreak(world, cut)
+        T.IsTrue(res.HitAnything)
+        T.IsTrue(res.VoxelsRemoved > 0)
+        T.IsTrue(res.ClumpsSpawned >= 2)
+
+        QuaxelTerrainPlacement updated = terrain.PlacementAt(targetIdx)
+        T.IsTrue(updated.ShownVolume >= 0)
+        T.AreEqual(world.GetVoxel(pillarVol, 3, 25, 3), 0x8b5a2b)
+        T.AreEqual(world.GetVoxel(updated.ShownVolume, 3, 25, 3), -1)
+        T.AreEqual(world.GetVoxel(updated.ShownVolume, 3, 1, 3), 0x8b5a2b)
+
+        for step : 0; step < 240; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.SleepingBodyCount() >= 2)
+    }
+
+    ChoppingLargeTreeDetachesEntireCanopyLeavingZeroFloatingVoxels()
+    {
+        // Mimics Hellfeather's 64x80x64 dead tree with thin diagonal branches:
+        // chopping the base must NEVER leave floating crown voxels, even under a tight clump budget.
+        QuaxelWorld world()
+        int treeVol = world.CreateVolume(64, 80, 64)
+        for y : 0; y < 34; y++ | x : 30; x < 34; x++ | z : 30; z < 34; z++ {
+            world.SetVoxel(treeVol, x, y, z, 0x3b2a1e)
+        }
+        // Thin diagonal branches reaching up to y = 74.
+        for s : 0; s < 24; s++ {
+            world.SetVoxel(treeVol, 32 + s / 2, 34 + s, 32 + s / 3, 0x2c2016)
+            world.SetVoxel(treeVol, 32 - s / 2, 34 + s, 32 - s / 3, 0x2c2016)
+            world.SetVoxel(treeVol, 32 + s / 3, 36 + s, 32 - s / 2, 0x2c2016)
+            world.SetVoxel(treeVol, 32 - s / 3, 36 + s, 32 + s / 2, 0x2c2016)
+        }
+        QuaxelDestructTestTerrain terrain()
+        terrain.PillarVolume = treeVol
+        QuaxelTerrainConfig config
+        config.Seed = (uint)41
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        int targetIdx = -1
+        int pNode = 0
+        for i : 0; i < terrain.Placements.Len; i++ {
+            int n = terrain.PlacementNodeOf((int)i)
+            if n > 0 {
+                targetIdx = (int)i
+                pNode = n
+                break
+            }
+        }
+        T.IsTrue(targetIdx >= 0 && pNode > 0)
+        terrain.RegisterDestructibleVolume(treeVol, QuaxelDestructibleMaterial.Wood())
+
+        // Obliterate the lower trunk including y = 0..16 so nothing remains anchored to the ground.
+        vec3 pCenter = world.GetPosition(pNode)
+        vec3 baseAt = vec3(pCenter.X, pCenter.Y - 40.0 * 0.0625 + 0.45, pCenter.Z)
+        QuaxelBreakRequest chop
+        chop.Shape = QuaxelBreakShape.Sphere
+        chop.Origin = baseAt
+        chop.Radius = 0.7
+        chop.BreakPower = 30
+        chop.TargetFlags = QuaxelVoxelMaterial.Wood | QuaxelVoxelMaterial.Debris
+        chop.MaxClumpsPerHit = 4
+        chop.CarveToDebris = false
+
+        QuaxelBreakResult res = terrain.ApplyBreak(world, chop)
+        T.IsTrue(res.HitAnything)
+        T.IsTrue(res.ClumpsSpawned > 0)
+
+        // Zero voxels may remain floating anywhere in the tree's edited volume!
+        QuaxelTerrainPlacement updated = terrain.PlacementAt(targetIdx)
+        T.IsTrue(updated.ShownVolume >= 0)
+        QuaxelVolumeBounds rem = world.TightVolumeBounds(updated.ShownVolume)
+        T.IsFalse(rem.Occupied)
+        T.IsTrue(world.IsHidden(pNode))
+    }
+
+    TopsoilCarvesShallowLayerAndStopsAtIndestructibleSubsoil()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)23
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        int col = terrain.ColumnAt(0.0)
+        int row = terrain.ColumnAt(0.0)
+        int origH = terrain.ColumnHeight(col, row)
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+
+        // Repeated massive blasts must never dig deeper than MaxTopsoilDepth (1 cell).
+        QuaxelBreakRequest blast
+        blast.Shape = QuaxelBreakShape.Sphere
+        blast.Origin = vec3(0.0, groundY, 0.0)
+        blast.Radius = 0.9
+        blast.BreakPower = 120
+        blast.TargetFlags = QuaxelVoxelMaterial.All
+        blast.AllowTerrainCarve = true
+        blast.MaxTerrainDrop = 8
+
+        QuaxelBreakResult first = terrain.ApplyBreak(world, blast)
+        T.IsTrue(first.TerrainColumnsCarved > 0)
+        int afterFirst = terrain.ColumnHeight(col, row)
+        T.AreEqual(afterFirst, origH - 1)
+
+        // Second & third blasts at the exact same spot hit indestructible subsoil: zero extra carve!
+        QuaxelBreakResult second = terrain.ApplyBreak(world, blast)
+        T.AreEqual(second.TerrainColumnsCarved, 0)
+        T.AreEqual(terrain.ColumnHeight(col, row), origH - 1)
+    }
+
+    MountainCrustCarvesUpToFourLayersAndStopsAtCoreRock()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)29
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        // Locate a resident Mountain column near the spawn clearing rim.
+        int mCol = 0
+        int mRow = 0
+        bool found = false
+        for r : 1; r < 160 && !found; r++ {
+            if terrain.ColumnKind(r, 0) == QuaxelTerrainKind.Mountain {
+                mCol = r
+                mRow = 0
+                found = true
+            } else if terrain.ColumnKind(-r, 0) == QuaxelTerrainKind.Mountain {
+                mCol = -r
+                mRow = 0
+                found = true
+            } else if terrain.ColumnKind(0, r) == QuaxelTerrainKind.Mountain {
+                mCol = 0
+                mRow = r
+                found = true
+            } else if terrain.ColumnKind(0, -r) == QuaxelTerrainKind.Mountain {
+                mCol = 0
+                mRow = -r
+                found = true
+            }
+        }
+        T.IsTrue(found)
+        int origH = terrain.ColumnHeight(mCol, mRow)
+        float wx = ((float)mCol + 0.5) * QuaxelTerrain.Cell
+        float wz = ((float)mRow + 0.5) * QuaxelTerrain.Cell
+        float topY = terrain.SurfaceY(origH)
+
+        QuaxelBreakRequest blast
+        blast.Shape = QuaxelBreakShape.Sphere
+        blast.Origin = vec3(wx, topY - 0.15, wz)
+        blast.Radius = 0.85
+        blast.BreakPower = 90
+        blast.TargetFlags = QuaxelVoxelMaterial.Stone
+        blast.AllowTerrainCarve = true
+        blast.MaxTerrainDrop = 6
+
+        QuaxelBreakResult first = terrain.ApplyBreak(world, blast)
+        T.IsTrue(first.HitAnything)
+        T.IsTrue(first.TerrainColumnsCarved > 0)
+        int afterFirst = terrain.ColumnHeight(mCol, mRow)
+        T.IsTrue(afterFirst < origH)
+        T.IsTrue(afterFirst >= origH - 4)
+
+        // Repeated heavy blasts chip at most 4 layers deep and then stop at core rock!
+        for k : 0; k < 4; k++ {
+            blast.Origin = vec3(wx, terrain.SurfaceY(terrain.ColumnHeight(mCol, mRow)) - 0.1, wz)
+            terrain.ApplyBreak(world, blast)
+        }
+        T.AreEqual(terrain.ColumnHeight(mCol, mRow), origH - 4)
+        QuaxelBreakResult exhausted = terrain.ApplyBreak(world, blast)
+        T.AreEqual(terrain.ColumnHeight(mCol, mRow), origH - 4)
+        T.AreEqual(terrain.ColumnKind(mCol, mRow), QuaxelTerrainKind.Mountain)
+    }
+
+    DestroyingPlacementClearsFootprintAndOpensWalkableGround()
+    {
+        QuaxelWorld world()
+        int boxVol = world.CreateVolume(10, 12, 10)
+        for y : 0; y < 12; y++ | x : 1; x < 9; x++ | z : 1; z < 9; z++ {
+            world.SetVoxel(boxVol, x, y, z, 0x777777)
+        }
+        QuaxelDestructTestTerrain terrain()
+        terrain.PillarVolume = boxVol
+        QuaxelTerrainConfig config
+        config.Seed = (uint)51
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        int targetIdx = -1
+        int pNode = 0
+        for i : 0; i < terrain.Placements.Len; i++ {
+            int n = terrain.PlacementNodeOf((int)i)
+            if n > 0 {
+                targetIdx = (int)i
+                pNode = n
+                break
+            }
+        }
+        T.IsTrue(targetIdx >= 0 && pNode > 0)
+        vec3 pCenter = world.GetPosition(pNode)
+        // Before destruction, the placement column blocks walking.
+        T.IsTrue(terrain.IsBlocked(pCenter.X, pCenter.Z))
+
+        terrain.RegisterDestructibleVolume(boxVol, QuaxelDestructibleMaterial.Stone())
+        QuaxelBreakRequest smash
+        smash.Shape = QuaxelBreakShape.Sphere
+        smash.Origin = pCenter
+        smash.Radius = 1.2
+        smash.BreakPower = 80
+        smash.TargetFlags = QuaxelVoxelMaterial.All
+        QuaxelBreakResult res = terrain.ApplyBreak(world, smash)
+        T.IsTrue(res.HitAnything)
+
+        // Immediately after destruction, the column is open with zero invisible collision!
+        T.IsFalse(terrain.IsBlocked(pCenter.X, pCenter.Z))
+        T.IsFalse(terrain.SegmentHitsPlacementVoxel(world, pCenter - vec3(1.0, 0.0, 0.0), pCenter + vec3(1.0, 0.0, 0.0), 0.1))
+    }
+
+    AttachedChildrenEffectsAndLightsReconcileWithDetachedClumpsAndBurnOut()
+    {
+        QuaxelWorld world()
+        // Tall brazier-like standalone destructible ECS node: stand y=0..11, bowl y=12..19.
+        int brazierVol = world.CreateVolume(10, 20, 10)
+        for y : 0; y < 12; y++ | x : 4; x < 6; x++ | z : 4; z < 6; z++ {
+            world.SetVoxel(brazierVol, x, y, z, 0x555555)
+        }
+        for y : 12; y < 20; y++ | x : 1; x < 9; x++ | z : 1; z < 9; z++ {
+            world.SetVoxel(brazierVol, x, y, z, 0x774422)
+        }
+        int childVol = world.CreateVolume(4, 4, 4)
+        for y : 0; y < 4; y++ | x : 0; x < 4; x++ | z : 0; z < 4; z++ {
+            world.SetVoxel(childVol, x, y, z, 0xffaa00)
+        }
+
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)61
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        terrain.RegisterDestructibleVolume(brazierVol, QuaxelDestructibleMaterial.Stone())
+
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        int parent = world.CreateNode()
+        world.AttachTransform(parent, QuaxelTransform.Make(vec3(0.0, groundY + 10.0 * 0.0625, 0.0), vec3(0.0625, 0.0625, 0.0625)))
+        world.AttachVoxels(parent, brazierVol)
+        world.SetDestructible(parent, true)
+
+        // Attach a child node to the upper bowl rim.
+        int ornament = world.CreateChild(parent)
+        world.AttachTransform(ornament, QuaxelTransform.Make(vec3(0.0, 8.0, 0.0), vec3(1.0, 1.0, 1.0)))
+        world.AttachVoxels(ornament, childVol)
+        world.SetVoxelAnchor(ornament, vec3(5.0, 17.0, 5.0))
+        world.SetAttachBreakPolicy(ornament, QuaxelAttachBreakPolicy.ReparentOrDestroy)
+
+        // Attach fire effect & PointLight anchored to the bowl embers at y=17.
+        vec3 bowlAnchor = vec3(5.0, 17.0, 5.0)
+        int fireEff = world.AttachEffectAnchored(parent, vec3(0.0, 9.0, 0.0), bowlAnchor, true, 1.5, QuaxelEffectStyle.Fire(), vec3(0.0, 1.0, 0.0))
+        T.IsTrue(fireEff > 0)
+        QuaxelPointLight light
+        light.Offset = vec3(0.0, 12.0, 0.0)
+        light.Radius = 6.0
+        light.Intensity = 20.0
+        light.Color = vec3(1.0, 0.4, 0.1)
+        world.SetPointLight(parent, light)
+        world.SetPointLightAnchor(parent, bowlAnchor)
+
+        // Cut cleanly through the lower stand (y=4..9): upper bowl splits off as a clump!
+        QuaxelBreakRequest cut
+        cut.Shape = QuaxelBreakShape.Capsule
+        cut.Origin = vec3(-0.6, groundY + 6.0 * 0.0625, 0.0)
+        cut.End = vec3(0.6, groundY + 6.0 * 0.0625, 0.0)
+        cut.Radius = 0.22
+        cut.BreakPower = 40
+        cut.TargetFlags = QuaxelVoxelMaterial.All
+        cut.CarveToDebris = false
+        cut.ClumpSize = 12
+
+        QuaxelBreakResult res = terrain.ApplyBreak(world, cut)
+        T.IsTrue(res.HitAnything)
+        T.IsTrue(res.ClumpsSpawned >= 1)
+
+        // Ornament, fire effect, and point light must have transferred off parent onto the falling bowl clump!
+        int clumpNode = world.ParentOf(ornament)
+        T.IsTrue(clumpNode > 0 && clumpNode != parent)
+        T.AreEqual(world.EffectParent(fireEff), clumpNode)
+        T.IsFalse(world.Has(parent, QuaxelComponents.PointLight))
+        T.IsTrue(world.Has(clumpNode, QuaxelComponents.PointLight))
+
+        // Step physics & effects for 3 seconds: clump moves, and transferred fire/light burn out cleanly!
+        vec3 startOrnPos = world.WorldPosition(ornament)
+        for s : 0; s < 200; s++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+            world.AdvanceEffects(1.0 / 60.0)
+        }
+        vec3 endOrnPos = world.WorldPosition(ornament)
+        T.IsTrue((endOrnPos - startOrnPos).Length() > 0.1)
+        T.IsFalse(world.Has(clumpNode, QuaxelComponents.PointLight))
+        T.IsFalse(world.IsEffectPlaying(fireEff))
+    }
+}

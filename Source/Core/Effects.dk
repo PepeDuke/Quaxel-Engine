@@ -332,6 +332,13 @@ QuaxelEffect
     // Waits for the GPU to empty the slot and bake its collisions.
     bool Fresh
     bool ParamsChanged
+    // Optional ECS parent node binding: when ParentNode > 0, Origin follows
+    // ModelMatrix(ParentNode) * LocalOffset and auto-stops if ParentNode dies.
+    int ParentNode
+    vec3 LocalOffset
+    bool HasLocalAnchor
+    vec3 LocalAnchor
+    float DetachBurnSeconds
 }
 
 QuaxelWorld
@@ -396,8 +403,116 @@ QuaxelWorld
         Effects[slot].Simulated = 0
         Effects[slot].Fresh = true
         Effects[slot].ParamsChanged = true
+        Effects[slot].ParentNode = 0
+        Effects[slot].LocalOffset = vec3(0.0, 0.0, 0.0)
+        Effects[slot].HasLocalAnchor = false
+        Effects[slot].LocalAnchor = vec3(0.0, 0.0, 0.0)
+        Effects[slot].DetachBurnSeconds = 0.0
         SetEffectStop(slot, stop)
         return NextEffectId
+    }
+
+    // Starts an effect bound to parentNode at localOffset (node-local space).
+    // Its world Origin tracks ModelMatrix(parentNode) * localOffset each step
+    // and automatically stops when parentNode is destroyed or hidden.
+    int AttachEffect(int parentNode, vec3 localOffset, QuaxelEffectStyle style, vec3 direction)
+    {
+        return AttachEffectAnchored(parentNode, localOffset, vec3(0.0, 0.0, 0.0), false, 0.0, style, direction)
+    }
+
+    // Starts an effect bound to parentNode with an explicit voxel anchor (in
+    // parent volume 0..dims coordinates) used by destruction to decide whether
+    // the effect stays, transfers to a detached clump (burning for
+    // detachBurnSeconds), or extinguishes.
+    int AttachEffectAnchored(int parentNode, vec3 localOffset, vec3 localAnchor, bool hasAnchor, float detachBurnSeconds, QuaxelEffectStyle style, vec3 direction)
+    {
+        if !Has(parentNode, QuaxelComponents.Transform) || IsHidden(parentNode) { return 0 }
+        vec3 origin = vec3(ModelMatrix(parentNode) * vec4(localOffset, 1.0))
+        int effectId = StartEffectIgnoring(style, origin, direction, parentNode)
+        if effectId <= 0 { return 0 }
+        int slot = EffectSlot(effectId)
+        if slot >= 0 {
+            Effects[slot].ParentNode = parentNode
+            Effects[slot].LocalOffset = localOffset
+            Effects[slot].HasLocalAnchor = hasAnchor
+            Effects[slot].LocalAnchor = localAnchor
+            Effects[slot].DetachBurnSeconds = detachBurnSeconds
+        }
+        return effectId
+    }
+
+    // Re-binds a playing effect to newParent with a new local offset and anchor.
+    // When triggerDetachBurn is true and DetachBurnSeconds > 0, schedules the
+    // effect to stop emitting after DetachBurnSeconds so detached embers fade out.
+    bool TransferEffectToNode(int effect, int newParent, vec3 newLocalOffset, vec3 newLocalAnchor, bool hasAnchor, bool triggerDetachBurn)
+    {
+        int slot = EffectSlot(effect)
+        if slot < 0 || !Has(newParent, QuaxelComponents.Transform) { return false }
+        Effects[slot].ParentNode = newParent
+        Effects[slot].Ignore = newParent
+        Effects[slot].LocalOffset = newLocalOffset
+        Effects[slot].HasLocalAnchor = hasAnchor
+        Effects[slot].LocalAnchor = newLocalAnchor
+        Effects[slot].Origin = vec3(ModelMatrix(newParent) * vec4(newLocalOffset, 1.0))
+        Effects[slot].ParamsChanged = true
+        if triggerDetachBurn && Effects[slot].DetachBurnSeconds > 0.0 {
+            float step = (float)Quaxel.FixedDeltaSeconds()
+            int burnSteps = Math.Max(1, (int)Math.Ceil(Effects[slot].DetachBurnSeconds / step))
+            int targetStop = Effects[slot].Step + burnSteps
+            if targetStop < Effects[slot].StopStep { SetEffectStop(slot, targetStop) }
+        }
+        return true
+    }
+
+    // Stops all effects bound to parentNode.
+    StopEffectsOnNode(int parentNode)
+    {
+        if parentNode <= 0 { return }
+        for i : 0; i < Effects.Len; i++ {
+            if !Effects[i].Active || Effects[i].ParentNode != parentNode { continue }
+            Effects[i].ParentNode = 0
+            if Effects[i].Step < Effects[i].StopStep { SetEffectStop(i, Effects[i].Step) }
+        }
+    }
+
+    // Collects the IDs of all active effects currently bound to parentNode.
+    CollectEffectsOnNode(int parentNode, int []& outEffects)
+    {
+        outEffects.Clear()
+        if parentNode <= 0 { return }
+        for i : 0; i < Effects.Len; i++ {
+            if Effects[i].Active && Effects[i].ParentNode == parentNode { outEffects += Effects[i].Id }
+        }
+    }
+
+    int EffectParent(int effect)
+    {
+        int slot = EffectSlot(effect)
+        return slot >= 0 ? Effects[slot].ParentNode | 0
+    }
+
+    bool EffectHasLocalAnchor(int effect)
+    {
+        int slot = EffectSlot(effect)
+        return slot >= 0 && Effects[slot].HasLocalAnchor
+    }
+
+    vec3 EffectLocalAnchor(int effect)
+    {
+        int slot = EffectSlot(effect)
+        return slot >= 0 ? Effects[slot].LocalAnchor | vec3(0.0, 0.0, 0.0)
+    }
+
+    vec3 EffectLocalOffset(int effect)
+    {
+        int slot = EffectSlot(effect)
+        return slot >= 0 ? Effects[slot].LocalOffset | vec3(0.0, 0.0, 0.0)
+    }
+
+    float EffectDetachBurnSeconds(int effect)
+    {
+        int slot = EffectSlot(effect)
+        return slot >= 0 ? Effects[slot].DetachBurnSeconds | 0.0
     }
 
     // Stops emitting. Particles in the air and stains play out, then it ends.
@@ -460,14 +575,42 @@ QuaxelWorld
         return EffectSolidAt(point)
     }
 
-    // Counts fixed steps and ends effects whose last stain has faded. The
-    // engine calls this once per fixed step, after the game's FixedStep.
+    // Counts fixed steps, syncs node-bound effects to their parent transforms,
+    // ticks point-light burnout timers, and ends effects whose last stain has faded.
+    // The engine calls this once per fixed step, after the game's FixedStep.
     AdvanceEffects(float deltaSeconds)
     {
         for i : 0; i < Effects.Len; i++ {
             if !Effects[i].Active { continue }
+            int parent = Effects[i].ParentNode
+            if parent > 0 {
+                if !Exists(parent) || !Has(parent, QuaxelComponents.Transform) || IsHidden(parent) {
+                    Effects[i].ParentNode = 0
+                    if Effects[i].Step < Effects[i].StopStep { SetEffectStop(i, Effects[i].Step) }
+                } else {
+                    vec3 worldOrigin = vec3(ModelMatrix(parent) * vec4(Effects[i].LocalOffset, 1.0))
+                    vec3 diff = worldOrigin - Effects[i].Origin
+                    if diff.Dot(diff) > 0.000025 {
+                        Effects[i].Origin = worldOrigin
+                        Effects[i].ParamsChanged = true
+                    }
+                }
+            }
             Effects[i].Step++
             if Effects[i].Step >= Effects[i].EndStep { Effects[i].Active = false }
+        }
+        // Tick optional point-light / audio burnout timers on detached burning clumps.
+        for i : 0; i < Nodes.Len; i++ {
+            if !Nodes[i].Alive || Nodes[i].PointLightBurnoutSeconds <= 0.0 { continue }
+            Nodes[i].PointLightBurnoutSeconds -= deltaSeconds
+            int nodeId = (int)i + 1
+            if Nodes[i].PointLightBurnoutSeconds <= 0.0 {
+                RemovePointLight(nodeId)
+                RemoveAudioSource(nodeId)
+            } else if Has(nodeId, QuaxelComponents.PointLight) && Nodes[i].PointLightBurnoutSeconds < 0.6 {
+                float fade = Math.Clamp(Nodes[i].PointLightBurnoutSeconds / 0.6, 0.0, 1.0)
+                Nodes[i].PointLight.Intensity = Nodes[i].PointLightInitialIntensity * fade
+            }
         }
     }
 

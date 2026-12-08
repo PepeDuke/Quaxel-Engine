@@ -240,6 +240,76 @@ QuaxelVoxelVolume
         return bounds
     }
 
+    // Exact occupied voxel bounds: Low inclusive, High exclusive. Skips empty
+    // 8^3 bricks so it stays fast on sparse grids.
+    QuaxelVolumeBounds TightBounds()
+    {
+        QuaxelVolumeBounds bounds
+        if Words.Len < 3 { return bounds }
+        bounds.Dims = ivec3(Words[0], Words[1], Words[2])
+        ivec3 bricks = (bounds.Dims + 7) / 8
+        ivec3 low = bounds.Dims
+        ivec3 high = ivec3(0, 0, 0)
+        int b = 0
+        for bz : 0; bz < bricks.Z; bz++ {
+            for by : 0; by < bricks.Y; by++ {
+                for bx : 0; bx < bricks.X; bx++ {
+                    int offset = Words[3 + b]
+                    b++
+                    if offset == 0 { continue }
+                    int xEnd = Math.Min(8, bounds.Dims.X - bx * 8)
+                    int yEnd = Math.Min(8, bounds.Dims.Y - by * 8)
+                    int zEnd = Math.Min(8, bounds.Dims.Z - bz * 8)
+                    for lz : 0; lz < zEnd; lz++ {
+                        int sz = Spread(lz) << 2
+                        for ly : 0; ly < yEnd; ly++ {
+                            int sy = sz | (Spread(ly) << 1)
+                            for lx : 0; lx < xEnd; lx++ {
+                                if Words[offset + MaskWords + (sy | Spread(lx))] == 0 { continue }
+                                int cx = bx * 8 + lx
+                                int cy = by * 8 + ly
+                                int cz = bz * 8 + lz
+                                low = ivec3(Math.Min(low.X, cx), Math.Min(low.Y, cy), Math.Min(low.Z, cz))
+                                high = ivec3(Math.Max(high.X, cx + 1), Math.Max(high.Y, cy + 1), Math.Max(high.Z, cz + 1))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if high.X == 0 { return bounds }
+        bounds.Occupied = true
+        bounds.Low = low
+        bounds.High = high
+        return bounds
+    }
+
+    // Returns an independent deep copy of this volume's occupied bricks,
+    // center, size and sockets. Empty bricks are skipped.
+    QuaxelVoxelVolume Clone()
+    {
+        QuaxelVoxelVolume copy()
+        if Words.Len < 3 { return copy }
+        int w = Words[0]
+        int h = Words[1]
+        int d = Words[2]
+        if !copy.Configure(w, h, d) { return copy }
+        copy.Center = Center
+        copy.Size = Size
+        for i : 0; i < Sockets.Len; i++ { copy.Sockets += Sockets[i] }
+        int bricks = ((w + 7) / 8) * ((h + 7) / 8) * ((d + 7) / 8)
+        for b : 0; b < bricks; b++ {
+            int srcOffset = Words[3 + b]
+            if srcOffset == 0 { continue }
+            int dstOffset = (int)copy.Words.Len
+            copy.Words[3 + b] = dstOffset
+            for i : 0; i < BrickWords; i++ { copy.Words += Words[srcOffset + i] }
+            int srcSlot = (srcOffset - PayloadStart) / BrickWords
+            copy.OccupiedCounts += OccupiedCounts[srcSlot]
+        }
+        return copy
+    }
+
     CopyTo(void* destination)
     {
         QuaxelVoxelUpload* upload = (QuaxelVoxelUpload*)destination
@@ -370,5 +440,31 @@ T{
         T.AreEqual(volume.GetVoxel(7, 7, 7), 0x0a0b0c)
         volume.CopyTo(&packed[0])
         T.AreEqual(packed[4], 1)
+    }
+
+    TightBoundsAndClonePreserveExactOccupiedCells()
+    {
+        QuaxelVoxelVolume volume()
+        T.IsTrue(volume.Configure(24, 24, 24))
+        QuaxelVolumeBounds empty = volume.TightBounds()
+        T.IsFalse(empty.Occupied)
+        T.IsTrue(volume.SetVoxel(3, 10, 17, 0x112233))
+        T.IsTrue(volume.SetVoxel(19, 12, 18, 0x445566))
+        QuaxelVolumeBounds tight = volume.TightBounds()
+        T.IsTrue(tight.Occupied)
+        T.AreEqual(tight.Low.X, 3)
+        T.AreEqual(tight.Low.Y, 10)
+        T.AreEqual(tight.Low.Z, 17)
+        T.AreEqual(tight.High.X, 20)
+        T.AreEqual(tight.High.Y, 13)
+        T.AreEqual(tight.High.Z, 19)
+        QuaxelVoxelVolume copy = volume.Clone()
+        T.AreEqual(copy.GetVoxel(3, 10, 17), 0x112233)
+        T.AreEqual(copy.GetVoxel(19, 12, 18), 0x445566)
+        T.AreEqual(copy.GetVoxel(0, 0, 0), -1)
+        // Mutating copy does not change original.
+        T.IsTrue(copy.SetVoxel(3, 10, 17, -1))
+        T.AreEqual(volume.GetVoxel(3, 10, 17), 0x112233)
+        T.AreEqual(copy.GetVoxel(3, 10, 17), -1)
     }
 }

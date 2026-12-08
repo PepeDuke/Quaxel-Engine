@@ -1,0 +1,736 @@
+// Bounded reusable pool of QuaxelWorld volumes so dynamic voxel clumps never
+// leak GPU handles or approach Vulkan's 4096-volume limit.
+QuaxelVolumePool
+{
+    -int [] FreeVolumes
+    -int AllocatedCount
+    int Capacity = 160
+
+    // Borrows a volume configured to (width, height, depth), or -1 if pool is full.
+    int Acquire(QuaxelWorld& world, int width, int height, int depth)
+    {
+        if FreeVolumes.Len > 0 {
+            int vol = (FreeVolumes--)
+            if world.ReconfigureVolume(vol, width, height, depth) { return vol }
+            return -1
+        }
+        if AllocatedCount >= Capacity { return -1 }
+        int created = world.CreateVolume(width, height, depth)
+        if created >= 0 { AllocatedCount++ }
+        return created
+    }
+
+    // Returns a volume slot to the pool for later reuse.
+    Release(QuaxelWorld& world, int volume)
+    {
+        if volume < 0 { return }
+        world.ResetVolume(volume)
+        FreeVolumes += volume
+    }
+
+    // Resets pool tracking when a brand-new QuaxelWorld is created.
+    ResetForNewWorld()
+    {
+        FreeVolumes.Clear()
+        AllocatedCount = 0
+    }
+}
+
+// Per-terrain-chunk spatial bucket registering overlapping rigid bodies for
+// broadphase collisions and chunk-change sleep/wake notifications.
+QuaxelPhysicsChunkBucket
+{
+    int ChunkX
+    int ChunkZ
+    int [] Bodies
+}
+
+// 3D rigid-body physics world merged onto QuaxelTerrain: 6-iteration sequential
+// impulse solver, terrain-chunk sleep/wake registration, and bounded volume-pool eviction.
+QuaxelTerrain
+{
+    QuaxelRigidBody [] PhysicsBodies
+    QuaxelVolumePool DebrisPool
+    -QuaxelPhysicsChunkBucket [] PhysicsBuckets
+    -int NextPhysicsBodyId
+    -int PhysicsStepCounter
+
+    vec3 PhysicsGravity = vec3(0.0, -18.0, 0.0)
+    int PhysicsSolverIterations = 6
+    int MaxPhysicsBodies = 160
+    int LastContactCount
+    float PhysicsSleepLinearSpeed = 0.14
+    float PhysicsSleepAngularSpeed = 0.24
+    float PhysicsSleepDelay = 0.45
+    float PhysicsWakeImpactSpeed = 0.45
+    vec3 PhysicsFocusPosition
+
+    int ActiveBodyCount()
+    {
+        int count = 0
+        for b : PhysicsBodies { if b.Alive { count++ } }
+        return count
+    }
+
+    int SleepingBodyCount()
+    {
+        int count = 0
+        for b : PhysicsBodies { if b.Alive && b.Sleeping { count++ } }
+        return count
+    }
+
+    int AwakeBodyCount()
+    {
+        int count = 0
+        for b : PhysicsBodies { if b.Alive && !b.Sleeping { count++ } }
+        return count
+    }
+
+    WakeBody(int index)
+    {
+        if index >= 0 && index < PhysicsBodies.Len && PhysicsBodies[index].Alive {
+            PhysicsBodies[index].Wake(PhysicsStepCounter)
+        }
+    }
+
+    // Computes a checksum of ChangeRevision across all terrain chunks a body overlaps.
+    -int PhysicsChunkChecksum(int minX, int maxX, int minZ, int maxZ)
+    {
+        int sum = 0
+        for cz : minZ; cz <= maxZ; cz++ {
+            for cx : minX; cx <= maxX; cx++ {
+                int rev = ChunkRevision(cx, cz)
+                sum = sum * 31 + rev
+            }
+        }
+        return sum
+    }
+
+    -int FindOrCreatePhysicsBucket(int cx, int cz)
+    {
+        for i : 0; i < PhysicsBuckets.Len; i++ {
+            if PhysicsBuckets[i].ChunkX == cx && PhysicsBuckets[i].ChunkZ == cz { return (int)i }
+        }
+        PhysicsBuckets++
+        int slot = (int)PhysicsBuckets.Len - 1
+        PhysicsBuckets[slot].ChunkX = cx
+        PhysicsBuckets[slot].ChunkZ = cz
+        return slot
+    }
+
+    -RegisterBodyInChunks(int bodyIndex)
+    {
+        vec3 half = QuaxelQuatMath.WorldAabbHalfExtents(PhysicsBodies[bodyIndex].Orientation, PhysicsBodies[bodyIndex].HalfExtents)
+        int minX = 0
+        int minZ = 0
+        int maxX = 0
+        int maxZ = 0
+        ChunkCoordsOf(PhysicsBodies[bodyIndex].Position.X - half.X, PhysicsBodies[bodyIndex].Position.Z - half.Z, minX, minZ)
+        ChunkCoordsOf(PhysicsBodies[bodyIndex].Position.X + half.X, PhysicsBodies[bodyIndex].Position.Z + half.Z, maxX, maxZ)
+        int homeX = 0
+        int homeZ = 0
+        ChunkCoordsOf(PhysicsBodies[bodyIndex].Position.X, PhysicsBodies[bodyIndex].Position.Z, homeX, homeZ)
+        PhysicsBodies[bodyIndex].HomeChunkX = homeX
+        PhysicsBodies[bodyIndex].HomeChunkZ = homeZ
+        PhysicsBodies[bodyIndex].ChunkMinX = minX
+        PhysicsBodies[bodyIndex].ChunkMaxX = maxX
+        PhysicsBodies[bodyIndex].ChunkMinZ = minZ
+        PhysicsBodies[bodyIndex].ChunkMaxZ = maxZ
+        PhysicsBodies[bodyIndex].ChunkRevisionChecksum = PhysicsChunkChecksum(minX, maxX, minZ, maxZ)
+        for cz : minZ; cz <= maxZ; cz++ {
+            for cx : minX; cx <= maxX; cx++ {
+                int bucket = FindOrCreatePhysicsBucket(cx, cz)
+                PhysicsBuckets[bucket].Bodies += bodyIndex
+            }
+        }
+    }
+
+    -RebuildPhysicsBuckets()
+    {
+        for i : 0; i < PhysicsBuckets.Len; i++ { PhysicsBuckets[i].Bodies.Clear() }
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive { continue }
+            RegisterBodyInChunks((int)i)
+        }
+    }
+
+    // Evicts the best candidate body when the debris pool is full: prefers the
+    // farthest/oldest sleeping body, falling back to the oldest awake body.
+    -bool EvictOnePhysicsBody(QuaxelWorld& world)
+    {
+        int bestSleep = -1
+        float bestSleepScore = -1.0
+        int oldestAwake = -1
+        int oldestStamp = 2147483647
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive { continue }
+            if PhysicsBodies[i].Sleeping {
+                float dx = PhysicsBodies[i].Position.X - PhysicsFocusPosition.X
+                float dz = PhysicsBodies[i].Position.Z - PhysicsFocusPosition.Z
+                float dist = Math.Hypot(dx, dz)
+                float age = (float)(PhysicsStepCounter - PhysicsBodies[i].ActiveStamp) * 0.05
+                float score = dist + age
+                if score > bestSleepScore {
+                    bestSleepScore = score
+                    bestSleep = (int)i
+                }
+            } else if PhysicsBodies[i].ActiveStamp < oldestStamp {
+                oldestStamp = PhysicsBodies[i].ActiveStamp
+                oldestAwake = (int)i
+            }
+        }
+        int victim = bestSleep >= 0 ? bestSleep | oldestAwake
+        if victim < 0 { return false }
+        DestroyPhysicsBody(world, victim)
+        return true
+    }
+
+    DestroyPhysicsBody(QuaxelWorld& world, int index)
+    {
+        if index < 0 || index >= PhysicsBodies.Len || !PhysicsBodies[index].Alive { return }
+        if PhysicsBodies[index].Node > 0 { world.DestroyNode(PhysicsBodies[index].Node) }
+        if PhysicsBodies[index].Volume >= 0 { DebrisPool.Release(world, PhysicsBodies[index].Volume) }
+        QuaxelRigidBody empty
+        empty.Volume = -1
+        PhysicsBodies[index] = empty
+    }
+
+    // Borrows a pooled debris volume, evicting a sleeping body first if at cap.
+    int AcquireDebrisVolume(QuaxelWorld& world, int width, int height, int depth)
+    {
+        DebrisPool.Capacity = MaxPhysicsBodies
+        int vol = DebrisPool.Acquire(world, width, height, depth)
+        if vol >= 0 { return vol }
+        if !EvictOnePhysicsBody(world) { return -1 }
+        return DebrisPool.Acquire(world, width, height, depth)
+    }
+
+    ReleaseDebrisVolume(QuaxelWorld& world, int volume)
+    {
+        DebrisPool.Release(world, volume)
+    }
+
+    int PhysicsBodyNode(int slot)
+    {
+        if slot < 0 || slot >= PhysicsBodies.Len || !PhysicsBodies[slot].Alive { return 0 }
+        return PhysicsBodies[slot].Node
+    }
+
+    // Populates up to 14 local-space occupied surface voxel positions on body
+    // so terrain and placement contacts collide with real solid voxels instead
+    // of empty outer bounding-box corners.
+    -BakeBodySupportPoints(QuaxelWorld& world, int volume, float voxelSize, QuaxelRigidBody& body)
+    {
+        body.SupportCount = 0
+        ivec3 dims = world.VolumeCells(volume)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return }
+        float hx = (float)dims.X * 0.5
+        float hy = (float)dims.Y * 0.5
+        float hz = (float)dims.Z * 0.5
+
+        // 8 octant extremes + 6 cardinal extremes of actually occupied voxels.
+        int [14] bestX
+        int [14] bestY
+        int [14] bestZ
+        float [14] bestScore
+        for k : 0; k < 14; k++ { bestScore[k] = -1000000000.0 }
+        int [14] dx = {-1, 1, -1, 1, -1, 1, -1, 1, -1, 1, 0, 0, 0, 0}
+        int [14] dy = {-1, -1, 1, 1, -1, -1, 1, 1, 0, 0, -1, 1, 0, 0}
+        int [14] dz = {-1, -1, -1, -1, 1, 1, 1, 1, 0, 0, 0, 0, -1, 1}
+
+        for z : 0; z < dims.Z; z++ {
+            for y : 0; y < dims.Y; y++ {
+                for x : 0; x < dims.X; x++ {
+                    if world.VolumeBlockOccupancy(volume, x, y, z, 8) == 0 {
+                        x = (x / 8) * 8 + 7
+                        continue
+                    }
+                    if world.GetVoxel(volume, x, y, z) < 0 { continue }
+                    float fx = (float)x
+                    float fy = (float)y
+                    float fz = (float)z
+                    for k : 0; k < 14; k++ {
+                        float score = fx * (float)dx[k] + fy * (float)dy[k] + fz * (float)dz[k]
+                        if score > bestScore[k] {
+                            bestScore[k] = score
+                            bestX[k] = x
+                            bestY[k] = y
+                            bestZ[k] = z
+                        }
+                    }
+                }
+            }
+        }
+        int [14] chosenX
+        int [14] chosenY
+        int [14] chosenZ
+        int count = 0
+        for k : 0; k < 14; k++ {
+            if bestScore[k] < -999999999.0 { continue }
+            bool dup = false
+            for p : 0; p < count; p++ {
+                if chosenX[p] == bestX[k] && chosenY[p] == bestY[k] && chosenZ[p] == bestZ[k] {
+                    dup = true
+                    break
+                }
+            }
+            if dup { continue }
+            chosenX[count] = bestX[k]
+            chosenY[count] = bestY[k]
+            chosenZ[count] = bestZ[k]
+            body.SupportPoints[count] = vec3(
+                ((float)bestX[k] + 0.5 - hx) * voxelSize,
+                ((float)bestY[k] + 0.5 - hy) * voxelSize,
+                ((float)bestZ[k] + 0.5 - hz) * voxelSize)
+            count++
+        }
+        body.SupportCount = count
+    }
+
+    // Spawns a dynamic rigid body from an already-filled pooled volume.
+    int SpawnDebrisBody(QuaxelWorld& world, int volume, vec3 position, quat orientation, float voxelSize, int voxelCount, vec3 halfExtents, QuaxelDestructibleMaterial mat, vec3 linearVelocity, vec3 angularVelocity)
+    {
+        if volume < 0 { return -1 }
+        if ActiveBodyCount() >= MaxPhysicsBodies {
+            if !EvictOnePhysicsBody(world) {
+                DebrisPool.Release(world, volume)
+                return -1
+            }
+        }
+        int node = world.CreateNode()
+        QuaxelTransform tr = QuaxelTransform.Make(position, vec3(voxelSize, voxelSize, voxelSize))
+        tr.Rotation = orientation
+        world.AttachTransform(node, tr)
+        if !world.AttachVoxels(node, volume) {
+            world.DestroyNode(node)
+            DebrisPool.Release(world, volume)
+            return -1
+        }
+        NextPhysicsBodyId++
+        QuaxelRigidBody body
+        body.Id = NextPhysicsBodyId
+        body.Alive = true
+        body.Node = node
+        body.Volume = volume
+        body.MaterialFlags = mat.MaterialFlags | QuaxelVoxelMaterial.Debris
+        body.Hardness = mat.Hardness
+        body.Position = position
+        body.Orientation = orientation
+        body.LinearVelocity = linearVelocity
+        body.AngularVelocity = angularVelocity
+        body.Restitution = mat.Restitution
+        body.Friction = mat.Friction
+        body.ConfigureMass(voxelCount, voxelSize, mat.Density, halfExtents)
+        BakeBodySupportPoints(world, volume, voxelSize, body)
+        body.Wake(PhysicsStepCounter)
+
+        int slot = -1
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive {
+                slot = (int)i
+                break
+            }
+        }
+        if slot >= 0 { PhysicsBodies[slot] = body }
+        else {
+            PhysicsBodies += body
+            slot = (int)PhysicsBodies.Len - 1
+        }
+        RegisterBodyInChunks(slot)
+        return slot
+    }
+
+    // Wakes all sleeping bodies registered in terrain chunks overlapping (center, radius),
+    // and bumps the terrain chunks' ChangeRevision.
+    int WakePhysicsRegion(vec3 center, float radius)
+    {
+        NotifyRegionChanged(center.X - radius, center.Z - radius, center.X + radius, center.Z + radius)
+        int woken = 0
+        float limit = radius + 0.75
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive || !PhysicsBodies[i].Sleeping { continue }
+            vec3 d = PhysicsBodies[i].Position - center
+            float maxExt = Math.Max(PhysicsBodies[i].HalfExtents.X, Math.Max(PhysicsBodies[i].HalfExtents.Y, PhysicsBodies[i].HalfExtents.Z))
+            if d.Length() <= limit + maxExt {
+                PhysicsBodies[i].Wake(PhysicsStepCounter)
+                woken++
+            }
+        }
+        return woken
+    }
+
+    CollectBodiesInBox(vec3 minWorld, vec3 maxWorld, int []& outIndices)
+    {
+        outIndices.Clear()
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive { continue }
+            vec3 half = QuaxelQuatMath.WorldAabbHalfExtents(PhysicsBodies[i].Orientation, PhysicsBodies[i].HalfExtents)
+            if PhysicsBodies[i].Position.X + half.X < minWorld.X || PhysicsBodies[i].Position.X - half.X > maxWorld.X { continue }
+            if PhysicsBodies[i].Position.Y + half.Y < minWorld.Y || PhysicsBodies[i].Position.Y - half.Y > maxWorld.Y { continue }
+            if PhysicsBodies[i].Position.Z + half.Z < minWorld.Z || PhysicsBodies[i].Position.Z - half.Z > maxWorld.Z { continue }
+            outIndices += (int)i
+        }
+    }
+
+    // Destroys all rigid bodies and returns their volumes to the pool.
+    ClearPhysicsBodies(QuaxelWorld& world)
+    {
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if PhysicsBodies[i].Alive { DestroyPhysicsBody(world, (int)i) }
+        }
+        PhysicsBodies.Clear()
+        PhysicsBuckets.Clear()
+    }
+
+    // Advances rigid-body physics by one fixed step: chunk sync, wake checks,
+    // gravity, broadphase/narrowphase contacts, 6-iteration solver, integration and sleep.
+    StepPhysics(QuaxelWorld& world, float deltaSeconds)
+    {
+        if deltaSeconds <= 0.0 { return }
+        PhysicsStepCounter++
+        LastContactCount = 0
+
+        // 1. Retire bodies whose home terrain chunk was evicted/unloaded & check wakes.
+        QuaxelPerfScope.Begin("Physics: eviction & wake")
+        int [] evictedX
+        int [] evictedZ
+        DrainEvictedChunks(evictedX, evictedZ)
+        if evictedX.Len > 0 {
+            for i : 0; i < PhysicsBodies.Len; i++ {
+                if !PhysicsBodies[i].Alive { continue }
+                bool gone = false
+                for e : 0; e < evictedX.Len; e++ {
+                    if PhysicsBodies[i].HomeChunkX == evictedX[e] && PhysicsBodies[i].HomeChunkZ == evictedZ[e] {
+                        gone = true
+                        break
+                    }
+                }
+                if gone { DestroyPhysicsBody(world, (int)i) }
+            }
+        }
+
+        // 2. Check sleeping bodies against their registered terrain chunks' ChangeRevision.
+        bool anyAwake = false
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive { continue }
+            if PhysicsBodies[i].Sleeping {
+                if !IsChunkResident(PhysicsBodies[i].HomeChunkX, PhysicsBodies[i].HomeChunkZ) {
+                    DestroyPhysicsBody(world, (int)i)
+                    continue
+                }
+                int sum = PhysicsChunkChecksum(PhysicsBodies[i].ChunkMinX, PhysicsBodies[i].ChunkMaxX, PhysicsBodies[i].ChunkMinZ, PhysicsBodies[i].ChunkMaxZ)
+                if sum != PhysicsBodies[i].ChunkRevisionChecksum {
+                    PhysicsBodies[i].Wake(PhysicsStepCounter)
+                    PhysicsBodies[i].ChunkRevisionChecksum = sum
+                    anyAwake = true
+                }
+            } else {
+                anyAwake = true
+            }
+        }
+        QuaxelPerfScope.End()
+        if !anyAwake { return }
+
+        // 3. Integrate external forces (gravity + damping) on awake bodies.
+        QuaxelPerfScope.Begin("Physics: external forces")
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive || PhysicsBodies[i].Sleeping { continue }
+            PhysicsBodies[i].Supported = false
+            PhysicsBodies[i].LinearVelocity = (PhysicsBodies[i].LinearVelocity + PhysicsGravity * deltaSeconds) * Math.Max(0.0, 1.0 - PhysicsBodies[i].LinearDamping * deltaSeconds)
+            PhysicsBodies[i].AngularVelocity = PhysicsBodies[i].AngularVelocity * Math.Max(0.0, 1.0 - PhysicsBodies[i].AngularDamping * deltaSeconds)
+            float speed = PhysicsBodies[i].LinearVelocity.Length()
+            if speed > 28.0 { PhysicsBodies[i].LinearVelocity = PhysicsBodies[i].LinearVelocity * (28.0 / speed) }
+            float spin = PhysicsBodies[i].AngularVelocity.Length()
+            if spin > 18.0 { PhysicsBodies[i].AngularVelocity = PhysicsBodies[i].AngularVelocity * (18.0 / spin) }
+        }
+        QuaxelPerfScope.End()
+
+        // 4. Broadphase & narrowphase contact generation.
+        QuaxelPerfScope.Begin("Physics: broadphase buckets")
+        RebuildPhysicsBuckets()
+        QuaxelPerfScope.End()
+
+        QuaxelContact [] contacts
+        QuaxelPerfScope.Begin("Physics: terrain collision")
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive || PhysicsBodies[i].Sleeping { continue }
+            QuaxelRigidBody body = PhysicsBodies[i]
+            CollideBodyWithTerrain(body, (int)i, contacts)
+        }
+        QuaxelPerfScope.End()
+
+        QuaxelPerfScope.Begin("Physics: placement collision")
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive || PhysicsBodies[i].Sleeping { continue }
+            QuaxelRigidBody body = PhysicsBodies[i]
+            CollideBodyWithPlacements(world, body, (int)i, contacts)
+        }
+        QuaxelPerfScope.End()
+
+        QuaxelPerfScope.Begin("Physics: body-body collision")
+        for bIdx : 0; bIdx < PhysicsBuckets.Len; bIdx++ {
+            int n = (int)PhysicsBuckets[bIdx].Bodies.Len
+            if n < 2 { continue }
+            for p : 0; p < n; p++ {
+                int idxA = PhysicsBuckets[bIdx].Bodies[p]
+                if !PhysicsBodies[idxA].Alive { continue }
+                for q : p + 1; q < n; q++ {
+                    int idxB = PhysicsBuckets[bIdx].Bodies[q]
+                    if !PhysicsBodies[idxB].Alive || idxA == idxB { continue }
+                    if PhysicsBodies[idxA].Sleeping && PhysicsBodies[idxB].Sleeping { continue }
+                    int lo = Math.Min(idxA, idxB)
+                    int hi = Math.Max(idxA, idxB)
+                    int sharedX = Math.Max(PhysicsBodies[lo].ChunkMinX, PhysicsBodies[hi].ChunkMinX)
+                    int sharedZ = Math.Max(PhysicsBodies[lo].ChunkMinZ, PhysicsBodies[hi].ChunkMinZ)
+                    if PhysicsBuckets[bIdx].ChunkX != sharedX || PhysicsBuckets[bIdx].ChunkZ != sharedZ { continue }
+                    vec3 hA = QuaxelQuatMath.WorldAabbHalfExtents(PhysicsBodies[lo].Orientation, PhysicsBodies[lo].HalfExtents)
+                    vec3 hB = QuaxelQuatMath.WorldAabbHalfExtents(PhysicsBodies[hi].Orientation, PhysicsBodies[hi].HalfExtents)
+                    if Math.Abs(PhysicsBodies[lo].Position.X - PhysicsBodies[hi].Position.X) > hA.X + hB.X { continue }
+                    if Math.Abs(PhysicsBodies[lo].Position.Y - PhysicsBodies[hi].Position.Y) > hA.Y + hB.Y { continue }
+                    if Math.Abs(PhysicsBodies[lo].Position.Z - PhysicsBodies[hi].Position.Z) > hA.Z + hB.Z { continue }
+                    int before = (int)contacts.Len
+                    if QuaxelCollision.CollideBodyWithBody(PhysicsBodies[lo], lo, PhysicsBodies[hi], hi, contacts) && contacts.Len > before {
+                        vec3 relV = PhysicsBodies[lo].LinearVelocity - PhysicsBodies[hi].LinearVelocity
+                        if relV.Length() > PhysicsWakeImpactSpeed {
+                            if PhysicsBodies[lo].Sleeping { PhysicsBodies[lo].Wake(PhysicsStepCounter) }
+                            if PhysicsBodies[hi].Sleeping { PhysicsBodies[hi].Wake(PhysicsStepCounter) }
+                        }
+                    }
+                }
+            }
+        }
+        LastContactCount = (int)contacts.Len
+        QuaxelPerfScope.End()
+
+        // Mark bodies that have upward contact support (needed before allowing sleep).
+        for c : 0; c < contacts.Len; c++ {
+            int a = contacts[c].BodyA
+            int b = contacts[c].BodyB
+            if contacts[c].Normal.Y > 0.45 { PhysicsBodies[a].Supported = true }
+            if b >= 0 && contacts[c].Normal.Y < -0.45 { PhysicsBodies[b].Supported = true }
+        }
+
+        // 5. Solve velocity constraints (default 6 iterations).
+        if contacts.Len > 0 {
+            QuaxelPerfScope.Begin("Physics: solver prepare")
+            PrepareContacts(contacts, deltaSeconds)
+            QuaxelPerfScope.End()
+            QuaxelPerfScope.Begin("Physics: solver solve")
+            SolveVelocities(contacts, PhysicsSolverIterations)
+            QuaxelPerfScope.End()
+        }
+
+        // 6. Integrate positions & orientations, sync QuaxelWorld nodes, and update sleep.
+        QuaxelPerfScope.Begin("Physics: integrate & sleep")
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive || PhysicsBodies[i].Sleeping { continue }
+            PhysicsBodies[i].Position = PhysicsBodies[i].Position + PhysicsBodies[i].LinearVelocity * deltaSeconds
+            PhysicsBodies[i].Orientation = QuaxelQuatMath.Integrate(PhysicsBodies[i].Orientation, PhysicsBodies[i].AngularVelocity, deltaSeconds)
+
+            if PhysicsBodies[i].Position.Y < -64.0 {
+                DestroyPhysicsBody(world, (int)i)
+                continue
+            }
+
+            vec3 half = QuaxelQuatMath.WorldAabbHalfExtents(PhysicsBodies[i].Orientation, PhysicsBodies[i].HalfExtents)
+            int minX = 0
+            int minZ = 0
+            int maxX = 0
+            int maxZ = 0
+            ChunkCoordsOf(PhysicsBodies[i].Position.X - half.X, PhysicsBodies[i].Position.Z - half.Z, minX, minZ)
+            ChunkCoordsOf(PhysicsBodies[i].Position.X + half.X, PhysicsBodies[i].Position.Z + half.Z, maxX, maxZ)
+            int homeX = 0
+            int homeZ = 0
+            ChunkCoordsOf(PhysicsBodies[i].Position.X, PhysicsBodies[i].Position.Z, homeX, homeZ)
+            PhysicsBodies[i].HomeChunkX = homeX
+            PhysicsBodies[i].HomeChunkZ = homeZ
+            PhysicsBodies[i].ChunkMinX = minX
+            PhysicsBodies[i].ChunkMaxX = maxX
+            PhysicsBodies[i].ChunkMinZ = minZ
+            PhysicsBodies[i].ChunkMaxZ = maxZ
+            int newSum = PhysicsChunkChecksum(minX, maxX, minZ, maxZ)
+
+            QuaxelTransform tr = QuaxelTransform.Make(PhysicsBodies[i].Position, vec3(PhysicsBodies[i].VoxelSize, PhysicsBodies[i].VoxelSize, PhysicsBodies[i].VoxelSize))
+            tr.Rotation = PhysicsBodies[i].Orientation
+            world.SetTransform(PhysicsBodies[i].Node, tr)
+
+            float linSpeed = PhysicsBodies[i].LinearVelocity.Length()
+            float angSpeed = PhysicsBodies[i].AngularVelocity.Length()
+            if PhysicsBodies[i].Supported && linSpeed < PhysicsSleepLinearSpeed && angSpeed < PhysicsSleepAngularSpeed && newSum == PhysicsBodies[i].ChunkRevisionChecksum {
+                PhysicsBodies[i].SleepTimer += deltaSeconds
+                if PhysicsBodies[i].SleepTimer >= PhysicsSleepDelay {
+                    PhysicsBodies[i].Sleeping = true
+                    PhysicsBodies[i].LinearVelocity = vec3(0.0, 0.0, 0.0)
+                    PhysicsBodies[i].AngularVelocity = vec3(0.0, 0.0, 0.0)
+                }
+            } else {
+                PhysicsBodies[i].SleepTimer = 0.0
+            }
+            PhysicsBodies[i].ChunkRevisionChecksum = newSum
+        }
+        QuaxelPerfScope.End()
+    }
+}
+T{
+    ClumpFallsBouncesSettlesToSleepAndWakesOnTerrainCarve()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)42
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        T.AreEqual(terrain.PhysicsSolverIterations, 6)
+
+        int vol = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        T.IsTrue(vol >= 0)
+        for x : 0; x < 6; x++ | y : 0; y < 6; y++ | z : 0; z < 6; z++ {
+            world.SetVoxel(vol, x, y, z, 0x8a5a32)
+        }
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 start = vec3(0.0, groundY + 1.8, 0.0)
+        quat id
+        int idx = terrain.SpawnDebrisBody(world, vol, start, id, vox, 216, vec3(3.0 * vox, 3.0 * vox, 3.0 * vox), QuaxelDestructibleMaterial.Wood(), vec3(0.8, 0.5, 0.0), vec3(2.0, 0.5, -1.5))
+        T.IsTrue(idx >= 0)
+        T.IsFalse(terrain.PhysicsBodies[idx].Sleeping)
+
+        for step : 0; step < 180; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.PhysicsBodies[idx].Alive)
+        T.IsTrue(terrain.PhysicsBodies[idx].Sleeping)
+        vec3 settledPos = terrain.PhysicsBodies[idx].Position
+        T.IsTrue(settledPos.Y >= terrain.TerrainHeightAt(settledPos.X, settledPos.Z) - 0.05)
+
+        int col = terrain.ColumnAt(settledPos.X)
+        int row = terrain.ColumnAt(settledPos.Z)
+        int [] remY
+        int [] remC
+        for dx : -2; dx <= 2; dx++ {
+            for dz : -2; dz <= 2; dz++ {
+                terrain.CarveTerrainColumn(world, col + dx, row + dz, 5, 2, remY, remC)
+            }
+        }
+        terrain.StepPhysics(world, 1.0 / 60.0)
+        T.IsFalse(terrain.PhysicsBodies[idx].Sleeping)
+        for step : 0; step < 150; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.PhysicsBodies[idx].Position.Y < settledPos.Y - 0.2)
+        T.IsTrue(terrain.PhysicsBodies[idx].Sleeping)
+    }
+
+    DynamicBodiesCollideAndTransferMomentum()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)7
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        quat id
+
+        int vA = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        int vB = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        for x : 0; x < 6; x++ | y : 0; y < 6; y++ | z : 0; z < 6; z++ {
+            world.SetVoxel(vA, x, y, z, 0x996633)
+            world.SetVoxel(vB, x, y, z, 0x557799)
+        }
+        vec3 half = vec3(3.0 * vox, 3.0 * vox, 3.0 * vox)
+        QuaxelDestructibleMaterial stone = QuaxelDestructibleMaterial.Stone()
+        stone.Friction = 0.25
+        int a = terrain.SpawnDebrisBody(world, vA, vec3(-0.5, groundY + half.Y + 0.02, 0.0), id, vox, 216, half, stone, vec3(6.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        int b = terrain.SpawnDebrisBody(world, vB, vec3(0.0, groundY + half.Y + 0.02, 0.0), id, vox, 216, half, stone, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        T.IsTrue(a >= 0 && b >= 0)
+
+        for step : 0; step < 30; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.PhysicsBodies[b].Position.X > 0.25)
+        T.IsTrue(terrain.PhysicsBodies[a].Position.X < terrain.PhysicsBodies[b].Position.X - half.X)
+    }
+
+    PoolEvictsSleepingBodyWhenAtCapacity()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)9
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        terrain.MaxPhysicsBodies = 2
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 half = vec3(2.0 * vox, 2.0 * vox, 2.0 * vox)
+        quat id
+
+        int v1 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        world.SetVoxel(v1, 1, 1, 1, 0xaaaaaa)
+        int b1 = terrain.SpawnDebrisBody(world, v1, vec3(0.0, groundY + half.Y, 0.0), id, vox, 8, half, QuaxelDestructibleMaterial.Wood(), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        int v2 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        world.SetVoxel(v2, 1, 1, 1, 0xbbbbbb)
+        int b2 = terrain.SpawnDebrisBody(world, v2, vec3(2.0, groundY + half.Y, 0.0), id, vox, 8, half, QuaxelDestructibleMaterial.Wood(), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        T.IsTrue(b1 >= 0 && b2 >= 0)
+        for step : 0; step < 60; step++ { terrain.StepPhysics(world, 1.0 / 60.0) }
+        T.AreEqual(terrain.SleepingBodyCount(), 2)
+
+        int volBefore = world.VolumeCount
+        int v3 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        T.IsTrue(v3 >= 0)
+        T.AreEqual(world.VolumeCount, volBefore)
+    }
+
+    RubblePileSettlesToSleepWithoutTunneling()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)19
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 half = vec3(2.5 * vox, 2.5 * vox, 2.5 * vox)
+        quat id
+        QuaxelDestructibleMaterial stone = QuaxelDestructibleMaterial.Stone()
+
+        for layer : 0; layer < 2; layer++ {
+            for gx : 0; gx < 4; gx++ {
+                for gz : 0; gz < 2; gz++ {
+                    int vol = terrain.AcquireDebrisVolume(world, 5, 5, 5)
+                    T.IsTrue(vol >= 0)
+                    for x : 0; x < 5; x++ | y : 0; y < 5; y++ | z : 0; z < 5; z++ {
+                        world.SetVoxel(vol, x, y, z, 0x807870)
+                    }
+                    vec3 pos = vec3(
+                        ((float)gx - 1.5) * (half.X * 2.15),
+                        groundY + half.Y + 0.05 + (float)layer * (half.Y * 2.2),
+                        ((float)gz - 0.5) * (half.Z * 2.15))
+                    vec3 vel = vec3(((float)gx - 1.5) * 0.4, 0.2, ((float)gz - 0.5) * 0.4)
+                    int slot = terrain.SpawnDebrisBody(world, vol, pos, id, vox, 125, half, stone, vel, vec3(0.5, 0.3, -0.4))
+                    T.IsTrue(slot >= 0)
+                }
+            }
+        }
+        T.AreEqual(terrain.ActiveBodyCount(), 16)
+
+        int maxContacts = 0
+        for step : 0; step < 300; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+            if terrain.LastContactCount > maxContacts { maxContacts = terrain.LastContactCount }
+        }
+        T.IsTrue(maxContacts > 0)
+        T.AreEqual(terrain.SleepingBodyCount(), 16)
+        for i : 0; i < terrain.PhysicsBodies.Len; i++ {
+            if !terrain.PhysicsBodies[i].Alive { continue }
+            float gy = terrain.TerrainHeightAt(terrain.PhysicsBodies[i].Position.X, terrain.PhysicsBodies[i].Position.Z)
+            T.IsTrue(terrain.PhysicsBodies[i].Position.Y >= gy - 0.06)
+        }
+    }
+}
