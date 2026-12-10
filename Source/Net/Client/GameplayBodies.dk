@@ -1,0 +1,182 @@
+// Client-only manager for Gameplay = true physics bodies (Multiplayer.md section 10.4).
+// - Owner client simulates locally with zero delay and emits state while awake.
+// - Non-owner clients simulate locally, match remote velocity at once, spread
+//   position error over ~200 ms (snap above 2 m), and emit 10 cm witness hashes every ~1 s.
+
+QuaxelClientGameplayBody
+{
+    uint32 NetId
+    QuaxelBodyOwnerKind OwnerKind = QuaxelBodyOwnerKind.None
+    uint32 OwnerClientId
+    QuaxelBodyNetState LocalState
+    vec3 VisualOffset
+    uint32 LastWitnessTick
+}
+
+QuaxelClientGameplayBodies
+{
+    QuaxelClientGameplayBody [] Bodies
+    // Soft correction window for non-owner bodies (~200 ms, section 10.4).
+    float SoftCorrectionSeconds = 0.2
+    // Position errors above 2 m snap immediately (section 10.4).
+    float SnapThresholdMeters = 2.0
+    // Witness report cadence (~1 s = 60 ticks at 60 Hz).
+    uint32 WitnessIntervalTicks = 60
+    int SnapCount
+
+    Reset()
+    {
+        while Bodies.Len > 0 { Bodies-- }
+        SnapCount = 0
+    }
+
+    int FindIndex(uint32 netId)
+    {
+        for i : 0; i < Bodies.Len; i++ {
+            if Bodies[i].NetId == netId { return (int)i }
+        }
+        return -1
+    }
+
+    Register(uint32 netId, QuaxelBodyNetState initial, QuaxelBodyOwnerKind ownerKind, uint32 ownerClientId)
+    {
+        int idx = FindIndex(netId)
+        if idx < 0 {
+            QuaxelClientGameplayBody b
+            b.NetId = netId
+            idx = (int)(Bodies += b)
+        }
+        Bodies[idx].OwnerKind = ownerKind
+        Bodies[idx].OwnerClientId = ownerClientId
+        Bodies[idx].LocalState = initial
+        Bodies[idx].LocalState.NetId = netId
+        Bodies[idx].VisualOffset = vec3(0.0, 0.0, 0.0)
+        Bodies[idx].LastWitnessTick = (uint32)0
+    }
+
+    bool IsLocalOwner(uint32 netId, uint32 localClientId)
+    {
+        int idx = FindIndex(netId)
+        if idx < 0 { return false }
+        return Bodies[idx].OwnerKind == QuaxelBodyOwnerKind.Client && Bodies[idx].OwnerClientId == localClientId
+    }
+
+    // Applies an ownership handover from the server, starting from the validated state
+    // without snapping visually unless error exceeds SnapThresholdMeters.
+    bool ApplyOwnerChange(QuaxelBodyOwnerChange change)
+    {
+        int idx = FindIndex(change.NetId)
+        if idx < 0 {
+            Register(change.NetId, change.State, change.OwnerKind, change.OwnerClientId)
+            return true
+        }
+        vec3 oldVisual = Bodies[idx].LocalState.Position + Bodies[idx].VisualOffset
+        Bodies[idx].OwnerKind = change.OwnerKind
+        Bodies[idx].OwnerClientId = change.OwnerClientId
+        Bodies[idx].LocalState = change.State
+        vec3 err = oldVisual - change.State.Position
+        if err.Length() > SnapThresholdMeters {
+            Bodies[idx].VisualOffset = vec3(0.0, 0.0, 0.0)
+            SnapCount++
+        } else {
+            Bodies[idx].VisualOffset = err
+        }
+        return true
+    }
+
+    // Pulls a non-owner body (or a corrected owner body) toward the relayed/validated state:
+    // velocity & orientation match at once; position error spreads over ~200 ms (snap > 2 m).
+    bool ApplyRemoteState(QuaxelBodyNetState remoteState)
+    {
+        int idx = FindIndex(remoteState.NetId)
+        if idx < 0 { return false }
+        vec3 oldVisual = Bodies[idx].LocalState.Position + Bodies[idx].VisualOffset
+        Bodies[idx].LocalState = remoteState
+        vec3 err = oldVisual - remoteState.Position
+        if err.Length() > SnapThresholdMeters {
+            Bodies[idx].VisualOffset = vec3(0.0, 0.0, 0.0)
+            SnapCount++
+        } else {
+            Bodies[idx].VisualOffset = err
+        }
+        return true
+    }
+
+    // Advances local simulation for one body (push + damped slide) and decays visual soft offset.
+    bool StepBody(uint32 netId, uint32 tick, vec3 pushImpulse, float dt)
+    {
+        int idx = FindIndex(netId)
+        if idx < 0 || dt <= 0.0 { return false }
+        if pushImpulse.Length() > 0.0001 {
+            Bodies[idx].LocalState.Sleeping = false
+            Bodies[idx].LocalState.LinearVelocity = Bodies[idx].LocalState.LinearVelocity + pushImpulse
+        }
+        if !Bodies[idx].LocalState.Sleeping {
+            Bodies[idx].LocalState.Position = Bodies[idx].LocalState.Position + Bodies[idx].LocalState.LinearVelocity * dt
+            float damp = Math.Max(0.0, 1.0 - 2.0 * dt)
+            Bodies[idx].LocalState.LinearVelocity = Bodies[idx].LocalState.LinearVelocity * damp
+            if Bodies[idx].LocalState.LinearVelocity.Length() < 0.02 {
+                Bodies[idx].LocalState.LinearVelocity = vec3(0.0, 0.0, 0.0)
+                Bodies[idx].LocalState.Sleeping = true
+            }
+        }
+        Bodies[idx].LocalState.Tick = tick
+
+        if SoftCorrectionSeconds > 0.0 {
+            float decay = Math.Exp(-dt / (SoftCorrectionSeconds * 0.35))
+            Bodies[idx].VisualOffset = Bodies[idx].VisualOffset * decay
+            if Bodies[idx].VisualOffset.Length() < 0.0005 {
+                Bodies[idx].VisualOffset = vec3(0.0, 0.0, 0.0)
+            }
+        }
+        return true
+    }
+
+    // Produces a 10 cm quantized witness hash every ~1 s when this client is NOT the owner.
+    bool TryBuildWitness(uint32 netId, uint32 localClientId, uint32 tick, QuaxelBodyWitnessReport& outReport)
+    {
+        int idx = FindIndex(netId)
+        if idx < 0 || IsLocalOwner(netId, localClientId) { return false }
+        if Bodies[idx].LastWitnessTick != (uint32)0 && tick < Bodies[idx].LastWitnessTick + WitnessIntervalTicks {
+            return false
+        }
+        Bodies[idx].LastWitnessTick = tick
+        outReport.WitnessClientId = localClientId
+        outReport.NetId = netId
+        outReport.Tick = tick
+        outReport.PositionHash10Cm = QuaxelBodyNetCodec.ComputeWitnessHash(Bodies[idx].LocalState.Position)
+        return true
+    }
+
+    vec3 VisualPosition(uint32 netId)
+    {
+        int idx = FindIndex(netId)
+        if idx < 0 { return vec3(0.0, 0.0, 0.0) }
+        return Bodies[idx].LocalState.Position + Bodies[idx].VisualOffset
+    }
+}
+T{
+    NonOwnerSoftCorrectionSpreadsSmallErrorAndSnapsLargeDelta()
+    {
+        QuaxelClientGameplayBodies bodies
+        QuaxelBodyNetState s0
+        s0.NetId = (uint32)1
+        s0.Position = vec3(0.0, 0.0, 0.0)
+        bodies.Register((uint32)1, s0, QuaxelBodyOwnerKind.Client, (uint32)2)
+
+        // Small 0.5 m correction spreads into VisualOffset (0 snaps).
+        QuaxelBodyNetState s1 = s0
+        s1.Position = vec3(0.5, 0.0, 0.0)
+        s1.LinearVelocity = vec3(2.0, 0.0, 0.0)
+        T.IsTrue(bodies.ApplyRemoteState(s1))
+        T.AreEqual(bodies.SnapCount, 0)
+        T.IsTrue(Math.Abs(bodies.Bodies[0].VisualOffset.X + 0.5) < 0.001)
+
+        // Large 3.0 m correction (> 2 m threshold) snaps immediately.
+        QuaxelBodyNetState s2 = s1
+        s2.Position = vec3(4.0, 0.0, 0.0)
+        T.IsTrue(bodies.ApplyRemoteState(s2))
+        T.AreEqual(bodies.SnapCount, 1)
+        T.AreEqual(bodies.Bodies[0].VisualOffset.Length(), 0.0)
+    }
+}

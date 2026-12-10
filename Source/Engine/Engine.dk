@@ -86,25 +86,54 @@ QuaxelEngine
 
     StepPublic(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input)
     {
-        Step(game, world, input)
+        StepAtTick(game, world, input, (uint32)0, false)
+    }
+
+    // Replays one networked simulation tick silently during client reconciliation
+    // (Multiplayer.md section 7.4). Animations and sockets advance; effects do not.
+    StepReplay(QuaxelGameInstance& game, QuaxelWorld& world, uint32 tick)
+    {
+        QuaxelInputState unused
+        StepAtTick(game, world, unused, tick, true)
     }
 
     -Step(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input)
+    {
+        StepAtTick(game, world, input, (uint32)0, false)
+    }
+
+    -StepAtTick(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelInputState& input, uint32 tick, bool isReplay)
     {
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.WorldAnimationAndCallbacks)
         world.BeginStep()
         // Asked before the game steps, so the step that unpauses stays still.
         bool paused = game.WorldPaused()
+        QuaxelNetRole role = game.NetRole()
+        float dt = (float)Quaxel.FixedDeltaSeconds()
         // First, so a clip the game starts holds its first frame for its full time.
         if !paused {
-            world.AdvanceAnimations((float)Quaxel.FixedDeltaSeconds())
+            world.AdvanceAnimations(dt)
             RunAnimationCalls(game, world)
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.Gameplay)
-        game.FixedStep(world, input, (float)Quaxel.FixedDeltaSeconds())
+        if game.UseNetStep() {
+            if !isReplay && role != QuaxelNetRole.Server {
+                game.BuildCommand(world, input, tick)
+            }
+            QuaxelTickContext ctx
+            ctx.Tick = tick
+            ctx.DeltaSeconds = dt
+            ctx.Role = role
+            ctx.IsReplay = isReplay
+            game.NetStep(world, ctx)
+        } else {
+            game.FixedStep(world, input, dt)
+        }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.EffectsSocketsAndStepFinalization)
-        // After the game, so effects started this step move and draw at once.
-        if !paused { world.AdvanceEffects((float)Quaxel.FixedDeltaSeconds()) }
+        // Effects are presentation-only: skipped on dedicated servers and during replays.
+        if !paused && !isReplay && role != QuaxelNetRole.Server {
+            world.AdvanceEffects(dt)
+        }
         world.UpdateSockets()
         world.EndStep()
     }
@@ -117,16 +146,24 @@ QuaxelEngine
         int total = game.HeadlessSteps()
         // A shot runs to its end, up to ten minutes of game time.
         if shot.Active { total = (int)(600.0 / Quaxel.FixedDeltaSeconds()) }
+        bool isServer = game.NetRole() == QuaxelNetRole.Server
+        uint32 tick = (uint32)0
         StartPerfTrace(game)
         while session.Running && session.Frame < total {
             PerfTraceFrame(game)
             if shot.Active && !shot.Running() { break }
-            SampleInput(input)
-            shot.Step(game, world, input, game.WindowWidth(), game.WindowHeight())
-            Step(game, world, input)
-            int16 [1600] audio
-            world.MixAudio(audio)
-            game.UpdateUi(ui, world)
+            game.PumpNetwork(world, false)
+            if !isServer {
+                SampleInput(input)
+                shot.Step(game, world, input, game.WindowWidth(), game.WindowHeight())
+            }
+            tick++
+            StepAtTick(game, world, input, tick, false)
+            if !isServer {
+                int16 [1600] audio
+                world.MixAudio(audio)
+                game.UpdateUi(ui, world)
+            }
             session.Advance()
         }
         session.Stop()
@@ -177,8 +214,11 @@ QuaxelEngine
             return false
         }
         QuaxelFixedStepper stepper
+        bool netClient = game.NetRole() == QuaxelNetRole.Client
+        stepper.NetMode = netClient
         stepper.Configure(frequency, Quaxel.FixedDeltaSeconds())
         stepper.Reset(now)
+        uint32 tick = (uint32)0
         RenderedWorld = &world
         RenderedUi = &ui
         RedrawFailed = false
@@ -226,11 +266,12 @@ QuaxelEngine
                 success = false
                 break
             }
-            if QuaxelPlatform.ConsumeWindowStall() || minimized || restored { stepper.Reset(now) }
+            if (QuaxelPlatform.ConsumeWindowStall() || minimized || restored) && !netClient { stepper.Reset(now) }
             minimized = false
             restored = false
 
             QuaxelCpuProfile.Mark(QuaxelCpuProfile.InputAndFixedStepScheduling)
+            if netClient { stepper.SetTimeDilation(game.NetTimeDilation()) }
             if recording && !recorderOpened {
                 recorderOpened = recorder.Open(recCfg.RecordInputsPath, width, height)
                 if !recorderOpened {
@@ -241,6 +282,8 @@ QuaxelEngine
             SampleInput(sampled)
             PerfTraceKey(game, sampled, perfKeyWas)
             int steps = stepper.Advance(now, MaxStepsPerFrame())
+            game.PumpNetwork(world, stepper.NeedsResync)
+            if stepper.NeedsResync { stepper.Resync(now) }
             for i : 0; i < steps; i++ {
                 input = sampled
                 shot.Step(game, world, input, width, height)
@@ -250,7 +293,8 @@ QuaxelEngine
                     QuaxelPlatform.GetMousePosition(rmx, rmy)
                     recorder.WriteStep(input, rmx, rmy, QuaxelPlatform.IsMouseButtonDown(), QuaxelPlatform.IsRightMouseButtonDown(), QuaxelPlatform.PeekWheelNotches())
                 }
-                Step(game, world, input)
+                tick++
+                StepAtTick(game, world, input, tick, false)
                 QuaxelCpuProfile.Mark(QuaxelCpuProfile.Audio)
                 if threaded {
                     float [1600] effects
@@ -280,6 +324,7 @@ QuaxelEngine
             shot.ShowCursor(ui)
             ui.Layout(width, height, mouseX, mouseY, QuaxelPlatform.IsMouseButtonDown())
 
+            game.RenderAlpha(stepper.Alpha())
             if RedrawFailed || !Render(world, ui, width, height) {
                 Print("Rendering failed")
                 success = false

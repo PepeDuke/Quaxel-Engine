@@ -1,0 +1,365 @@
+// .qrec v2 deterministic command log, MoveState hashing and JSON desync dump
+// (Multiplayer.md sections 5, 6, 13 and 17).
+// Serves shots/capture, cross-platform movement hash tests, solo replay audits,
+// desync debugging and headless hub bots.
+
+QuaxelCommandLogHeader
+{
+    uint32 AreaId
+    uint32 Flags
+    uint64 AreaSeed
+    uint64 ExpectedFinalHash
+
+    bool HasStateHashes() { return (Flags & (uint32)1) != (uint32)0 }
+}
+
+// Deterministic 64-bit hash of QuaxelNetMoveState for per-tick desync checks and
+// cross-platform movement hash tests (section 6 & 17).
+QuaxelMoveStateHash
+#{
+    -uint64 MixU32(uint64 h, uint32 v)
+    {
+        h = (h ^ (uint64)(v & (uint32)255)) * (uint64)1099511628211
+        h = (h ^ (uint64)((v >> (uint32)8) & (uint32)255)) * (uint64)1099511628211
+        h = (h ^ (uint64)((v >> (uint32)16) & (uint32)255)) * (uint64)1099511628211
+        h = (h ^ (uint64)((v >> (uint32)24) & (uint32)255)) * (uint64)1099511628211
+        return h
+    }
+
+    uint64 Of(QuaxelNetMoveState state)
+    {
+        uint64 h = (uint64)14695981039346656037
+        h = MixU32(h, (uint32)(int)Math.Round(state.Position.X * 1000.0))
+        h = MixU32(h, (uint32)(int)Math.Round(state.Position.Y * 1000.0))
+        h = MixU32(h, (uint32)(int)Math.Round(state.Position.Z * 1000.0))
+        h = MixU32(h, (uint32)(int)Math.Round(state.Velocity.X * 100.0))
+        h = MixU32(h, (uint32)(int)Math.Round(state.Velocity.Y * 100.0))
+        h = MixU32(h, (uint32)(int)Math.Round(state.Velocity.Z * 100.0))
+        h = MixU32(h, (uint32)state.Yaw | ((uint32)state.TeleportCounter << (uint32)16))
+        return h == (uint64)0 ? (uint64)1 | h
+    }
+
+    uint64 Chain(uint64 runningHash, uint32 tick, QuaxelNetMoveState state)
+    {
+        uint64 h = runningHash == (uint64)0 ? (uint64)14695981039346656037 | runningHash
+        uint64 s = Of(state)
+        h = MixU32(h, tick)
+        h = MixU32(h, (uint32)(s & (uint64)0xFFFFFFFF))
+        h = MixU32(h, (uint32)((s >> (uint64)32) & (uint64)0xFFFFFFFF))
+        return h == (uint64)0 ? (uint64)1 | h
+    }
+
+    // Exact IEEE-754 bit-level hash using Duck's Bits(float), matching
+    // Tests/Determinism.dk so even 1-ULP or -0.0 drift is caught across platforms.
+    uint64 OfExact(QuaxelNetMoveState state)
+    {
+        uint64 h = (uint64)14695981039346656037
+        h = MixU32(h, Bits(state.Position.X))
+        h = MixU32(h, Bits(state.Position.Y))
+        h = MixU32(h, Bits(state.Position.Z))
+        h = MixU32(h, Bits(state.Velocity.X))
+        h = MixU32(h, Bits(state.Velocity.Y))
+        h = MixU32(h, Bits(state.Velocity.Z))
+        h = MixU32(h, (uint32)state.Yaw | ((uint32)state.TeleportCounter << (uint32)16))
+        return h == (uint64)0 ? (uint64)1 | h
+    }
+
+    uint64 ChainExact(uint64 runningHash, uint32 tick, QuaxelNetMoveState state)
+    {
+        uint64 h = runningHash == (uint64)0 ? (uint64)14695981039346656037 | runningHash
+        uint64 s = OfExact(state)
+        h = MixU32(h, tick)
+        h = MixU32(h, (uint32)(s & (uint64)0xFFFFFFFF))
+        h = MixU32(h, (uint32)((s >> (uint64)32) & (uint64)0xFFFFFFFF))
+        return h == (uint64)0 ? (uint64)1 | h
+    }
+}
+
+// Writes a .qrec v2 binary command stream to disk (magic "QREC", version 2).
+QuaxelCommandRecorder
+{
+    -file Out
+    -int CommandsRecorded
+    -bool IncludeHashes
+
+    bool Open(string path, uint32 areaId, uint64 areaSeed, bool includeStateHashes, uint64 expectedFinalHash)
+    {
+        if Length(path) == 0 || !Out.Create(path) { return false }
+        uint32 [8] header
+        header[0] = (uint32)0x43455251 // "QREC"
+        header[1] = (uint32)2          // v2 command stream
+        header[2] = areaId
+        header[3] = includeStateHashes ? (uint32)1 | (uint32)0
+        header[4] = (uint32)(areaSeed & (uint64)0xFFFFFFFF)
+        header[5] = (uint32)((areaSeed >> (uint64)32) & (uint64)0xFFFFFFFF)
+        header[6] = (uint32)(expectedFinalHash & (uint64)0xFFFFFFFF)
+        header[7] = (uint32)((expectedFinalHash >> (uint64)32) & (uint64)0xFFFFFFFF)
+        if Out.Write(&header[0], 32) != (long)32 {
+            Out.Close()
+            return false
+        }
+        CommandsRecorded = 0
+        IncludeHashes = includeStateHashes
+        return true
+    }
+
+    bool WriteCommand(QuaxelPlayerCommand cmd)
+    {
+        return WriteCommandWithHash(cmd, (uint64)0)
+    }
+
+    bool WriteCommandWithHash(QuaxelPlayerCommand cmd, uint64 stateHash)
+    {
+        if !Out.IsOpen { return false }
+        uint32 [6] rec
+        rec[0] = cmd.Tick
+        rec[1] = ((uint32)(uint16)cmd.MoveX) | (((uint32)(uint16)cmd.MoveZ) << (uint32)16)
+        rec[2] = ((uint32)cmd.AimYaw) | (((uint32)cmd.AimDistance) << (uint32)16)
+        rec[3] = ((uint32)cmd.Buttons) | (((uint32)cmd.ActionSeq) << (uint32)16)
+        if IncludeHashes {
+            rec[4] = (uint32)(stateHash & (uint64)0xFFFFFFFF)
+            rec[5] = (uint32)((stateHash >> (uint64)32) & (uint64)0xFFFFFFFF)
+            if Out.Write(&rec[0], 24) != (long)24 { return false }
+        } else {
+            if Out.Write(&rec[0], 16) != (long)16 { return false }
+        }
+        CommandsRecorded++
+        return true
+    }
+
+    int Count() { return CommandsRecorded }
+
+    Close()
+    {
+        if Out.IsOpen { Out.Close() }
+    }
+}
+
+// Reads a .qrec v2 binary command stream from disk.
+QuaxelCommandReplayer
+{
+    -file In
+    QuaxelCommandLogHeader Header
+    -bool Active
+
+    bool Open(string path)
+    {
+        Close()
+        if Length(path) == 0 || !In.Open(path) { return false }
+        uint32 [8] raw
+        if In.Read(&raw[0], 32) != (long)32 || raw[0] != (uint32)0x43455251 || raw[1] != (uint32)2 {
+            In.Close()
+            return false
+        }
+        Header.AreaId = raw[2]
+        Header.Flags = raw[3]
+        Header.AreaSeed = (uint64)raw[4] | ((uint64)raw[5] << (uint64)32)
+        Header.ExpectedFinalHash = (uint64)raw[6] | ((uint64)raw[7] << (uint64)32)
+        Active = true
+        return true
+    }
+
+    bool IsActive() { return Active }
+
+    bool ReadCommand(QuaxelPlayerCommand& outCmd)
+    {
+        uint64 unusedHash = (uint64)0
+        return ReadCommandWithHash(outCmd, unusedHash)
+    }
+
+    bool ReadCommandWithHash(QuaxelPlayerCommand& outCmd, uint64& outStateHash)
+    {
+        outStateHash = (uint64)0
+        if !Active || !In.IsOpen { return false }
+        uint32 [6] rec
+        int expect = Header.HasStateHashes() ? 24 | 16
+        if In.Read(&rec[0], expect) != (long)expect {
+            Close()
+            return false
+        }
+        outCmd.Tick = rec[0]
+        outCmd.MoveX = (int16)(uint16)(rec[1] & (uint32)65535)
+        outCmd.MoveZ = (int16)(uint16)((rec[1] >> (uint32)16) & (uint32)65535)
+        outCmd.AimYaw = (uint16)(rec[2] & (uint32)65535)
+        outCmd.AimDistance = (uint16)((rec[2] >> (uint32)16) & (uint32)65535)
+        outCmd.Buttons = (uint16)(rec[3] & (uint32)65535)
+        outCmd.ActionSeq = (uint8)((rec[3] >> (uint32)16) & (uint32)255)
+        if Header.HasStateHashes() {
+            outStateHash = (uint64)rec[4] | ((uint64)rec[5] << (uint64)32)
+        }
+        return true
+    }
+
+    Close()
+    {
+        Active = false
+        if In.IsOpen { In.Close() }
+    }
+}
+#{
+    // Reads a .qrec file's header and returns its format version (1 or 2), or 0 if invalid.
+    int DetectFileVersion(string path)
+    {
+        if Length(path) == 0 { return 0 }
+        file f
+        if !f.Open(path) { return 0 }
+        uint32 [2] magicAndVer
+        long read = f.Read(&magicAndVer[0], 8)
+        f.Close()
+        if read != (long)8 || magicAndVer[0] != (uint32)0x43455251 { return 0 }
+        return (int)magicAndVer[1]
+    }
+
+    // Loads every command from a .qrec v2 file into `outCommands` (used by bots and audits).
+    bool LoadAll(string path, QuaxelCommandLogHeader& outHeader, QuaxelPlayerCommand []& outCommands)
+    {
+        while outCommands.Len > 0 { outCommands-- }
+        QuaxelCommandReplayer rep
+        if !rep.Open(path) { return false }
+        outHeader = rep.Header
+        QuaxelPlayerCommand cmd
+        while rep.ReadCommand(cmd) { outCommands += cmd }
+        rep.Close()
+        return true
+    }
+}
+
+// Writes a structured JSON desync report comparing client predicted vs server authoritative
+// MoveState and listing surrounding PlayerCommands (Multiplayer.md section 17).
+QuaxelDesyncDump
+#{
+    -WriteMoveStateJson(QuaxelJsonWriter& w, string key, QuaxelNetMoveState s)
+    {
+        w.BeginObject(key)
+        w.Number("posX", (double)s.Position.X, 4)
+        w.Number("posY", (double)s.Position.Y, 4)
+        w.Number("posZ", (double)s.Position.Z, 4)
+        w.Number("velX", (double)s.Velocity.X, 4)
+        w.Number("velY", (double)s.Velocity.Y, 4)
+        w.Number("velZ", (double)s.Velocity.Z, 4)
+        w.Int("yaw", (int)s.Yaw)
+        w.Int("teleportCounter", (int)s.TeleportCounter)
+        w.EndObject()
+    }
+
+    bool WriteJson(string path, uint32 divergeTick, QuaxelNetMoveState clientState, QuaxelNetMoveState serverState, QuaxelPlayerCommand []& recentCommands)
+    {
+        if Length(path) == 0 { return false }
+        QuaxelJsonWriter w
+        w.BeginObject("")
+        w.Int("tick", (int)divergeTick)
+        w.Number("positionErrorMeters", (double)(serverState.Position - clientState.Position).Length(), 5)
+        w.Number("velocityErrorMetersPerSec", (double)(serverState.Velocity - clientState.Velocity).Length(), 5)
+        w.BeginArray("diffFields")
+        if Math.Abs(serverState.Position.X - clientState.Position.X) >= 0.001 { w.String("", "posX") }
+        if Math.Abs(serverState.Position.Y - clientState.Position.Y) >= 0.001 { w.String("", "posY") }
+        if Math.Abs(serverState.Position.Z - clientState.Position.Z) >= 0.001 { w.String("", "posZ") }
+        if Math.Abs(serverState.Velocity.X - clientState.Velocity.X) >= 0.01 { w.String("", "velX") }
+        if Math.Abs(serverState.Velocity.Y - clientState.Velocity.Y) >= 0.01 { w.String("", "velY") }
+        if Math.Abs(serverState.Velocity.Z - clientState.Velocity.Z) >= 0.01 { w.String("", "velZ") }
+        if serverState.Yaw != clientState.Yaw { w.String("", "yaw") }
+        if serverState.TeleportCounter != clientState.TeleportCounter { w.String("", "teleportCounter") }
+        w.EndArray()
+        WriteMoveStateJson(w, "client", clientState)
+        WriteMoveStateJson(w, "server", serverState)
+        w.BeginArray("commands")
+        for i : 0; i < recentCommands.Len; i++ {
+            w.BeginObject("")
+            w.Int("tick", (int)recentCommands[i].Tick)
+            w.Int("moveX", (int)recentCommands[i].MoveX)
+            w.Int("moveZ", (int)recentCommands[i].MoveZ)
+            w.Int("aimYaw", (int)recentCommands[i].AimYaw)
+            w.Int("buttons", (int)recentCommands[i].Buttons)
+            w.Int("actionSeq", (int)recentCommands[i].ActionSeq)
+            w.EndObject()
+        }
+        w.EndArray()
+        w.EndObject()
+        return QuaxelFiles.WriteBytes(path, w.Bytes)
+    }
+}
+T{
+    QrecV2RoundTripsCommandsHashesAndDesyncJson()
+    {
+        string path = ".duck/command-log-v2-test.qrec"
+        QuaxelCommandRecorder rec
+        T.IsTrue(rec.Open(path, (uint32)4, (uint64)123456789, true, (uint64)999))
+
+        QuaxelPlayerCommand c1
+        c1.Tick = (uint32)1
+        c1.MoveX = (int16)32767
+        c1.MoveZ = (int16)-16384
+        c1.AimYaw = (uint16)8192
+        c1.AimDistance = (uint16)350
+        c1.Buttons = (uint16)QuaxelCommandButtons.Dash
+        c1.ActionSeq = (uint8)1
+
+        QuaxelNetMoveState s1
+        s1.Position = vec3(1.25, 0.0, -0.5)
+        s1.Velocity = vec3(5.0, 0.0, -2.5)
+        uint64 h1 = QuaxelMoveStateHash.Of(s1)
+
+        T.IsTrue(rec.WriteCommandWithHash(c1, h1))
+        T.AreEqual(rec.Count(), 1)
+        rec.Close()
+
+        T.AreEqual(QuaxelCommandReplayer.DetectFileVersion(path), 2)
+
+        QuaxelCommandReplayer rep
+        T.IsTrue(rep.Open(path))
+        T.AreEqual(rep.Header.AreaId, (uint32)4)
+        T.AreEqual(rep.Header.AreaSeed, (uint64)123456789)
+        T.AreEqual(rep.Header.ExpectedFinalHash, (uint64)999)
+        T.IsTrue(rep.Header.HasStateHashes())
+
+        QuaxelPlayerCommand loaded
+        uint64 loadedHash = (uint64)0
+        T.IsTrue(rep.ReadCommandWithHash(loaded, loadedHash))
+        T.AreEqual(loaded.Tick, (uint32)1)
+        T.AreEqual((int)loaded.MoveX, 32767)
+        T.AreEqual((int)loaded.MoveZ, -16384)
+        T.AreEqual((int)loaded.AimYaw, 8192)
+        T.AreEqual((int)loaded.AimDistance, 350)
+        T.AreEqual((int)loaded.Buttons, (int)QuaxelCommandButtons.Dash)
+        T.AreEqual((int)loaded.ActionSeq, 1)
+        T.AreEqual(loadedHash, h1)
+        T.IsFalse(rep.ReadCommandWithHash(loaded, loadedHash))
+        rep.Close()
+        T.IsTrue(QuaxelFiles.Remove(path))
+
+        // Verify JSON desync dump writes valid parseable JSON.
+        string dumpPath = ".duck/desync-dump-test.json"
+        QuaxelNetMoveState serverState = s1
+        serverState.Position = vec3(1.75, 0.0, -0.5)
+        QuaxelPlayerCommand [] cmds
+        cmds += c1
+        T.IsTrue(QuaxelDesyncDump.WriteJson(dumpPath, (uint32)1, s1, serverState, cmds))
+        uint8 [] dumpBytes
+        T.IsTrue(QuaxelFiles.ReadBytes(dumpPath, dumpBytes))
+        QuaxelJson json
+        T.IsTrue(json.Parse(dumpBytes))
+        T.AreEqual(json.Int(0, "tick", -1), 1)
+        T.IsTrue(Math.Abs(json.NumberOf(0, "positionErrorMeters", 0.0) - 0.5) < 0.001)
+        T.IsTrue(QuaxelFiles.Remove(dumpPath))
+    }
+
+    ExactMoveStateHashDetectsSubMillimeterDrift()
+    {
+        QuaxelNetMoveState a
+        a.Position = vec3(1.0, 2.0, 3.0)
+        a.Velocity = vec3(0.5, 0.0, -0.5)
+        a.Yaw = (uint16)1024
+
+        QuaxelNetMoveState b = a
+        // 0.0001 m is below 1 mm quantization, so quantized Of() matches while OfExact() differs.
+        b.Position = vec3(1.0001, 2.0, 3.0)
+
+        T.AreEqual(QuaxelMoveStateHash.Of(a), QuaxelMoveStateHash.Of(b))
+        T.IsTrue(QuaxelMoveStateHash.OfExact(a) != QuaxelMoveStateHash.OfExact(b))
+
+        uint64 c1 = QuaxelMoveStateHash.ChainExact((uint64)0, (uint32)1, a)
+        uint64 c2 = QuaxelMoveStateHash.ChainExact((uint64)0, (uint32)1, b)
+        T.IsTrue(c1 != c2)
+        T.AreEqual(c1, QuaxelMoveStateHash.ChainExact((uint64)0, (uint32)1, a))
+    }
+}

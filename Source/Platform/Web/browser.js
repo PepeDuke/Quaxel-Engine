@@ -70,6 +70,24 @@ const Quaxel = {
         this.showStats = showStats;
         document.querySelector('#display').addEventListener('focusin', () => this.state.fill(0,0,258));
     },
+    // Text fields read these in order: a character's UTF-16 unit, or -keyCode
+    // for an editing key (repeating as the system repeats it), or -1001 copy
+    // and -1002 cut. A paste queues -1003 when its text has arrived.
+    textQueue: [],
+    queueText(e, editing) {
+        const queue = this.textQueue;
+        if (queue.length >= 256) return;
+        if (editing) {
+            if (e.keyCode === 67) queue.push(-1001);
+            else if (e.keyCode === 88) queue.push(-1002);
+            return;
+        }
+        const k = e.keyCode;
+        if (k === 8 || k === 9 || k === 13 || k === 27 || (k >= 35 && k <= 40) || k === 46) { queue.push(-k); return; }
+        if (e.key.length === 1 || (e.key.length === 2 && e.key.charCodeAt(0) >= 0xD800)) {
+            for (let i = 0; i < e.key.length; i++) queue.push(e.key.charCodeAt(i));
+        }
+    },
     bindInput() {
         const canvas = this.graphics.scene;
         const keys = this.state;
@@ -79,9 +97,22 @@ const Quaxel = {
         };
         for (const event of ['keydown','keyup']) addEventListener(event, e => {
             if (e.target.closest?.('#display')) return;
-            if (e.metaKey || e.ctrlKey || e.keyCode >= 112 && e.keyCode <= 123) return;
-            if (e.type === 'keydown') unlock();
-            keys[e.keyCode & 255] = Number(e.type === 'keydown');
+            if (e.keyCode >= 112 && e.keyCode <= 123) return;
+            const down = e.type === 'keydown';
+            // Ctrl+C, Ctrl+V and Ctrl+X reach the game, and the browser still
+            // fires its paste event, which brings the pasted text.
+            const editing = e.ctrlKey && !e.metaKey && (e.keyCode === 67 || e.keyCode === 86 || e.keyCode === 88);
+            if (down && (e.metaKey || e.ctrlKey) && !editing) return;
+            if (down) unlock();
+            if (down) this.queueText(e, editing);
+            keys[e.keyCode & 255] = Number(down);
+            if (editing) keys[17] = 1;
+            else e.preventDefault();
+        });
+        addEventListener('paste', e => {
+            if (e.target.closest?.('#display')) return;
+            this.pasted = e.clipboardData?.getData('text/plain') || '';
+            this.textQueue.push(-1003);
             e.preventDefault();
         });
         const pointer = e => {

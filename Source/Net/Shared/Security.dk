@@ -1,0 +1,562 @@
+// Network cryptography, Ed25519 connect tokens, X25519 key exchange,
+// XChaCha20-Poly1305 packet AEAD and 64-bit sliding anti-replay window
+// (Multiplayer.md section 16), backed by Duck's Standard/Crypto (Monocypher).
+
+QuaxelNetSecurity
+#{
+    #int KeyBytes = 32
+    #int NonceBytes = 24
+    #int TagBytes = 16
+    #int SigningKeyBytes = 64
+    #int SignatureBytes = 64
+    #int HeaderBytes = 16
+    #int ConnectTokenBodyBytes = 92
+    #int ConnectTokenWireBytes = 156
+    // Bit 7 of the wire channel byte marks an XChaCha20-Poly1305 sealed packet.
+    #uint8 SealedChannelFlag = 128
+
+    // Current wall-clock UTC time in Unix seconds via Duck's built-in UtcNow().
+    long UtcUnixSeconds()
+    {
+        datetime now = UtcNow()
+        long days = DaysBetween(date(1970, 1, 1), DateOf(now))
+        return days * (long)86400 + (long)(Hour(now) * 3600 + Minute(now) * 60 + Second(now))
+    }
+
+    bool GenerateX25519KeyPair(uint8 [32]& outSecret, uint8 [32]& outPublic)
+    {
+        if !Crypto.Random((byte*)&outSecret[0], 32) { return false }
+        if !Crypto.PublicKey((byte*)&outPublic[0], (byte*)&outSecret[0]) {
+            Crypto.Wipe((byte*)&outSecret[0], 32)
+            return false
+        }
+        return true
+    }
+
+    bool GenerateEd25519KeyPair(uint8 [64]& outSigningKey, uint8 [32]& outPublicKey)
+    {
+        uint8 [32] seed
+        if !Crypto.Random((byte*)&seed[0], 32) { return false }
+        bool ok = Crypto.SigningKeys((byte*)&outSigningKey[0], (byte*)&outPublicKey[0], (byte*)&seed[0])
+        Crypto.Wipe((byte*)&seed[0], 32)
+        return ok
+    }
+
+    bool GenerateEd25519FromSeed(uint8 [32]& seedCopy, uint8 [64]& outSigningKey, uint8 [32]& outPublicKey)
+    {
+        uint8 [32] tmp
+        for i : 0; i < 32; i++ { tmp[i] = seedCopy[i] }
+        bool ok = Crypto.SigningKeys((byte*)&outSigningKey[0], (byte*)&outPublicKey[0], (byte*)&tmp[0])
+        Crypto.Wipe((byte*)&tmp[0], 32)
+        return ok
+    }
+
+    bool GenerateX25519FromSeed(uint8 [32]& secretSeed, uint8 [32]& outSecret, uint8 [32]& outPublic)
+    {
+        for i : 0; i < 32; i++ { outSecret[i] = secretSeed[i] }
+        return Crypto.PublicKey((byte*)&outPublic[0], (byte*)&outSecret[0])
+    }
+
+    bool IsZeroKey32(uint8 [32]& key)
+    {
+        uint8 acc = (uint8)0
+        for i : 0; i < 32; i++ { acc = acc | key[i] }
+        return acc == (uint8)0
+    }
+
+    bool KeysEqual32(uint8 [32]& a, uint8 [32]& b)
+    {
+        return Crypto.Equal((byte*)&a[0], (byte*)&b[0], 32)
+    }
+
+    Wipe32(uint8 [32]& key)
+    {
+        Crypto.Wipe((byte*)&key[0], 32)
+    }
+
+    Wipe64(uint8 [64]& key)
+    {
+        Crypto.Wipe((byte*)&key[0], 64)
+    }
+
+    // Derives a deterministic 16-byte per-session nonce salt from both X25519 public
+    // keys and the client's 8-byte random handshake salt using BLAKE2b.
+    bool DeriveSessionSalt(uint8 [32]& clientPub, uint8 [32]& serverPub, uint8 [8]& clientSalt, uint8 [16]& outSalt)
+    {
+        uint8 [72] material
+        for i : 0; i < 32; i++ { material[i] = clientPub[i] }
+        for i : 0; i < 32; i++ { material[32 + i] = serverPub[i] }
+        for i : 0; i < 8; i++ { material[64 + i] = clientSalt[i] }
+        return Crypto.Hash((byte*)&outSalt[0], 16, (byte*)&material[0], 72)
+    }
+}
+
+// Short-lived Ed25519-signed connect token issued by the login service and verified
+// by the game server before accepting a connection (Multiplayer.md section 16).
+QuaxelConnectToken
+{
+    uint16 Version = 1
+    uint32 ClientId
+    uint64 CharacterId
+    uint64 IssuedUtcSec
+    uint64 ExpiresUtcSec
+    uint64 Nonce
+    uint16 ServerPort
+    uint32 AreaId
+    uint8 [32] ServerPublicKey
+    uint8 [64] Signature
+
+    EncodeBody(uint8 [92]& outBody)
+    {
+        for i : 0; i < 92; i++ { outBody[i] = (uint8)0 }
+        WriteU16(outBody, 0, Version)
+        WriteU32(outBody, 2, ClientId)
+        WriteU64(outBody, 6, CharacterId)
+        WriteU64(outBody, 14, IssuedUtcSec)
+        WriteU64(outBody, 22, ExpiresUtcSec)
+        WriteU64(outBody, 30, Nonce)
+        WriteU16(outBody, 38, ServerPort)
+        WriteU32(outBody, 40, AreaId)
+        for i : 0; i < 32; i++ { outBody[44 + i] = ServerPublicKey[i] }
+        // Bytes 76..91 remain zeroed reserved space covered by the Ed25519 signature.
+    }
+
+    bool WriteTo(QuaxelPacketWriter& writer)
+    {
+        uint8 [92] body
+        EncodeBody(body)
+        for i : 0; i < 92; i++ { writer.WriteU8(body[i]) }
+        for i : 0; i < 64; i++ { writer.WriteU8(Signature[i]) }
+        return !writer.Overflow
+    }
+
+    bool ReadFrom(QuaxelPacketReader& reader, uint8 [1200]& data)
+    {
+        if reader.Remaining() < QuaxelNetSecurity.ConnectTokenWireBytes {
+            reader.Failed = true
+            return false
+        }
+        uint8 [92] body
+        for i : 0; i < 92; i++ { body[i] = reader.ReadU8(data) }
+        for i : 0; i < 64; i++ { Signature[i] = reader.ReadU8(data) }
+        if reader.Failed { return false }
+
+        Version = ReadU16(body, 0)
+        ClientId = ReadU32(body, 2)
+        CharacterId = ReadU64(body, 6)
+        IssuedUtcSec = ReadU64(body, 14)
+        ExpiresUtcSec = ReadU64(body, 22)
+        Nonce = ReadU64(body, 30)
+        ServerPort = ReadU16(body, 38)
+        AreaId = ReadU32(body, 40)
+        for i : 0; i < 32; i++ { ServerPublicKey[i] = body[44 + i] }
+        return true
+    }
+
+    bool Sign(uint8 [64]& authoritySigningKey)
+    {
+        uint8 [92] body
+        EncodeBody(body)
+        uint8 [64] sig
+        if !Crypto.Sign((byte*)&sig[0], (byte*)&authoritySigningKey[0], (byte*)&body[0], 92) { return false }
+        for i : 0; i < 64; i++ { Signature[i] = sig[i] }
+        return true
+    }
+
+    bool Verify(uint8 [32]& authorityPublicKey, uint8 [32]& expectedServerPublicKey, long nowUtcSec)
+    {
+        if Version != (uint16)1 || ClientId == (uint32)0 { return false }
+        if (long)ExpiresUtcSec < nowUtcSec { return false }
+        if (long)IssuedUtcSec > nowUtcSec + (long)60 { return false }
+        if !QuaxelNetSecurity.IsZeroKey32(expectedServerPublicKey) {
+            uint8 [32] srvKey
+            for i : 0; i < 32; i++ { srvKey[i] = ServerPublicKey[i] }
+            if !QuaxelNetSecurity.KeysEqual32(srvKey, expectedServerPublicKey) { return false }
+        }
+        uint8 [92] body
+        EncodeBody(body)
+        uint8 [64] sig
+        for i : 0; i < 64; i++ { sig[i] = Signature[i] }
+        return Crypto.Verify((byte*)&sig[0], (byte*)&authorityPublicKey[0], (byte*)&body[0], 92)
+    }
+
+    -WriteU16(uint8 [92]& buf, int off, uint16 v)
+    {
+        buf[off] = (uint8)(v & (uint16)255)
+        buf[off + 1] = (uint8)((v >> (uint16)8) & (uint16)255)
+    }
+
+    -WriteU32(uint8 [92]& buf, int off, uint32 v)
+    {
+        buf[off] = (uint8)(v & (uint32)255)
+        buf[off + 1] = (uint8)((v >> (uint32)8) & (uint32)255)
+        buf[off + 2] = (uint8)((v >> (uint32)16) & (uint32)255)
+        buf[off + 3] = (uint8)((v >> (uint32)24) & (uint32)255)
+    }
+
+    -WriteU64(uint8 [92]& buf, int off, uint64 v)
+    {
+        WriteU32(buf, off, (uint32)(v & (uint64)0xFFFFFFFF))
+        WriteU32(buf, off + 4, (uint32)((v >> (uint64)32) & (uint64)0xFFFFFFFF))
+    }
+
+    -uint16 ReadU16(uint8 [92]& buf, int off)
+    {
+        return (uint16)buf[off] | ((uint16)buf[off + 1] << (uint16)8)
+    }
+
+    -uint32 ReadU32(uint8 [92]& buf, int off)
+    {
+        return (uint32)buf[off] | ((uint32)buf[off + 1] << (uint32)8) | ((uint32)buf[off + 2] << (uint32)16) | ((uint32)buf[off + 3] << (uint32)24)
+    }
+
+    -uint64 ReadU64(uint8 [92]& buf, int off)
+    {
+        return (uint64)ReadU32(buf, off) | ((uint64)ReadU32(buf, off + 4) << (uint64)32)
+    }
+}
+#{
+    // Issues a signed short-lived connect token valid for `lifetimeSeconds` from `nowUtcSec`.
+    bool Issue(uint32 clientId, uint64 characterId, uint32 areaId, uint16 serverPort, uint8 [32]& serverPublicKey, uint8 [64]& authoritySigningKey, long nowUtcSec, long lifetimeSeconds, QuaxelConnectToken& outToken)
+    {
+        outToken.Version = (uint16)1
+        outToken.ClientId = clientId
+        outToken.CharacterId = characterId
+        outToken.IssuedUtcSec = (uint64)nowUtcSec
+        outToken.ExpiresUtcSec = (uint64)(nowUtcSec + lifetimeSeconds)
+        long rnd = (long)0
+        if !Crypto.RandomLong(rnd) { return false }
+        outToken.Nonce = (uint64)rnd
+        outToken.ServerPort = serverPort
+        outToken.AreaId = areaId
+        for i : 0; i < 32; i++ { outToken.ServerPublicKey[i] = serverPublicKey[i] }
+        return outToken.Sign(authoritySigningKey)
+    }
+}
+
+// 64-packet sliding anti-replay window. Check() rejects duplicates and stale packets
+// before decryption; Commit() advances the window ONLY after Poly1305 authentication succeeds.
+QuaxelReplayWindow
+{
+    uint32 HighestSequence
+    uint64 SeenMask
+    bool Initialized
+
+    Reset()
+    {
+        HighestSequence = (uint32)0
+        SeenMask = (uint64)0
+        Initialized = false
+    }
+
+    bool Check(uint32 seq)
+    {
+        if seq == (uint32)0 { return false }
+        if !Initialized { return true }
+        if seq > HighestSequence { return true }
+        uint32 diff = HighestSequence - seq
+        if diff >= (uint32)64 { return false }
+        return (SeenMask & ((uint64)1 << (uint64)diff)) == (uint64)0
+    }
+
+    Commit(uint32 seq)
+    {
+        if seq == (uint32)0 { return }
+        if !Initialized {
+            HighestSequence = seq
+            SeenMask = (uint64)1
+            Initialized = true
+            return
+        }
+        if seq > HighestSequence {
+            uint32 shift = seq - HighestSequence
+            if shift >= (uint32)64 {
+                SeenMask = (uint64)1
+            } else {
+                SeenMask = (SeenMask << (uint64)shift) | (uint64)1
+            }
+            HighestSequence = seq
+        } else {
+            uint32 diff = HighestSequence - seq
+            if diff < (uint32)64 {
+                SeenMask = SeenMask | ((uint64)1 << (uint64)diff)
+            }
+        }
+    }
+}
+
+// Per-connection XChaCha20-Poly1305 AEAD packet cipher with directional session keys
+// and anti-replay protection. Header bytes [0..15] are authenticated as AAD and remain
+// readable so sequence/routing checks happen without decrypting forged packets.
+QuaxelSessionCipher
+{
+    bool Ready
+    bool IsServerSide
+    -uint8 [32] SendKey
+    -uint8 [32] ReceiveKey
+    -uint8 [16] SessionSalt
+    QuaxelReplayWindow Replay
+    int RejectedTamperCount
+    int RejectedReplayCount
+
+    Reset()
+    {
+        for i : 0; i < 32; i++ {
+            SendKey[i] = (uint8)0
+            ReceiveKey[i] = (uint8)0
+        }
+        for i : 0; i < 16; i++ { SessionSalt[i] = (uint8)0 }
+        Replay.Reset()
+        Ready = false
+        IsServerSide = false
+        RejectedTamperCount = 0
+        RejectedReplayCount = 0
+    }
+
+    bool InitClient(uint8 [32]& clientSecret, uint8 [32]& clientPublic, uint8 [32]& serverPublic, uint8 [8]& clientSalt)
+    {
+        Reset()
+        uint8 [32] rx
+        uint8 [32] tx
+        uint8 [16] salt
+        bool ok = Crypto.ClientSessionKeys((byte*)&rx[0], (byte*)&tx[0], (byte*)&clientSecret[0], (byte*)&clientPublic[0], (byte*)&serverPublic[0])
+        if ok { ok = QuaxelNetSecurity.DeriveSessionSalt(clientPublic, serverPublic, clientSalt, salt) }
+        if ok {
+            for i : 0; i < 32; i++ {
+                ReceiveKey[i] = rx[i]
+                SendKey[i] = tx[i]
+            }
+            for i : 0; i < 16; i++ { SessionSalt[i] = salt[i] }
+            IsServerSide = false
+            Ready = true
+        }
+        QuaxelNetSecurity.Wipe32(rx)
+        QuaxelNetSecurity.Wipe32(tx)
+        return ok
+    }
+
+    bool InitServer(uint8 [32]& serverSecret, uint8 [32]& serverPublic, uint8 [32]& clientPublic, uint8 [8]& clientSalt)
+    {
+        Reset()
+        uint8 [32] rx
+        uint8 [32] tx
+        uint8 [16] salt
+        bool ok = Crypto.ServerSessionKeys((byte*)&rx[0], (byte*)&tx[0], (byte*)&serverSecret[0], (byte*)&serverPublic[0], (byte*)&clientPublic[0])
+        if ok { ok = QuaxelNetSecurity.DeriveSessionSalt(clientPublic, serverPublic, clientSalt, salt) }
+        if ok {
+            for i : 0; i < 32; i++ {
+                ReceiveKey[i] = rx[i]
+                SendKey[i] = tx[i]
+            }
+            for i : 0; i < 16; i++ { SessionSalt[i] = salt[i] }
+            IsServerSide = true
+            Ready = true
+        }
+        QuaxelNetSecurity.Wipe32(rx)
+        QuaxelNetSecurity.Wipe32(tx)
+        return ok
+    }
+
+    // Seals bytes [16 .. length-1] in place, sets the SealedChannelFlag in byte 3,
+    // authenticates the 16-byte header as AAD, and appends the 16-byte Poly1305 tag.
+    bool SealPacket(uint8 [1200]& buffer, int& length, uint32 sequence)
+    {
+        if !Ready || length < QuaxelNetSecurity.HeaderBytes || length + QuaxelNetSecurity.TagBytes > 1200 {
+            return false
+        }
+        buffer[3] = buffer[3] | QuaxelNetSecurity.SealedChannelFlag
+
+        uint8 [24] nonce
+        BuildNonce(IsServerSide, sequence, nonce)
+        uint8 [32] key
+        for i : 0; i < 32; i++ { key[i] = SendKey[i] }
+
+        int bodyLen = length - QuaxelNetSecurity.HeaderBytes
+        byte* bodyPtr = bodyLen > 0 ? (byte*)&buffer[QuaxelNetSecurity.HeaderBytes] | null
+        byte* tagPtr = (byte*)&buffer[length]
+        bool ok = Crypto.Seal(bodyPtr, bodyLen, tagPtr, (byte*)&key[0], (byte*)&nonce[0], (byte*)&buffer[0], QuaxelNetSecurity.HeaderBytes)
+        QuaxelNetSecurity.Wipe32(key)
+        if !ok { return false }
+        length += QuaxelNetSecurity.TagBytes
+        return true
+    }
+
+    // Verifies the anti-replay window and Poly1305 tag, decrypting bytes [16 .. plainLen-1]
+    // in place and stripping the 16-byte tag and SealedChannelFlag.
+    bool OpenPacket(uint8 [1200]& buffer, int& length, uint32 sequence)
+    {
+        if !Ready || length < QuaxelNetSecurity.HeaderBytes + QuaxelNetSecurity.TagBytes || length > 1200 {
+            RejectedTamperCount++
+            return false
+        }
+        if (buffer[3] & QuaxelNetSecurity.SealedChannelFlag) == (uint8)0 {
+            RejectedTamperCount++
+            return false
+        }
+        if !Replay.Check(sequence) {
+            RejectedReplayCount++
+            return false
+        }
+
+        uint8 [24] nonce
+        BuildNonce(!IsServerSide, sequence, nonce)
+        uint8 [32] key
+        for i : 0; i < 32; i++ { key[i] = ReceiveKey[i] }
+
+        int plainLen = length - QuaxelNetSecurity.TagBytes
+        int bodyLen = plainLen - QuaxelNetSecurity.HeaderBytes
+        byte* bodyPtr = bodyLen > 0 ? (byte*)&buffer[QuaxelNetSecurity.HeaderBytes] | null
+        byte* tagPtr = (byte*)&buffer[plainLen]
+        bool ok = Crypto.Open(bodyPtr, bodyLen, tagPtr, (byte*)&key[0], (byte*)&nonce[0], (byte*)&buffer[0], QuaxelNetSecurity.HeaderBytes)
+        QuaxelNetSecurity.Wipe32(key)
+        if !ok {
+            RejectedTamperCount++
+            return false
+        }
+        // Only commit replay state after Poly1305 proves the packet authentic.
+        Replay.Commit(sequence)
+        buffer[3] = (uint8)(buffer[3] & (uint8)127)
+        length = plainLen
+        return true
+    }
+
+    -BuildNonce(bool fromServer, uint32 sequence, uint8 [24]& outNonce)
+    {
+        for i : 0; i < 16; i++ { outNonce[i] = SessionSalt[i] }
+        // Direction separator guarantees client and server nonces can never collide even at the same sequence.
+        outNonce[16] = fromServer ? (uint8)83 | (uint8)67
+        outNonce[17] = (uint8)50
+        outNonce[18] = fromServer ? (uint8)67 | (uint8)83
+        outNonce[19] = (uint8)49
+        outNonce[20] = (uint8)(sequence & (uint32)255)
+        outNonce[21] = (uint8)((sequence >> (uint32)8) & (uint32)255)
+        outNonce[22] = (uint8)((sequence >> (uint32)16) & (uint32)255)
+        outNonce[23] = (uint8)((sequence >> (uint32)24) & (uint32)255)
+    }
+}
+T{
+    Ed25519ConnectTokenSignsVerifiesAndRejectsTamperingOrExpiry()
+    {
+        uint8 [64] authSignKey
+        uint8 [32] authPubKey
+        T.IsTrue(QuaxelNetSecurity.GenerateEd25519KeyPair(authSignKey, authPubKey))
+
+        uint8 [32] srvSec
+        uint8 [32] srvPub
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(srvSec, srvPub))
+
+        long nowUtc = QuaxelNetSecurity.UtcUnixSeconds()
+        T.IsTrue(nowUtc > (long)1700000000)
+
+        QuaxelConnectToken token
+        T.IsTrue(QuaxelConnectToken.Issue((uint32)42, (uint64)9001, (uint32)1, (uint16)7777, srvPub, authSignKey, nowUtc, (long)60, token))
+        T.IsTrue(token.Verify(authPubKey, srvPub, nowUtc))
+
+        // Wire serialization round-trip preserves signature validity.
+        QuaxelPacketWriter w
+        T.IsTrue(token.WriteTo(w))
+        T.AreEqual(w.Length, QuaxelNetSecurity.ConnectTokenWireBytes)
+
+        QuaxelPacketReader r
+        r.Begin(w.Length)
+        QuaxelConnectToken decoded
+        T.IsTrue(decoded.ReadFrom(r, w.Data))
+        T.AreEqual(decoded.ClientId, (uint32)42)
+        T.AreEqual(decoded.CharacterId, (uint64)9001)
+        T.IsTrue(decoded.Verify(authPubKey, srvPub, nowUtc))
+
+        // Expired token must fail.
+        T.IsFalse(decoded.Verify(authPubKey, srvPub, nowUtc + (long)61))
+
+        // Wrong server public key binding must fail.
+        uint8 [32] otherSec
+        uint8 [32] otherPub
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(otherSec, otherPub))
+        T.IsFalse(decoded.Verify(authPubKey, otherPub, nowUtc))
+
+        // Forged ClientId must fail Ed25519 verification.
+        decoded.ClientId = (uint32)99
+        T.IsFalse(decoded.Verify(authPubKey, srvPub, nowUtc))
+
+        QuaxelNetSecurity.Wipe64(authSignKey)
+        QuaxelNetSecurity.Wipe32(srvSec)
+        QuaxelNetSecurity.Wipe32(otherSec)
+    }
+
+    SessionCipherEncryptsAuthenticatesHeaderAndBlocksReplays()
+    {
+        uint8 [32] cliSec
+        uint8 [32] cliPub
+        uint8 [32] srvSec
+        uint8 [32] srvPub
+        uint8 [8] salt
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(cliSec, cliPub))
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(srvSec, srvPub))
+        T.IsTrue(Crypto.Random((byte*)&salt[0], 8))
+
+        QuaxelSessionCipher clientCipher
+        QuaxelSessionCipher serverCipher
+        T.IsTrue(clientCipher.InitClient(cliSec, cliPub, srvPub, salt))
+        T.IsTrue(serverCipher.InitServer(srvSec, srvPub, cliPub, salt))
+
+        // Build a valid 16B header + 8B payload.
+        QuaxelPacketWriter w
+        QuaxelPacketHeader hdr
+        hdr.Protocol = QuaxelNetConstants.ProtocolVersion
+        hdr.Kind = QuaxelPacketKind.ClientCommands
+        hdr.Channel = QuaxelNetChannel.UnreliableSequenced
+        hdr.Sequence = (uint32)7
+        hdr.Ack = (uint32)3
+        hdr.AckBits = (uint32)5
+        w.WriteHeader(hdr)
+        w.WriteU32((uint32)0xDEADBEEF)
+        w.WriteU32((uint32)0x12345678)
+        int plainLen = w.Length
+
+        // Copy original plaintext for comparison, then seal.
+        uint8 [1200] pkt
+        for i : 0; i < plainLen; i++ { pkt[i] = w.Data[i] }
+        int wireLen = plainLen
+        T.IsTrue(clientCipher.SealPacket(pkt, wireLen, hdr.Sequence))
+        T.AreEqual(wireLen, plainLen + QuaxelNetSecurity.TagBytes)
+        // Ciphertext must differ from plaintext and carry SealedChannelFlag.
+        T.IsTrue((pkt[3] & QuaxelNetSecurity.SealedChannelFlag) != (uint8)0)
+        T.IsTrue(pkt[16] != w.Data[16] || pkt[17] != w.Data[17])
+
+        // Save a copy of the sealed packet to test tampering and replay.
+        uint8 [1200] sealedCopy
+        for i : 0; i < wireLen; i++ { sealedCopy[i] = pkt[i] }
+
+        // 1. Tampering with a header AAD byte must fail OpenPacket without committing replay window.
+        uint8 [1200] badHeader
+        for i : 0; i < wireLen; i++ { badHeader[i] = sealedCopy[i] }
+        int badHdrLen = wireLen
+        badHeader[8] = badHeader[8] ^ (uint8)1
+        T.IsFalse(serverCipher.OpenPacket(badHeader, badHdrLen, hdr.Sequence))
+        T.AreEqual(serverCipher.RejectedTamperCount, 1)
+
+        // 2. Tampering with a ciphertext byte must fail OpenPacket.
+        uint8 [1200] badBody
+        for i : 0; i < wireLen; i++ { badBody[i] = sealedCopy[i] }
+        int badBodyLen = wireLen
+        badBody[18] = badBody[18] ^ (uint8)0xFF
+        T.IsFalse(serverCipher.OpenPacket(badBody, badBodyLen, hdr.Sequence))
+        T.AreEqual(serverCipher.RejectedTamperCount, 2)
+
+        // 3. Authentic sealed packet decrypts cleanly to exact plaintext.
+        int openLen = wireLen
+        T.IsTrue(serverCipher.OpenPacket(pkt, openLen, hdr.Sequence))
+        T.AreEqual(openLen, plainLen)
+        for i : 0; i < plainLen; i++ { T.AreEqual((int)pkt[i], (int)w.Data[i]) }
+
+        // 4. Replaying the exact same authentic packet must be rejected by the anti-replay window.
+        int replayLen = wireLen
+        T.IsFalse(serverCipher.OpenPacket(sealedCopy, replayLen, hdr.Sequence))
+        T.AreEqual(serverCipher.RejectedReplayCount, 1)
+
+        clientCipher.Reset()
+        serverCipher.Reset()
+        QuaxelNetSecurity.Wipe32(cliSec)
+        QuaxelNetSecurity.Wipe32(srvSec)
+    }
+}

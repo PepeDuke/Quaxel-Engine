@@ -1,0 +1,323 @@
+// Shared packet framing, sequence/ack header and byte-level serialization helpers.
+// Keeps wire format identical between client and server builds (Multiplayer.md section 16).
+
+QuaxelNetConstants
+#{
+    #uint16 ProtocolVersion = 1
+    // Conservative UDP payload ceiling to stay below Ethernet/IPv6 MTU fragmentation.
+    #int MaxPacketBytes = 1200
+    // Client-side command redundancy per packet (Multiplayer.md section 7.1).
+    #int CommandRedundancy = 5
+    // Server-side command repeat fallback cap in ticks (Multiplayer.md section 7.2).
+    #int MaxGuessedCommandTicks = 6
+    // Prediction history capacity in ticks (~4.2 s at 60 Hz, Multiplayer.md section 7.1).
+    #int PredictionHistorySize = 256
+}
+
+// Packet kind tags placed after the common header.
+QuaxelPacketKind : uint8
+#@{
+    Invalid,
+    ConnectRequest,
+    ConnectAccept,
+    Disconnect,
+    Heartbeat,
+    ClientCommands,
+    ServerSnapshot,
+    BreakEvent,
+    ScheduledEffect,
+    ChunkSync,
+    ChunkSyncAck,
+    ReliableFrame,
+    EntitySpawn,
+    EntityDespawn,
+    ChatMessage,
+    EmoteEvent,
+    InstanceHandoff,
+    ProjectileSpawn,
+    HitConfirm,
+    BodyState,
+    BodyOwnerChange,
+    BodyWitness,
+    // A player chose a reply talking with someone (QuaxelQuestTalkCodec).
+    QuestTalk,
+    // The ledger moved a step of the player's quest (QuaxelQuestUpdateCodec).
+    QuestUpdate,
+    // Something the player did to their own items, for the server to do again.
+    // The payload is the game's.
+    ItemAction,
+    // Register or log in (client to server) and the answer (server to client).
+    Account,
+    // The player's characters on the server: listing, making, playing and
+    // deleting them, and the names other players go by. The payload is the game's.
+    Characters,
+    // A trip to another level: the player asks, the server makes it and
+    // answers with where they ended up. The payload is the game's.
+    Travel
+}
+
+// Common unreliable/reliable packet header with 32-bit ack bitfield (section 16).
+QuaxelPacketHeader
+{
+    uint16 Protocol = 1
+    QuaxelPacketKind Kind = QuaxelPacketKind.Invalid
+    QuaxelNetChannel Channel = QuaxelNetChannel.UnreliableSequenced
+    uint32 Sequence
+    uint32 Ack
+    uint32 AckBits
+}
+
+// Little-endian writer into a fixed MTU-sized buffer.
+// Bit-level packing and varints can layer onto this buffer without changing callers.
+QuaxelPacketWriter
+{
+    uint8 [1200] Data
+    int Length
+    bool Overflow
+
+    Reset()
+    {
+        Length = 0
+        Overflow = false
+    }
+
+    WriteU8(uint8 value)
+    {
+        if Length + 1 > Data.Len {
+            Overflow = true
+            return
+        }
+        Data[Length] = value
+        Length++
+    }
+
+    WriteU16(uint16 value)
+    {
+        WriteU8((uint8)(value & (uint16)255))
+        WriteU8((uint8)((value >> (uint16)8) & (uint16)255))
+    }
+
+    WriteI16(int16 value)
+    {
+        WriteU16((uint16)value)
+    }
+
+    WriteU32(uint32 value)
+    {
+        WriteU8((uint8)(value & (uint32)255))
+        WriteU8((uint8)((value >> (uint32)8) & (uint32)255))
+        WriteU8((uint8)((value >> (uint32)16) & (uint32)255))
+        WriteU8((uint8)((value >> (uint32)24) & (uint32)255))
+    }
+
+    WriteHeader(QuaxelPacketHeader header)
+    {
+        WriteU16(header.Protocol)
+        WriteU8((uint8)header.Kind)
+        WriteU8((uint8)header.Channel)
+        WriteU32(header.Sequence)
+        WriteU32(header.Ack)
+        WriteU32(header.AckBits)
+    }
+
+    WriteCommand(QuaxelPlayerCommand command)
+    {
+        WriteU32(command.Tick)
+        WriteI16(command.MoveX)
+        WriteI16(command.MoveZ)
+        WriteU16(command.AimYaw)
+        WriteU16(command.AimDistance)
+        WriteU16(command.Buttons)
+        WriteU8(command.ActionSeq)
+    }
+
+    WriteI32(int value) { WriteU32((uint32)value) }
+
+    // Packs movement state at 1 mm position and 1 cm/s velocity precision (22 bytes).
+    WriteMoveState(QuaxelNetMoveState state)
+    {
+        WriteI32((int)Math.Round(state.Position.X * 1000.0))
+        WriteI32((int)Math.Round(state.Position.Y * 1000.0))
+        WriteI32((int)Math.Round(state.Position.Z * 1000.0))
+        WriteI16((int16)Math.Clamp((int)Math.Round(state.Velocity.X * 100.0), -32767, 32767))
+        WriteI16((int16)Math.Clamp((int)Math.Round(state.Velocity.Y * 100.0), -32767, 32767))
+        WriteI16((int16)Math.Clamp((int)Math.Round(state.Velocity.Z * 100.0), -32767, 32767))
+        WriteU16(state.Yaw)
+        WriteU16(state.TeleportCounter)
+    }
+
+    WriteReliableFrame(QuaxelReliableMessage msg, uint32 ackId, uint32 ackBits)
+    {
+        WriteU32(ackId)
+        WriteU32(ackBits)
+        WriteU32(msg.MessageId)
+        WriteU8((uint8)msg.Kind)
+        WriteU16((uint16)msg.Length)
+        for i : 0; i < msg.Length; i++ { WriteU8(msg.Data[i]) }
+    }
+}
+
+// Little-endian reader over a fixed MTU-sized buffer.
+QuaxelPacketReader
+{
+    int Cursor
+    int Limit
+    bool Failed
+
+    Begin(int length)
+    {
+        Cursor = 0
+        Limit = length
+        Failed = length < 0 || length > 1200
+    }
+
+    int Remaining()
+    {
+        if Failed || Cursor > Limit { return 0 }
+        return Limit - Cursor
+    }
+
+    uint8 ReadU8(uint8 [1200]& data)
+    {
+        if Failed || Cursor + 1 > Limit {
+            Failed = true
+            return (uint8)0
+        }
+        uint8 value = data[Cursor]
+        Cursor++
+        return value
+    }
+
+    uint16 ReadU16(uint8 [1200]& data)
+    {
+        uint16 lo = (uint16)ReadU8(data)
+        uint16 hi = (uint16)ReadU8(data)
+        return lo | (hi << (uint16)8)
+    }
+
+    int16 ReadI16(uint8 [1200]& data)
+    {
+        return (int16)ReadU16(data)
+    }
+
+    uint32 ReadU32(uint8 [1200]& data)
+    {
+        uint32 b0 = (uint32)ReadU8(data)
+        uint32 b1 = (uint32)ReadU8(data)
+        uint32 b2 = (uint32)ReadU8(data)
+        uint32 b3 = (uint32)ReadU8(data)
+        return b0 | (b1 << (uint32)8) | (b2 << (uint32)16) | (b3 << (uint32)24)
+    }
+
+    QuaxelPacketHeader ReadHeader(uint8 [1200]& data)
+    {
+        QuaxelPacketHeader header
+        header.Protocol = ReadU16(data)
+        uint8 kindRaw = ReadU8(data)
+        uint8 channelRaw = ReadU8(data)
+        uint8 channelVal = (uint8)(channelRaw & (uint8)127)
+        header.Sequence = ReadU32(data)
+        header.Ack = ReadU32(data)
+        header.AckBits = ReadU32(data)
+        if !Failed && IsValid((QuaxelPacketKind)kindRaw) && IsValid((QuaxelNetChannel)channelVal) {
+            header.Kind = (QuaxelPacketKind)kindRaw
+            header.Channel = (QuaxelNetChannel)channelVal
+        } else {
+            Failed = true
+        }
+        return header
+    }
+
+    QuaxelPlayerCommand ReadCommand(uint8 [1200]& data)
+    {
+        QuaxelPlayerCommand command
+        command.Tick = ReadU32(data)
+        command.MoveX = ReadI16(data)
+        command.MoveZ = ReadI16(data)
+        command.AimYaw = ReadU16(data)
+        command.AimDistance = ReadU16(data)
+        command.Buttons = ReadU16(data)
+        command.ActionSeq = ReadU8(data)
+        return command
+    }
+
+    int ReadI32(uint8 [1200]& data) { return (int)ReadU32(data) }
+
+    QuaxelNetMoveState ReadMoveState(uint8 [1200]& data)
+    {
+        QuaxelNetMoveState state
+        float px = (float)ReadI32(data) * 0.001
+        float py = (float)ReadI32(data) * 0.001
+        float pz = (float)ReadI32(data) * 0.001
+        float vx = (float)ReadI16(data) * 0.01
+        float vy = (float)ReadI16(data) * 0.01
+        float vz = (float)ReadI16(data) * 0.01
+        state.Position = vec3(px, py, pz)
+        state.Velocity = vec3(vx, vy, vz)
+        state.Yaw = ReadU16(data)
+        state.TeleportCounter = ReadU16(data)
+        return state
+    }
+
+    QuaxelReliableMessage ReadReliableFrame(uint8 [1200]& data, uint32& outAckId, uint32& outAckBits)
+    {
+        QuaxelReliableMessage msg
+        outAckId = ReadU32(data)
+        outAckBits = ReadU32(data)
+        msg.MessageId = ReadU32(data)
+        uint8 kindRaw = ReadU8(data)
+        uint16 len = ReadU16(data)
+        if !Failed && IsValid((QuaxelPacketKind)kindRaw) && (int)len <= 256 {
+            msg.Kind = (QuaxelPacketKind)kindRaw
+            msg.Length = (int)len
+            for i : 0; i < msg.Length; i++ { msg.Data[i] = ReadU8(data) }
+        } else {
+            Failed = true
+        }
+        return msg
+    }
+}
+T{
+    HeaderAndCommandRoundTrip()
+    {
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader outHeader
+        outHeader.Kind = QuaxelPacketKind.ClientCommands
+        outHeader.Channel = QuaxelNetChannel.UnreliableSequenced
+        outHeader.Sequence = (uint32)42
+        outHeader.Ack = (uint32)39
+        outHeader.AckBits = (uint32)7
+        writer.WriteHeader(outHeader)
+
+        QuaxelPlayerCommand outCmd
+        outCmd.Tick = (uint32)120
+        outCmd.MoveX = (int16)-16384
+        outCmd.MoveZ = (int16)32767
+        outCmd.AimYaw = (uint16)12345
+        outCmd.AimDistance = (uint16)450
+        outCmd.Buttons = (uint16)QuaxelCommandButtons.Dash | (uint16)QuaxelCommandButtons.Primary
+        outCmd.ActionSeq = (uint8)9
+        writer.WriteCommand(outCmd)
+
+        T.IsFalse(writer.Overflow)
+        T.AreEqual(writer.Length, 31)
+
+        QuaxelPacketReader reader
+        reader.Begin(writer.Length)
+        QuaxelPacketHeader inHeader = reader.ReadHeader(writer.Data)
+        QuaxelPlayerCommand inCmd = reader.ReadCommand(writer.Data)
+        T.IsFalse(reader.Failed)
+        T.AreEqual(reader.Remaining(), 0)
+        T.AreEqual(inHeader.Kind, QuaxelPacketKind.ClientCommands)
+        T.AreEqual(inHeader.Sequence, (uint32)42)
+        T.AreEqual(inHeader.Ack, (uint32)39)
+        T.AreEqual(inHeader.AckBits, (uint32)7)
+        T.AreEqual(inCmd.Tick, (uint32)120)
+        T.AreEqual((int)inCmd.MoveX, -16384)
+        T.AreEqual((int)inCmd.MoveZ, 32767)
+        T.AreEqual((int)inCmd.AimYaw, 12345)
+        T.AreEqual((int)inCmd.AimDistance, 450)
+        T.AreEqual((int)inCmd.Buttons, (int)outCmd.Buttons)
+        T.AreEqual((int)inCmd.ActionSeq, 9)
+    }
+}

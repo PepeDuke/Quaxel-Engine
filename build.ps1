@@ -1,7 +1,7 @@
 param(
     [ValidateSet('debug', 'release')]
     [string]$Profile = 'debug',
-    [ValidateSet('core', 'headless', 'windows', 'web')]
+    [ValidateSet('core', 'headless', 'server', 'windows', 'web')]
     [string]$Platform = 'core',
     [string]$DuckRoot = (Join-Path $PSScriptRoot '../Duck')
 )
@@ -14,6 +14,7 @@ $manifest = switch ($Platform) {
     'web' { 'Quaxel.Web.dkp' }
     'core' { 'Quaxel.dkp' }
     'headless' { 'Quaxel.Headless.dkp' }
+    'server' { 'Quaxel.Server.dkp' }
     'windows' { 'Quaxel.Windows.dkp' }
 }
 if ($Platform -eq 'windows') { & (Join-Path $PSScriptRoot 'configure-vulkan.ps1') }

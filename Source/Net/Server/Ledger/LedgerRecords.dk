@@ -1,0 +1,306 @@
+// Character records: the cloud save of an online character (Multiplayer.md
+// section 13). A record is the game's own save of her, as opaque bytes, plus
+// the ledger's quest progress for her. Only server code writes one: no
+// client message reaches WriteRecord. A record carries a version, and a
+// write names the version it replaces, so a stale copy can't overwrite a
+// newer one.
+//
+// With RecordFolder set, each record is kept on disk as two snapshots,
+// <id>.a.rec and <id>.b.rec. A write replaces the older one, so the last good
+// record survives a crash mid-write; a read takes the newest readable one.
+
+QuaxelCharacterRecord
+{
+    uint64 CharacterId
+    uint64 Version
+    uint8 [] Data
+}
+
+QuaxelLedgerService
+{
+    QuaxelCharacterRecord [] Records
+    // Where records are kept; empty keeps them in memory only.
+    string RecordFolder
+    int RecordsWritten
+    int RecordsRefused
+
+    int FindRecordIndex(uint64 characterId)
+    {
+        for i : 0; i < Records.Len; i++ {
+            if Records[i].CharacterId == characterId { return (int)i }
+        }
+        return -1
+    }
+
+    // Whether she has a record, in memory or on disk.
+    bool HasRecord(uint64 characterId)
+    {
+        return EnsureRecordLoaded(characterId) >= 0
+    }
+
+    // Her record's bytes and version. False when she has none.
+    bool ReadRecord(uint64 characterId, uint8 []& outData, uint64& outVersion)
+    {
+        int i = EnsureRecordLoaded(characterId)
+        if i < 0 { return false }
+        outData.Clear()
+        for k : 0; k < Records[i].Data.Len; k++ { outData += Records[i].Data[k] }
+        outVersion = Records[i].Version
+        return true
+    }
+
+    // Replaces her record, or makes her first one with expectedVersion 0. The
+    // write is refused when the record has moved on since expectedVersion.
+    // Server code only. NewVersion gets the record's new version.
+    bool WriteRecord(uint64 characterId, uint64 expectedVersion, uint8 []& data, uint64& outNewVersion)
+    {
+        if characterId == (uint64)0 || data.Len == 0 {
+            RecordsRefused++
+            return false
+        }
+        int i = EnsureRecordLoaded(characterId)
+        uint64 current = i >= 0 ? Records[i].Version | (uint64)0
+        if current != expectedVersion {
+            RecordsRefused++
+            return false
+        }
+        if i < 0 { i = (int)(Records += NewRecord(characterId)) }
+        Records[i].Data.Clear()
+        for k : 0; k < data.Len; k++ { Records[i].Data += data[k] }
+        Records[i].Version = current + (uint64)1
+        outNewVersion = Records[i].Version
+        RecordsWritten++
+        if Length(RecordFolder) > 0 { PersistRecord(i) }
+        return true
+    }
+
+    -QuaxelCharacterRecord NewRecord(uint64 characterId)
+    {
+        QuaxelCharacterRecord made
+        made.CharacterId = characterId
+        made.Version = (uint64)0
+        return made
+    }
+
+    // The index of her record, loading it from disk when it isn't in memory.
+    -int EnsureRecordLoaded(uint64 characterId)
+    {
+        int i = FindRecordIndex(characterId)
+        if i >= 0 || Length(RecordFolder) == 0 || characterId == (uint64)0 { return i }
+        int which = NewestRecordFile(characterId)
+        if which < 0 { return -1 }
+        uint8 [] bytes
+        if !QuaxelFiles.ReadBytes(RecordPath(characterId, which), bytes) { return -1 }
+        return RestoreRecord(characterId, bytes)
+    }
+
+    string RecordPath(uint64 characterId, int which)
+    {
+        return RecordFolder + "/" + QuaxelLedgerRecordFormat.Digits(characterId) + (which == 0 ? ".a.rec" | ".b.rec")
+    }
+
+    // 0 or 1 for the readable snapshot with the higher version, -1 for none.
+    -int NewestRecordFile(uint64 characterId)
+    {
+        int best = -1
+        uint64 bestVersion = (uint64)0
+        for which : 0; which < 2; which++ {
+            uint8 [] bytes
+            if !QuaxelFiles.ReadBytes(RecordPath(characterId, which), bytes) { continue }
+            uint64 version = (uint64)0
+            if !QuaxelLedgerRecordFormat.Check(bytes, characterId, version) { continue }
+            if best < 0 || version > bestVersion {
+                best = which
+                bestVersion = version
+            }
+        }
+        return best
+    }
+
+    -PersistRecord(int i)
+    {
+        QuaxelFiles.MakeFolders(RecordFolder)
+        uint64 id = Records[i].CharacterId
+        int newest = NewestRecordFile(id)
+        int target = newest == 0 ? 1 | 0
+        uint8 [] bytes
+        QuaxelLedgerRecordFormat.Begin(bytes, id, Records[i].Version)
+        // Her quest progress in the ledger travels with her record.
+        int rows = 0
+        for q : 0; q < Quests.Len; q++ {
+            if Quests[q].CharacterId == id { rows++ }
+        }
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)rows)
+        for q : 0; q < Quests.Len; q++ {
+            if Quests[q].CharacterId != id { continue }
+            QuaxelLedgerRecordFormat.PutU32(bytes, Quests[q].QuestId)
+            QuaxelLedgerRecordFormat.PutU32(bytes, Quests[q].StepsDone)
+            QuaxelLedgerRecordFormat.PutU32(bytes, Quests[q].Completed ? (uint32)1 | (uint32)0)
+            for c : 0; c < 16; c++ { QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Quests[q].Counts[c]) }
+        }
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Records[i].Data.Len)
+        for k : 0; k < Records[i].Data.Len; k++ { bytes += Records[i].Data[k] }
+        if !QuaxelFiles.WriteBytes(RecordPath(id, target), bytes) { Print("A character record could not be written") }
+    }
+
+    // Puts a record read from disk in memory, with its quest progress.
+    -int RestoreRecord(uint64 characterId, uint8 []& bytes)
+    {
+        uint64 version = (uint64)0
+        if !QuaxelLedgerRecordFormat.Check(bytes, characterId, version) { return -1 }
+        int at = QuaxelLedgerRecordFormat.HeaderBytes
+        int rows = (int)QuaxelLedgerRecordFormat.GetU32(bytes, at)
+        if rows < 0 || rows > 4096 { return -1 }
+        for r : 0; r < rows; r++ {
+            if at + 76 > (int)bytes.Len { return -1 }
+            QuaxelQuestProgress row
+            row.CharacterId = characterId
+            row.QuestId = QuaxelLedgerRecordFormat.GetU32(bytes, at)
+            row.StepsDone = QuaxelLedgerRecordFormat.GetU32(bytes, at)
+            row.Completed = QuaxelLedgerRecordFormat.GetU32(bytes, at) != (uint32)0
+            for c : 0; c < 16; c++ { row.Counts[c] = (int)QuaxelLedgerRecordFormat.GetU32(bytes, at) }
+            bool known = false
+            for q : 0; q < Quests.Len; q++ {
+                if Quests[q].CharacterId == characterId && Quests[q].QuestId == row.QuestId { known = true }
+            }
+            if !known { Quests += row }
+        }
+        if at + 4 > (int)bytes.Len { return -1 }
+        int length = (int)QuaxelLedgerRecordFormat.GetU32(bytes, at)
+        if length <= 0 || at + length > (int)bytes.Len { return -1 }
+        int i = (int)(Records += NewRecord(characterId))
+        Records[i].Version = version
+        for k : 0; k < length; k++ { Records[i].Data += bytes[at + k] }
+        return i
+    }
+}
+
+// The record file: "QXCR", format 1, character id, version, her quest rows,
+// then her save's bytes. Little-endian.
+QuaxelLedgerRecordFormat
+#{
+    #uint32 Magic = 0x52435851
+    #uint32 FormatVersion = 1
+    #int HeaderBytes = 24
+
+    PutU32(uint8 []& bytes, uint32 v)
+    {
+        bytes += (uint8)(v & (uint32)255)
+        bytes += (uint8)((v >> (uint32)8) & (uint32)255)
+        bytes += (uint8)((v >> (uint32)16) & (uint32)255)
+        bytes += (uint8)((v >> (uint32)24) & (uint32)255)
+    }
+
+    PutU64(uint8 []& bytes, uint64 v)
+    {
+        PutU32(bytes, (uint32)(v & (uint64)0xFFFFFFFF))
+        PutU32(bytes, (uint32)((v >> (uint64)32) & (uint64)0xFFFFFFFF))
+    }
+
+    uint32 GetU32(uint8 []& bytes, int& at)
+    {
+        uint32 v = (uint32)bytes[at] | ((uint32)bytes[at + 1] << (uint32)8) | ((uint32)bytes[at + 2] << (uint32)16) | ((uint32)bytes[at + 3] << (uint32)24)
+        at += 4
+        return v
+    }
+
+    uint64 GetU64(uint8 []& bytes, int& at)
+    {
+        uint64 lo = (uint64)GetU32(bytes, at)
+        uint64 hi = (uint64)GetU32(bytes, at)
+        return lo | (hi << (uint64)32)
+    }
+
+    Begin(uint8 []& bytes, uint64 characterId, uint64 version)
+    {
+        PutU32(bytes, QuaxelLedgerRecordFormat.Magic)
+        PutU32(bytes, QuaxelLedgerRecordFormat.FormatVersion)
+        PutU64(bytes, characterId)
+        PutU64(bytes, version)
+    }
+
+    // Whether Bytes are a record of this format for this character, and its version.
+    bool Check(uint8 []& bytes, uint64 characterId, uint64& outVersion)
+    {
+        if (int)bytes.Len < QuaxelLedgerRecordFormat.HeaderBytes + 8 { return false }
+        int at = 0
+        if GetU32(bytes, at) != QuaxelLedgerRecordFormat.Magic { return false }
+        if GetU32(bytes, at) != QuaxelLedgerRecordFormat.FormatVersion { return false }
+        if GetU64(bytes, at) != characterId { return false }
+        outVersion = GetU64(bytes, at)
+        return outVersion > (uint64)0
+    }
+
+    // A character id as decimal digits, for its file name.
+    string Digits(uint64 v)
+    {
+        if v == (uint64)0 { return "0" }
+        string text = ""
+        uint64 rest = v
+        while rest > (uint64)0 {
+            uint64 digit = rest % (uint64)10
+            string one = "0"
+            if digit == (uint64)1 { one = "1" }
+            else if digit == (uint64)2 { one = "2" }
+            else if digit == (uint64)3 { one = "3" }
+            else if digit == (uint64)4 { one = "4" }
+            else if digit == (uint64)5 { one = "5" }
+            else if digit == (uint64)6 { one = "6" }
+            else if digit == (uint64)7 { one = "7" }
+            else if digit == (uint64)8 { one = "8" }
+            else if digit == (uint64)9 { one = "9" }
+            text = one + text
+            rest = rest / (uint64)10
+        }
+        return text
+    }
+}
+T{
+    // A record is written only with the version it replaces, survives on disk
+    // across a fresh ledger, and brings her ledger quest progress with it.
+    CharacterRecordsAreVersionedAndKeptOnDisk()
+    {
+        string folder = "LedgerRecordsTest"
+        QuaxelFiles.Remove(folder + "/42.a.rec")
+        QuaxelFiles.Remove(folder + "/42.b.rec")
+        QuaxelLedgerService svc
+        svc.RecordFolder = folder
+        T.IsFalse(svc.HasRecord((uint64)42))
+        uint8 [] first = {(uint8)1, (uint8)2, (uint8)3}
+        uint64 v = (uint64)0
+        T.IsTrue(svc.WriteRecord((uint64)42, (uint64)0, first, v))
+        T.AreEqual(v, (uint64)1)
+        // A second "first" record, or a write naming an old version, is refused.
+        T.IsFalse(svc.WriteRecord((uint64)42, (uint64)0, first, v))
+        uint8 [] second = {(uint8)9, (uint8)8}
+        T.IsTrue(svc.WriteRecord((uint64)42, (uint64)1, second, v))
+        T.AreEqual(v, (uint64)2)
+        T.AreEqual(svc.RecordsRefused, 1)
+
+        QuaxelQuestProgress row
+        row.CharacterId = (uint64)42
+        row.QuestId = (uint32)5
+        row.StepsDone = (uint32)7
+        row.Counts[2] = 3
+        svc.Quests += row
+        uint8 [] third = {(uint8)4}
+        T.IsTrue(svc.WriteRecord((uint64)42, (uint64)2, third, v))
+
+        // A fresh ledger, as after a restart, finds the newest one on disk.
+        QuaxelLedgerService again
+        again.RecordFolder = folder
+        uint8 [] read
+        uint64 version = (uint64)0
+        T.IsTrue(again.ReadRecord((uint64)42, read, version))
+        T.AreEqual(version, (uint64)3)
+        T.AreEqual(read.Len, (long)1)
+        T.AreEqual(read[0], (uint8)4)
+        T.IsTrue(again.HasDoneQuestStep((uint64)42, (uint32)5, 2))
+        T.AreEqual(again.QuestStepCount((uint64)42, (uint32)5), 3)
+        T.AreEqual(again.Quests[0].Counts[2], 3)
+        T.IsFalse(again.HasRecord((uint64)43))
+        T.AreEqual(QuaxelLedgerRecordFormat.Digits((uint64)1234567890123), "1234567890123")
+        QuaxelFiles.Remove(folder + "/42.a.rec")
+        QuaxelFiles.Remove(folder + "/42.b.rec")
+    }
+}

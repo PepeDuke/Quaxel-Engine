@@ -1,5 +1,16 @@
-// Deterministic per-step binary input log (.qrec) for recording live play
-// and replaying it cleanly during offline 1080p/4K capture.
+// Deterministic per-step binary input log (.qrec):
+// - v1 (QuaxelInputRecorder / QuaxelInputReplayer): raw device keys + mouse for offline capture.
+// - v2 (QuaxelCommandRecorder / QuaxelCommandReplayer in quaxel_net_shared): PlayerCommand
+//   streams + optional state hashes for shots, movement hash tests, desyncs, bots and audits.
+QuaxelInputLog
+#{
+    // Returns 1 for .qrec v1 (raw input), 2 for .qrec v2 (PlayerCommand stream), or 0 if invalid.
+    int DetectVersion(string path)
+    {
+        return QuaxelCommandReplayer.DetectFileVersion(path)
+    }
+}
+
 QuaxelInputRecorder
 {
     -file Out
@@ -127,6 +138,25 @@ T{
         T.AreEqual(wh, -2)
         T.IsFalse(rep.ReadStep(1920, 1080, loaded, mx, my, lbtn, rbtn, wh))
         rep.Close()
+        T.AreEqual(QuaxelInputLog.DetectVersion(path), 1)
         T.IsTrue(QuaxelFiles.Remove(path))
+
+        // Verify .qrec v2 command log detection and replay from quaxel_engine.
+        string pathV2 = ".duck/input-log-v2-test.qrec"
+        QuaxelCommandRecorder rec2
+        T.IsTrue(rec2.Open(pathV2, (uint32)1, (uint64)42, false, (uint64)0))
+        QuaxelPlayerCommand cmd
+        cmd.Tick = (uint32)1
+        cmd.MoveX = (int16)32767
+        T.IsTrue(rec2.WriteCommand(cmd))
+        rec2.Close()
+        T.AreEqual(QuaxelInputLog.DetectVersion(pathV2), 2)
+        QuaxelCommandReplayer rep2
+        T.IsTrue(rep2.Open(pathV2))
+        QuaxelPlayerCommand loadedCmd
+        T.IsTrue(rep2.ReadCommand(loadedCmd))
+        T.AreEqual((int)loadedCmd.MoveX, 32767)
+        rep2.Close()
+        T.IsTrue(QuaxelFiles.Remove(pathV2))
     }
 }

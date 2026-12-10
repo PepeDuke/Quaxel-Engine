@@ -1,0 +1,238 @@
+// Client-only multi-entity delta snapshot decoder, baseline ring and
+// remote entity interpolator registry (Multiplayer.md sections 8 and 16).
+
+QuaxelRemoteEntityTrack
+{
+    uint32 NetId
+    uint16 ArchetypeId
+    double LastSeenSeconds
+    QuaxelEntitySnapshot Latest
+    QuaxelRemoteInterpolator Interp
+}
+
+QuaxelClientSnapshotTracker
+{
+    // 16-slot baseline ring backed by a flat entity pool (no nested dynamic arrays).
+    -bool [16] SlotValid
+    -uint32 [16] SlotSeq
+    -uint32 [16] SlotTick
+    -uint32 [] PoolSeq
+    -QuaxelEntitySnapshot [] PoolEntities
+    -QuaxelRemoteEntityTrack [] Remotes
+    uint32 LatestSnapshotSeq
+    uint32 LatestServerTick
+
+    Reset()
+    {
+        for i : 0; i < SlotValid.Len; i++ {
+            SlotValid[i] = false
+            SlotSeq[i] = (uint32)0
+            SlotTick[i] = (uint32)0
+        }
+        while PoolSeq.Len > 0 { PoolSeq-- }
+        while PoolEntities.Len > 0 { PoolEntities-- }
+        while Remotes.Len > 0 { Remotes-- }
+        LatestSnapshotSeq = (uint32)0
+        LatestServerTick = (uint32)0
+    }
+
+    int RemoteCount() { return (int)Remotes.Len }
+
+    uint32 RemoteNetIdAt(int index)
+    {
+        if index < 0 || index >= (int)Remotes.Len { return (uint32)0 }
+        return Remotes[index].NetId
+    }
+
+    double RemoteLastSeenAt(int index)
+    {
+        if index < 0 || index >= (int)Remotes.Len { return 0.0 }
+        return Remotes[index].LastSeenSeconds
+    }
+
+    float RemoteInterpDelayMsAt(int index)
+    {
+        if index < 0 || index >= (int)Remotes.Len { return 100.0 }
+        return Remotes[index].Interp.DelaySeconds * 1000.0
+    }
+
+    // Pushes one authoritative remote peer MoveState into its per-NetId interpolator.
+    PushRemoteMoveState(uint32 netId, uint32 serverTick, double serverTimeSeconds, QuaxelNetMoveState pose)
+    {
+        if netId == (uint32)0 { return }
+        int idx = FindRemoteIndex(netId)
+        if idx < 0 {
+            QuaxelRemoteEntityTrack track
+            track.NetId = netId
+            track.ArchetypeId = (uint16)1
+            idx = (int)(Remotes += track)
+        }
+        Remotes[idx].LastSeenSeconds = serverTimeSeconds
+        Remotes[idx].Latest.NetId = netId
+        Remotes[idx].Latest.Position = pose.Position
+        Remotes[idx].Latest.Velocity = pose.Velocity
+        Remotes[idx].Latest.Yaw = pose.Yaw
+        Remotes[idx].Latest.TeleportCounter = pose.TeleportCounter
+        Remotes[idx].Interp.Push(serverTick, serverTimeSeconds, pose.Position, pose.Velocity, QuaxelPlayerCommand.UnquantizeYaw(pose.Yaw))
+    }
+
+    // Removes any remote entities that have not appeared in a snapshot for `timeoutSeconds`.
+    int PruneStaleRemotes(double nowSeconds, double timeoutSeconds)
+    {
+        int removed = 0
+        for i : (int)Remotes.Len - 1; i >= 0; i-- {
+            if nowSeconds - Remotes[i].LastSeenSeconds > timeoutSeconds {
+                Remotes -= [i]
+                removed++
+            }
+        }
+        return removed
+    }
+
+    bool RemoveRemote(uint32 netId)
+    {
+        int idx = FindRemoteIndex(netId)
+        if idx < 0 { return false }
+        Remotes -= [idx]
+        return true
+    }
+
+    // Evaluates the interpolated pose for a remote entity at `currentServerTimeSeconds`.
+    QuaxelRemotePose EvaluateRemote(uint32 netId, double currentServerTimeSeconds)
+    {
+        QuaxelRemotePose empty
+        int idx = FindRemoteIndex(netId)
+        if idx < 0 { return empty }
+        return Remotes[idx].Interp.Evaluate(currentServerTimeSeconds)
+    }
+
+    // Decodes a bit-packed delta snapshot, updates the baseline history ring, and pushes
+    // non-local entities into their per-NetId QuaxelRemoteInterpolator.
+    bool ApplyDelta(uint8 [1200]& data, int byteLength, vec3 origin, uint32 localNetId, double serverTimeSeconds, uint32& outSnapshotSeq, uint32& outServerTick)
+    {
+        QuaxelNetBitReader r
+        r.Begin(byteLength)
+        QuaxelSnapshotFrameHeader header = QuaxelSnapshotCodec.ReadHeader(r, data)
+        if r.Failed || header.SnapshotSeq == (uint32)0 { return false }
+
+        bool hasBaseSeq = header.BaseSnapshotSeq != (uint32)0 && HasHistory(header.BaseSnapshotSeq)
+        if header.BaseSnapshotSeq != (uint32)0 && !hasBaseSeq { return false }
+
+        QuaxelEntitySnapshot [] decoded
+        int count = (int)header.EntityCount
+        for i : 0; i < count; i++ {
+            uint32 netId = r.ReadVarU32(data)
+            bool wasFull = r.ReadBool(data)
+            if r.Failed { return false }
+
+            QuaxelEntitySnapshot entity
+            if wasFull {
+                entity.NetId = netId
+                entity.ArchetypeId = r.ReadU16(data)
+                entity.Position = r.ReadPositionMm(data, origin)
+                entity.Velocity = r.ReadVelocityCm(data)
+                entity.Yaw = r.ReadU16(data)
+                entity.TeleportCounter = r.ReadU16(data)
+                entity.Flags = r.ReadU16(data)
+            } else {
+                if !hasBaseSeq || !FindHistoryEntity(header.BaseSnapshotSeq, netId, entity) { return false }
+                uint16 mask = (uint16)r.ReadBits(data, 5)
+                if (mask & (uint16)QuaxelSnapshotFields.Position) != (uint16)0 {
+                    entity.Position = r.ReadPositionMm(data, origin)
+                }
+                if (mask & (uint16)QuaxelSnapshotFields.Velocity) != (uint16)0 {
+                    entity.Velocity = r.ReadVelocityCm(data)
+                }
+                if (mask & (uint16)QuaxelSnapshotFields.Yaw) != (uint16)0 {
+                    entity.Yaw = r.ReadU16(data)
+                }
+                if (mask & (uint16)QuaxelSnapshotFields.Teleport) != (uint16)0 {
+                    entity.TeleportCounter = r.ReadU16(data)
+                }
+                if (mask & (uint16)QuaxelSnapshotFields.Flags) != (uint16)0 {
+                    entity.Flags = r.ReadU16(data)
+                }
+            }
+            if r.Failed { return false }
+            decoded += entity
+        }
+
+        StoreHistory(header.SnapshotSeq, header.ServerTick, decoded)
+        if header.SnapshotSeq > LatestSnapshotSeq {
+            LatestSnapshotSeq = header.SnapshotSeq
+            LatestServerTick = header.ServerTick
+        }
+
+        for i : 0; i < decoded.Len; i++ {
+            QuaxelEntitySnapshot e = decoded[i]
+            if e.NetId == localNetId { continue }
+            int idx = FindRemoteIndex(e.NetId)
+            if idx < 0 {
+                QuaxelRemoteEntityTrack track
+                track.NetId = e.NetId
+                track.ArchetypeId = e.ArchetypeId
+                idx = (int)(Remotes += track)
+            }
+            Remotes[idx].LastSeenSeconds = serverTimeSeconds
+            Remotes[idx].Latest = e
+            Remotes[idx].Interp.Push(header.ServerTick, serverTimeSeconds, e.Position, e.Velocity, QuaxelPlayerCommand.UnquantizeYaw(e.Yaw))
+        }
+
+        outSnapshotSeq = header.SnapshotSeq
+        outServerTick = header.ServerTick
+        return true
+    }
+
+    -int FindRemoteIndex(uint32 netId)
+    {
+        int count = (int)Remotes.Len
+        for i : 0; i < count; i++ {
+            if Remotes[i].NetId == netId { return i }
+        }
+        return -1
+    }
+
+    -bool HasHistory(uint32 snapshotSeq)
+    {
+        int slot = (int)(snapshotSeq & (uint32)15)
+        return SlotValid[slot] && SlotSeq[slot] == snapshotSeq
+    }
+
+    -bool FindHistoryEntity(uint32 snapshotSeq, uint32 netId, QuaxelEntitySnapshot& outEntity)
+    {
+        int count = (int)PoolSeq.Len
+        for i : 0; i < count; i++ {
+            if PoolSeq[i] == snapshotSeq && PoolEntities[i].NetId == netId {
+                outEntity = PoolEntities[i]
+                return true
+            }
+        }
+        return false
+    }
+
+    -StoreHistory(uint32 seq, uint32 serverTick, QuaxelEntitySnapshot []& entities)
+    {
+        int slot = (int)(seq & (uint32)15)
+        if SlotValid[slot] {
+            uint32 evictedSeq = SlotSeq[slot]
+            for i : (int)PoolSeq.Len - 1; i >= 0; i-- {
+                if PoolSeq[i] == evictedSeq {
+                    int last = (int)PoolSeq.Len - 1
+                    if i != last {
+                        PoolSeq[i] = PoolSeq[last]
+                        PoolEntities[i] = PoolEntities[last]
+                    }
+                    PoolSeq--
+                    PoolEntities--
+                }
+            }
+        }
+        SlotValid[slot] = true
+        SlotSeq[slot] = seq
+        SlotTick[slot] = serverTick
+        for i : 0; i < entities.Len; i++ {
+            PoolSeq += seq
+            PoolEntities += entities[i]
+        }
+    }
+}

@@ -1,0 +1,50 @@
+// Hex text for keys: lower-case pairs, strictly checked on the way in.
+QuaxelHex
+#{
+    string Encode(uint8 [32]& bytes)
+    {
+        string digits = "0123456789abcdef"
+        string out = ""
+        for i : 0; i < 32; i++ {
+            int b = (int)bytes[i]
+            out = out + (string)char((int)CodeUnitAt(digits, (long)(b / 16))) + (string)char((int)CodeUnitAt(digits, (long)(b % 16)))
+        }
+        return out
+    }
+
+    -int Digit(int c)
+    {
+        if c >= 48 && c <= 57 { return c - 48 }
+        if c >= 97 && c <= 102 { return c - 87 }
+        if c >= 65 && c <= 70 { return c - 55 }
+        return -1
+    }
+
+    // Exactly 64 hex digits into 32 bytes; false for anything else.
+    bool Decode32(string text, uint8 [32]& outBytes)
+    {
+        if Length(text) != (long)64 { return false }
+        for i : 0; i < 32; i++ {
+            int hi = Digit((int)CodeUnitAt(text, (long)(i * 2)))
+            int lo = Digit((int)CodeUnitAt(text, (long)(i * 2 + 1)))
+            if hi < 0 || lo < 0 { return false }
+            outBytes[i] = (uint8)(hi * 16 + lo)
+        }
+        return true
+    }
+}
+T{
+    HexKeysGoBothWaysAndRefuseJunk()
+    {
+        uint8 [32] key
+        for i : 0; i < 32; i++ { key[i] = (uint8)(i * 7 + 3) }
+        string text = QuaxelHex.Encode(key)
+        uint8 [32] back
+        T.IsTrue(QuaxelHex.Decode32(text, back))
+        for i : 0; i < 32; i++ { T.AreEqual(back[i], key[i]) }
+        T.IsFalse(QuaxelHex.Decode32("00", back))
+        T.IsFalse(QuaxelHex.Decode32(text + "0", back))
+        string bad = "g" + QuaxelHex.Encode(key)
+        T.IsFalse(QuaxelHex.Decode32(bad, back))
+    }
+}

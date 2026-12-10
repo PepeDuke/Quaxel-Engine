@@ -1,0 +1,386 @@
+// Server-only co-op instance simulation: budgeted staggered enemy AI (15 Hz decisions,
+// 60 Hz movement, full sleep outside wake radius), lag-compensated hit validation,
+// scheduled enemy hit effects, authoritative projectiles and per-member quest credit
+// (Multiplayer.md sections 9, 11 and 13).
+
+QuaxelCoopMember
+{
+    bool Active
+    uint32 ClientId
+    uint64 CharacterId
+    uint32 NetId
+    vec3 Position
+    vec3 Velocity
+    int Health = 100
+    int MaxHealth = 100
+    // Client's current command lead ahead of server tick (used to schedule movement effects).
+    int CommandLeadTicks = 6
+}
+
+QuaxelCoopEnemy
+{
+    uint32 NetId
+    uint16 ArchetypeId = 10
+    // Which of the area's monsters this is for the ledger, from 1 in spawn order.
+    uint32 MonsterId
+    vec3 Position
+    vec3 Velocity
+    vec3 Heading = vec3(0.0, 0.0, 1.0)
+    float HitRadius = 0.6
+    float MoveSpeed = 3.5
+    float WakeRadius = 28.0
+    int Health = 50
+    int MaxHealth = 50
+    bool Alive = true
+    bool Awake
+    uint32 TargetNetId
+    int AiDecisionCount
+    int MoveStepCount
+}
+
+// Someone members can talk to. The server checks a member stands in reach.
+QuaxelCoopPerson
+{
+    uint32 PersonId
+    vec3 Position
+    float TalkRadius = 3.0
+}
+
+QuaxelCoopInstanceServer
+{
+    uint64 InstanceId
+    uint32 AreaId
+    uint32 ServerTick
+    // The ledger instance's owner (the solo character, or the party leader),
+    // and when it opened. 0 when the ledger did not open it: kills then roll
+    // no loot.
+    uint64 OwnerCharacterId
+    double StartSeconds
+    -uint64 KillsRecorded
+    // Staggered AI decision cadence: 4 ticks = 15 Hz decisions at 60 Hz sim (section 11).
+    int AiDecisionIntervalTicks = 4
+    // Extra safety margin in ticks when scheduling movement-altering effects (section 9).
+    int ScheduledEffectMarginTicks = 2
+    QuaxelCoopMember [] Members
+    QuaxelCoopEnemy [] Enemies
+    QuaxelCoopPerson [] People
+    QuaxelProjectileState [] Projectiles
+    QuaxelLagCompHistory LagComp
+    -uint32 NextNetId = 1
+
+    Reset(uint64 instanceId, uint32 areaId)
+    {
+        InstanceId = instanceId
+        AreaId = areaId
+        ServerTick = (uint32)0
+        while Members.Len > 0 { Members-- }
+        while Enemies.Len > 0 { Enemies-- }
+        while People.Len > 0 { People-- }
+        while Projectiles.Len > 0 { Projectiles-- }
+        LagComp.Reset()
+        NextNetId = (uint32)1
+        OwnerCharacterId = (uint64)0
+        StartSeconds = 0.0
+        KillsRecorded = (uint64)0
+    }
+
+    // Opens an online area for a character (solo, or a party's leader): the
+    // ledger must accept the entry. From here the server runs the area; the
+    // character's client only sends commands and listens.
+    bool Open(QuaxelLedgerService& ledgerSvc, uint64 characterId, uint32 areaId, double nowSec)
+    {
+        QuaxelAreaTicket ticket = ledgerSvc.EnterArea(characterId, areaId, nowSec)
+        if !ticket.Accepted { return false }
+        Reset(ticket.InstanceId, areaId)
+        OwnerCharacterId = characterId
+        StartSeconds = nowSec
+        return true
+    }
+
+    uint32 AddMember(uint32 clientId, uint64 characterId, vec3 startPos, int commandLeadTicks)
+    {
+        QuaxelCoopMember m
+        m.Active = true
+        m.ClientId = clientId
+        m.CharacterId = characterId
+        m.NetId = NextNetId
+        NextNetId++
+        m.Position = startPos
+        m.CommandLeadTicks = commandLeadTicks > 0 ? commandLeadTicks | 1
+        Members += m
+        return m.NetId
+    }
+
+    bool UpdateMemberPose(uint32 clientId, vec3 position, vec3 velocity, int commandLeadTicks)
+    {
+        int idx = FindMemberByClient(clientId)
+        if idx < 0 { return false }
+        Members[idx].Position = position
+        Members[idx].Velocity = velocity
+        if commandLeadTicks > 0 { Members[idx].CommandLeadTicks = commandLeadTicks }
+        return true
+    }
+
+    uint32 SpawnEnemy(uint16 archetypeId, vec3 position, float moveSpeed, float hitRadius, int maxHealth)
+    {
+        QuaxelCoopEnemy e
+        e.NetId = NextNetId
+        NextNetId++
+        e.ArchetypeId = archetypeId
+        e.MonsterId = (uint32)Enemies.Len + (uint32)1
+        e.Position = position
+        e.MoveSpeed = moveSpeed
+        e.HitRadius = hitRadius > 0.1 ? hitRadius | 0.5
+        e.Health = maxHealth > 0 ? maxHealth | 1
+        e.MaxHealth = e.Health
+        e.Alive = true
+        e.Awake = false
+        Enemies += e
+        return e.NetId
+    }
+
+    AddPerson(uint32 personId, vec3 position, float talkRadius)
+    {
+        QuaxelCoopPerson person
+        person.PersonId = personId
+        person.Position = position
+        person.TalkRadius = talkRadius > 0.0 ? talkRadius | 3.0
+        People += person
+    }
+
+    // A member asks to talk with someone, choosing a reply. The server tells
+    // the ledger only when that person is here and the member, where the
+    // server has them, stands in reach. The request names the person and the
+    // reply, never a quest or step; the ledger decides whether it counts.
+    bool RequestTalk(uint32 clientId, uint32 personId, uint32 choice, QuaxelLedgerService& ledgerSvc)
+    {
+        int mIdx = FindMemberByClient(clientId)
+        if mIdx < 0 || !Members[mIdx].Active { return false }
+        for person : People {
+            if person.PersonId != personId { continue }
+            if (Members[mIdx].Position - person.Position).Length() > person.TalkRadius { return false }
+            ledgerSvc.OnTalk(Members[mIdx].CharacterId, personId, choice)
+            return true
+        }
+        return false
+    }
+
+    int FindMemberByClient(uint32 clientId)
+    {
+        for i : 0; i < Members.Len; i++ {
+            if Members[i].Active && Members[i].ClientId == clientId { return (int)i }
+        }
+        return -1
+    }
+
+    int FindEnemyByNetId(uint32 enemyNetId)
+    {
+        for i : 0; i < Enemies.Len; i++ {
+            if Enemies[i].NetId == enemyNetId { return (int)i }
+        }
+        return -1
+    }
+
+    // Advances one 60 Hz server tick: wakes/sleeps enemies, runs staggered 15 Hz AI decisions,
+    // moves awake enemies at 60 Hz, records lag-comp history, and steps active projectiles.
+    StepTick(float dt)
+    {
+        ServerTick++
+        LagComp.PruneOlderThan(ServerTick)
+
+        for i : 0; i < Enemies.Len; i++ {
+            if !Enemies[i].Alive { continue }
+
+            // Find nearest active party member to check wake radius.
+            int nearest = -1
+            float nearestDist = 999999.0
+            for m : 0; m < Members.Len; m++ {
+                if !Members[m].Active { continue }
+                float dist = (Members[m].Position - Enemies[i].Position).Length()
+                if dist < nearestDist {
+                    nearestDist = dist
+                    nearest = (int)m
+                }
+            }
+
+            if nearest < 0 || nearestDist > Enemies[i].WakeRadius {
+                Enemies[i].Awake = false
+                Enemies[i].Velocity = vec3(0.0, 0.0, 0.0)
+                continue
+            }
+
+            Enemies[i].Awake = true
+            // Staggered AI decisions (15 Hz by default) so AI cost spreads evenly across ticks.
+            int interval = AiDecisionIntervalTicks > 0 ? AiDecisionIntervalTicks | 1
+            if (int)((ServerTick + (uint32)i) % (uint32)interval) == 0 {
+                Enemies[i].AiDecisionCount++
+                Enemies[i].TargetNetId = Members[nearest].NetId
+                vec3 toTarget = Members[nearest].Position - Enemies[i].Position
+                vec3 planar = vec3(toTarget.X, 0.0, toTarget.Z)
+                float d = planar.Length()
+                Enemies[i].Heading = d > 0.01 ? planar / d | vec3(0.0, 0.0, 0.0)
+            }
+
+            // Movement still steps every tick at 60 Hz.
+            Enemies[i].Velocity = Enemies[i].Heading * Enemies[i].MoveSpeed
+            Enemies[i].Position = Enemies[i].Position + Enemies[i].Velocity * dt
+            Enemies[i].MoveStepCount++
+            LagComp.Record(ServerTick, Enemies[i].NetId, Enemies[i].Position, Enemies[i].HitRadius, true)
+        }
+
+        // Step authoritative projectiles at 60 Hz.
+        for p : (int)Projectiles.Len - 1; p >= 0; p-- {
+            Projectiles[p] = QuaxelProjectileSim.Step(Projectiles[p], dt)
+            if !Projectiles[p].Active { Projectiles -= [p] }
+        }
+    }
+
+    // Collects snapshots ONLY for awake, alive enemies (sleeping enemies send zero snapshots).
+    int CollectAwakeEnemySnapshots(QuaxelEntitySnapshot []& outSnapshots)
+    {
+        while outSnapshots.Len > 0 { outSnapshots-- }
+        for i : 0; i < Enemies.Len; i++ {
+            if !Enemies[i].Alive || !Enemies[i].Awake { continue }
+            QuaxelEntitySnapshot snap
+            snap.NetId = Enemies[i].NetId
+            snap.ArchetypeId = Enemies[i].ArchetypeId
+            snap.Position = Enemies[i].Position
+            snap.Velocity = Enemies[i].Velocity
+            snap.Yaw = QuaxelPlayerCommand.QuantizeYaw(Math.Atan2(Enemies[i].Heading.X, Enemies[i].Heading.Z))
+            outSnapshots += snap
+        }
+        return (int)outSnapshots.Len
+    }
+
+    // Validates a player's melee/ranged attack against lag-compensated enemy positions
+    // (capped at 200 ms / 12 ticks). A kill is told to the ledger for every
+    // member present; the ledger's quest rules decide what it counts for.
+    bool ValidatePlayerAttack(uint32 attackerClientId, vec3 aimOrigin, vec3 aimDir, float maxRange, int baseDamage, int playerInterpDelayTicks, uint8 actionSeq, QuaxelLedgerService& ledgerSvc, QuaxelHitConfirmEvent& outConfirm)
+    {
+        outConfirm.Hit = false
+        outConfirm.Killed = false
+        int mIdx = FindMemberByClient(attackerClientId)
+        if mIdx < 0 || maxRange <= 0.0 || baseDamage <= 0 { return false }
+
+        float dirLen = aimDir.Length()
+        vec3 dir = dirLen > 0.0001 ? aimDir / dirLen | vec3(0.0, 0.0, 1.0)
+        int hitEnemy = -1
+        float bestProj = maxRange + 1.0
+
+        for i : 0; i < Enemies.Len; i++ {
+            if !Enemies[i].Alive { continue }
+            vec3 evalPos = Enemies[i].Position
+            float evalRadius = Enemies[i].HitRadius
+            uint32 evalTick = ServerTick
+            if playerInterpDelayTicks > 0 {
+                vec3 rewoundPos = vec3(0.0, 0.0, 0.0)
+                float rewoundRadius = 0.0
+                if LagComp.QueryAtRewind(Enemies[i].NetId, ServerTick, playerInterpDelayTicks, rewoundPos, rewoundRadius, evalTick) {
+                    evalPos = rewoundPos
+                    evalRadius = rewoundRadius
+                }
+            }
+
+            // Closest point on attack segment [aimOrigin, aimOrigin + dir * maxRange] to enemy center.
+            vec3 toEnemy = evalPos - aimOrigin
+            float along = Math.Clamp(toEnemy.Dot(dir), 0.0, maxRange)
+            vec3 closest = aimOrigin + dir * along
+            float missDist = (evalPos - closest).Length()
+            if missDist <= evalRadius && along < bestProj {
+                bestProj = along
+                hitEnemy = (int)i
+            }
+        }
+
+        if hitEnemy < 0 { return false }
+
+        bool crit = QuaxelCombatHash.RollChance(ServerTick, Members[mIdx].NetId, actionSeq, 0.25)
+        int dealt = crit ? baseDamage * 2 | baseDamage
+        Enemies[hitEnemy].Health -= dealt
+        bool killed = Enemies[hitEnemy].Health <= 0
+        if killed {
+            Enemies[hitEnemy].Health = 0
+            Enemies[hitEnemy].Alive = false
+            Enemies[hitEnemy].Awake = false
+            // The server decided this kill. The ledger rolls its loot onto the
+            // instance's ground (offline areas never come here)...
+            if OwnerCharacterId != (uint64)0 {
+                KillsRecorded++
+                uint64 lootTx = (uint64)0
+                QuaxelItemId lootItem
+                double now = StartSeconds + (double)ServerTick * Quaxel.FixedDeltaSeconds()
+                uint64 requestId = (InstanceId << (uint64)20) + KillsRecorded
+                ledgerSvc.RecordKill(OwnerCharacterId, InstanceId, Enemies[hitEnemy].MonsterId, ServerTick, requestId, now, lootTx, lootItem)
+            }
+            // ...and every member present is told, for the ledger's quest
+            // rules (and prerequisites) to do the rest.
+            for m : 0; m < Members.Len; m++ {
+                if !Members[m].Active { continue }
+                ledgerSvc.OnKill(Members[m].CharacterId, (uint32)Enemies[hitEnemy].ArchetypeId, AreaId)
+            }
+        }
+
+        outConfirm.Hit = true
+        outConfirm.AttackerNetId = Members[mIdx].NetId
+        outConfirm.TargetNetId = Enemies[hitEnemy].NetId
+        outConfirm.Tick = ServerTick
+        outConfirm.Damage = dealt
+        outConfirm.Killed = killed
+        outConfirm.Critical = crit
+        return true
+    }
+
+    // Resolves an enemy hit on a player: applies damage and schedules knockback/slow for
+    // StartTick = ServerTick + playerCommandLead + margin (Multiplayer.md sections 9 & 11)
+    // so the client receives it before predicting StartTick and never rubber-bands.
+    bool ScheduleEnemyHitOnPlayer(uint32 targetClientId, int damage, vec3 knockbackDir, float knockbackSpeed, float slowPercent, int slowDurationTicks, QuaxelScheduledEffect& outKnockback, QuaxelScheduledEffect& outSlow)
+    {
+        outKnockback.Kind = QuaxelScheduledEffectKind.None
+        outSlow.Kind = QuaxelScheduledEffectKind.None
+        int mIdx = FindMemberByClient(targetClientId)
+        if mIdx < 0 { return false }
+
+        if damage > 0 {
+            Members[mIdx].Health -= damage
+            if Members[mIdx].Health < 0 { Members[mIdx].Health = 0 }
+        }
+
+        uint32 startTick = ServerTick + (uint32)(Members[mIdx].CommandLeadTicks + ScheduledEffectMarginTicks)
+        if knockbackSpeed > 0.0 && knockbackDir.Length() > 0.0001 {
+            outKnockback.Kind = QuaxelScheduledEffectKind.Knockback
+            outKnockback.TargetNetId = Members[mIdx].NetId
+            outKnockback.StartTick = startTick
+            outKnockback.EndTick = startTick + (uint32)1
+            outKnockback.Amount = knockbackSpeed
+            outKnockback.Vector = knockbackDir / knockbackDir.Length()
+        }
+        if slowPercent > 0.0 && slowDurationTicks > 0 {
+            outSlow.Kind = QuaxelScheduledEffectKind.Slow
+            outSlow.TargetNetId = Members[mIdx].NetId
+            outSlow.StartTick = startTick
+            outSlow.EndTick = startTick + (uint32)slowDurationTicks
+            outSlow.Amount = slowPercent
+        }
+        return true
+    }
+
+    // Spawns an authoritative projectile on the server and returns its broadcast spawn event.
+    QuaxelProjectileSpawnEvent SpawnServerProjectile(uint32 ownerNetId, uint32 spawnTick, uint8 actionSeq, bool isEnemy, vec3 origin, vec3 dir, float speed, float radius, float maxRange, int damage)
+    {
+        QuaxelProjectileSpawnEvent ev
+        ev.ProjectileNetId = NextNetId
+        NextNetId++
+        ev.OwnerNetId = ownerNetId
+        ev.SpawnTick = spawnTick
+        ev.ActionSeq = actionSeq
+        ev.IsEnemyProjectile = isEnemy
+        ev.Origin = origin
+        ev.Direction = dir
+        ev.Speed = speed
+        ev.Radius = radius
+        ev.MaxRange = maxRange
+        ev.Damage = damage
+        Projectiles += QuaxelProjectileSim.FromSpawn(ev)
+        return ev
+    }
+}

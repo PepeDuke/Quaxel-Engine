@@ -1,0 +1,132 @@
+// Phase 10 server tests: standable server-only bodies, 10/30-tick ownership
+// hysteresis, speed/teleport/terrain validation + strike escalation to server
+// fallback, unanimous witness flagging and server-decided impact outcomes.
+
+QuaxelGameplayBodyServerTests
+{
+}
+T{
+    StandableBodyStaysServerOwnedAndHysteresisPreventsFlipFlop()
+    {
+        QuaxelServerGameplayBodies srv
+
+        // Multi-player standable bridge is always server-owned.
+        QuaxelBodyNetState bridge
+        bridge.Position = vec3(0.0, 2.0, 0.0)
+        bridge.Sleeping = true
+        T.IsTrue(srv.RegisterBody((uint32)1, bridge, true))
+        QuaxelBodyOwnerChange ch
+        T.IsFalse(srv.UpdateOwnership((uint32)1, (uint32)1, (uint32)10, false, ch))
+        T.AreEqual(srv.Bodies[0].OwnerKind, QuaxelBodyOwnerKind.Server)
+
+        // Pushable crate assigns to Client 10 immediately on first contact.
+        QuaxelBodyNetState crate
+        crate.Position = vec3(5.0, 0.5, 0.0)
+        crate.Sleeping = true
+        T.IsTrue(srv.RegisterBody((uint32)2, crate, false))
+        T.IsTrue(srv.UpdateOwnership((uint32)2, (uint32)1, (uint32)10, false, ch))
+        T.AreEqual(ch.OwnerClientId, (uint32)10)
+
+        // Client 20 contests the crate while Client 10 still touches it:
+        // must NOT flip for 9 ticks, then transfers cleanly on tick 10.
+        for t : 2; t <= 10; t++ {
+            T.IsFalse(srv.UpdateOwnership((uint32)2, (uint32)t, (uint32)20, true, ch))
+        }
+        T.IsTrue(srv.UpdateOwnership((uint32)2, (uint32)11, (uint32)20, true, ch))
+        T.AreEqual(ch.OwnerClientId, (uint32)20)
+    }
+
+    ImpossibleOwnerUpdatesRejectedWithStrikesAndServerFallback()
+    {
+        QuaxelServerGameplayBodies srv
+        QuaxelBodyNetState crate
+        crate.NetId = (uint32)5
+        crate.Tick = (uint32)10
+        crate.Position = vec3(0.0, 0.5, 0.0)
+        crate.LinearVelocity = vec3(1.0, 0.0, 0.0)
+        crate.Sleeping = false
+        T.IsTrue(srv.RegisterBody((uint32)5, crate, false))
+
+        QuaxelBodyOwnerChange ch
+        T.IsTrue(srv.UpdateOwnership((uint32)5, (uint32)10, (uint32)1, false, ch))
+
+        bool corr = false
+        bool fb = false
+        QuaxelBodyNetState lastValid
+
+        // Strike 1: impossible linear speed (50 m/s > 28 m/s cap).
+        QuaxelBodyNetState speedHack = crate
+        speedHack.Tick = (uint32)11
+        speedHack.LinearVelocity = vec3(50.0, 0.0, 0.0)
+        T.IsFalse(srv.SubmitOwnerUpdate((uint32)1, speedHack, false, 0.0, true, corr, lastValid, fb))
+        T.IsTrue(corr)
+        T.IsFalse(fb)
+        T.AreEqual(srv.StrikesFor((uint32)1), 1)
+
+        // Strike 2: impossible teleport (+10 m in 1 tick).
+        QuaxelBodyNetState tpHack = crate
+        tpHack.Tick = (uint32)12
+        tpHack.Position = vec3(10.0, 0.5, 0.0)
+        T.IsFalse(srv.SubmitOwnerUpdate((uint32)1, tpHack, false, 0.0, true, corr, lastValid, fb))
+        T.IsTrue(corr)
+        T.IsFalse(fb)
+        T.AreEqual(srv.StrikesFor((uint32)1), 2)
+
+        // Strike 3: inside solid terrain -> rejects, flags client, and falls back to Server ownership.
+        QuaxelBodyNetState wallHack = crate
+        wallHack.Tick = (uint32)13
+        wallHack.Position = vec3(0.02, 0.5, 0.0)
+        T.IsFalse(srv.SubmitOwnerUpdate((uint32)1, wallHack, true, 0.0, true, corr, lastValid, fb))
+        T.IsTrue(corr)
+        T.IsTrue(fb)
+        T.IsTrue(srv.IsClientFlagged((uint32)1))
+        T.AreEqual(srv.Bodies[0].OwnerKind, QuaxelBodyOwnerKind.Server)
+        T.AreEqual(srv.Bodies[0].ValidatedState.Position.X, 0.0)
+    }
+
+    UnanimousWitnessDisagreementFlagsOwnerWithoutMovingBody()
+    {
+        QuaxelServerGameplayBodies srv
+        QuaxelBodyNetState boulder
+        boulder.NetId = (uint32)9
+        boulder.Tick = (uint32)60
+        boulder.Position = vec3(3.0, 0.5, 0.0)
+        boulder.LinearVelocity = vec3(8.0, 0.0, 0.0)
+        boulder.Sleeping = false
+        T.IsTrue(srv.RegisterBody((uint32)9, boulder, false))
+
+        QuaxelBodyOwnerChange ch
+        T.IsTrue(srv.UpdateOwnership((uint32)9, (uint32)60, (uint32)1, false, ch))
+
+        // Server-decided outcome checks ValidatedState directly (never client claim).
+        T.IsTrue(srv.CheckOutcomeImpact((uint32)9, vec3(3.4, 0.5, 0.0), 1.0, 5.0))
+        T.IsFalse(srv.CheckOutcomeImpact((uint32)9, vec3(9.0, 0.5, 0.0), 1.0, 5.0))
+
+        // Two non-owner witnesses report a different 10 cm cell hash across 2 rounds -> flags owner.
+        uint64 honestHash = QuaxelBodyNetCodec.ComputeWitnessHash(vec3(0.0, 0.5, 0.0))
+        QuaxelBodyWitnessReport w2
+        w2.WitnessClientId = (uint32)2
+        w2.NetId = (uint32)9
+        w2.PositionHash10Cm = honestHash
+        QuaxelBodyWitnessReport w3 = w2
+        w3.WitnessClientId = (uint32)3
+
+        bool flagged = false
+        w2.Tick = (uint32)60
+        w3.Tick = (uint32)60
+        T.IsTrue(srv.SubmitWitness(w2, flagged))
+        T.IsFalse(flagged)
+        T.IsTrue(srv.SubmitWitness(w3, flagged))
+        T.IsFalse(flagged)
+
+        w2.Tick = (uint32)120
+        w3.Tick = (uint32)120
+        T.IsTrue(srv.SubmitWitness(w2, flagged))
+        T.IsFalse(flagged)
+        T.IsTrue(srv.SubmitWitness(w3, flagged))
+        T.IsTrue(flagged)
+        T.IsTrue(srv.IsClientFlagged((uint32)1))
+        // Witnesses never alter ValidatedState.
+        T.AreEqual(srv.Bodies[0].ValidatedState.Position.X, 3.0)
+    }
+}

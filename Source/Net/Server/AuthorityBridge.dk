@@ -1,0 +1,69 @@
+// Server-only authority bridge: queues idempotent requests destined for the
+// ledger service (Multiplayer.md section 13).
+
+QuaxelLedgerOutboxItem
+{
+    QuaxelAuthorityRequestKind Kind = QuaxelAuthorityRequestKind.None
+    uint64 RequestId
+    uint64 InstanceId
+    uint32 CharacterId
+    uint32 TargetId
+    uint32 Tick
+    int Value
+}
+
+// Server authority stub implementing QuaxelAuthority. Records outbound ledger
+// requests with client/server-generated RequestIds for idempotent delivery.
+QuaxelServerAuthority : QuaxelAuthority
+{
+    -QuaxelLedgerOutboxItem [] Outbox
+    -uint64 NextRequestId = 1
+
+    bool IsOnline() { return true }
+
+    int PendingCount() { return (int)Outbox.Len }
+
+    ClearOutbox()
+    {
+        while Outbox.Len > 0 { Outbox-- }
+    }
+
+    uint64 AllocateRequestId()
+    {
+        uint64 id = NextRequestId
+        NextRequestId = NextRequestId + (uint64)1
+        return id
+    }
+
+    bool ReportKill(uint64 instanceId, uint32 monsterId, uint32 tick, uint64 requestId)
+    {
+        if instanceId == (uint64)0 || monsterId == (uint32)0 { return false }
+        QuaxelLedgerOutboxItem item
+        item.Kind = QuaxelAuthorityRequestKind.ReportKill
+        item.RequestId = requestId == (uint64)0 ? AllocateRequestId() | requestId
+        item.InstanceId = instanceId
+        item.TargetId = monsterId
+        item.Tick = tick
+        Outbox += item
+        return true
+    }
+
+    // Online, nobody reports a quest step: the ledger moves quests itself from
+    // the talks and kills the server witnessed (OnTalk, OnKill). Refused.
+    bool QuestStepCompleted(uint32 characterId, uint32 questId, int step, uint64 requestId)
+    {
+        return false
+    }
+}
+T{
+    ServerAuthorityQueuesLedgerRequests()
+    {
+        QuaxelServerAuthority authority
+        T.IsTrue(authority.IsOnline())
+        T.IsTrue(authority.ReportKill((uint64)50, (uint32)9, (uint32)120, (uint64)0))
+        T.IsFalse(authority.QuestStepCompleted((uint32)4, (uint32)2, 1, (uint64)0))
+        T.AreEqual(authority.PendingCount(), 1)
+        authority.ClearOutbox()
+        T.AreEqual(authority.PendingCount(), 0)
+    }
+}

@@ -1,0 +1,155 @@
+// Phase 8 server co-op tests: budgeted enemy sleep + staggered AI decisions,
+// lag compensation with hard 200 ms rewind cap, and prerequisite-gated co-op quest credit.
+
+QuaxelCoopServerTests
+{
+}
+T{
+    BudgetedEnemiesSleepOutsideWakeRadiusAndStaggerDecisions()
+    {
+        QuaxelCoopInstanceServer coop
+        coop.Reset((uint64)1, (uint32)2)
+        coop.AddMember((uint32)1, (uint64)101, vec3(0.0, 0.0, 0.0), 6)
+
+        uint32 nearEnemy = coop.SpawnEnemy((uint16)10, vec3(10.0, 0.0, 0.0), 3.0, 0.6, 50)
+        uint32 farEnemy = coop.SpawnEnemy((uint16)10, vec3(80.0, 0.0, 0.0), 3.0, 0.6, 50)
+
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        for t : 0; t < 40; t++ { coop.StepTick(dt) }
+
+        int nearIdx = coop.FindEnemyByNetId(nearEnemy)
+        int farIdx = coop.FindEnemyByNetId(farEnemy)
+        T.IsTrue(coop.Enemies[nearIdx].Awake)
+        T.AreEqual(coop.Enemies[nearIdx].MoveStepCount, 40)
+        T.AreEqual(coop.Enemies[nearIdx].AiDecisionCount, 10)
+
+        // Distant enemy stays fully asleep: zero AI, zero movement, zero snapshots.
+        T.IsFalse(coop.Enemies[farIdx].Awake)
+        T.AreEqual(coop.Enemies[farIdx].MoveStepCount, 0)
+        T.AreEqual(coop.Enemies[farIdx].AiDecisionCount, 0)
+
+        QuaxelEntitySnapshot [] awakeSnaps
+        T.AreEqual(coop.CollectAwakeEnemySnapshots(awakeSnaps), 1)
+        T.AreEqual(awakeSnaps[0].NetId, nearEnemy)
+    }
+
+    LagCompensationRewindsUpTo200MsAndClampsHighPing()
+    {
+        QuaxelLedgerService ledger
+        QuaxelCoopInstanceServer coop
+        coop.Reset((uint64)2, (uint32)2)
+        // Place player at origin; enemy starts at (0, 0, 5) and moves steadily along +X.
+        coop.AddMember((uint32)1, (uint64)101, vec3(0.0, 0.0, 0.0), 6)
+        uint32 runner = coop.SpawnEnemy((uint16)10, vec3(0.0, 0.0, 5.0), 6.0, 0.4, 100)
+        int eIdx = coop.FindEnemyByNetId(runner)
+        // Lock heading along +X (disable AI retargeting by using a large decision interval).
+        coop.AiDecisionIntervalTicks = 1000
+        coop.Enemies[eIdx].Heading = vec3(1.0, 0.0, 0.0)
+
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        // 30 ticks at 6 m/s -> 0.1 m/tick, ending at X = 3.0 m on tick 30.
+        for t : 0; t < 30; t++ { coop.StepTick(dt) }
+        T.IsTrue(Math.Abs(coop.Enemies[eIdx].Position.X - 3.0) < 0.01)
+
+        // Aim at where the enemy was 9 ticks ago (150 ms -> X = 2.1, Z = 5.0): within 200 ms cap -> HIT!
+        QuaxelHitConfirmEvent hit150
+        T.IsTrue(coop.ValidatePlayerAttack((uint32)1, vec3(2.1, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 10.0, 20, 9, (uint8)1, ledger, hit150))
+        T.IsTrue(hit150.Hit)
+        T.AreEqual(hit150.TargetNetId, runner)
+
+        // Aim at where the enemy was 25 ticks ago (416 ms -> X = 0.5, Z = 5.0) requesting 25 ticks rewind:
+        // server clamps rewind to 12 ticks (200 ms -> X = 1.8), so the stale 416 ms shot MUST MISS.
+        QuaxelHitConfirmEvent miss416
+        T.IsFalse(coop.ValidatePlayerAttack((uint32)1, vec3(0.5, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 10.0, 20, 25, (uint8)2, ledger, miss416))
+        T.IsFalse(miss416.Hit)
+    }
+
+    CoopBossKillAwardsQuestCreditOnlyToEligibleMembers()
+    {
+        QuaxelLedgerService ledger
+        uint64 act2Char = (uint64)601
+        uint64 act1Helper = (uint64)602
+        // act2Char completed Act 1 (quest 10); act1Helper has not.
+        T.IsTrue(ledger.DefineQuest((uint32)10, (uint32)0))
+        T.IsTrue(ledger.AddNextQuestStep((uint32)10, QuaxelQuestTrigger.Talk, (uint32)1, 1) >= 0)
+        T.AreEqual(ledger.OnTalk(act2Char, (uint32)1, (uint32)0), 1)
+        // Quest 20 opens after 10: kill one of kind 99.
+        T.IsTrue(ledger.DefineQuest((uint32)20, (uint32)10))
+        T.IsTrue(ledger.AddNextQuestStep((uint32)20, QuaxelQuestTrigger.Kill, (uint32)99, 1) >= 0)
+
+        QuaxelCoopInstanceServer coop
+        coop.Reset((uint64)3, (uint32)2)
+        coop.AddMember((uint32)1, act2Char, vec3(0.0, 0.0, 0.0), 6)
+        coop.AddMember((uint32)2, act1Helper, vec3(1.0, 0.0, 0.0), 6)
+
+        uint32 boss = coop.SpawnEnemy((uint16)99, vec3(0.0, 0.0, 3.0), 0.0, 1.0, 20)
+        coop.StepTick((float)Quaxel.FixedDeltaSeconds())
+
+        // Even if the Act 1 helper lands the killing blow, only Act 2-eligible members get quest credit.
+        QuaxelHitConfirmEvent kill
+        T.IsTrue(coop.ValidatePlayerAttack((uint32)2, vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 3.0), 10.0, 25, 0, (uint8)1, ledger, kill))
+        T.IsTrue(kill.Hit)
+        T.IsTrue(kill.Killed)
+        T.IsTrue(ledger.HasCompletedQuest(act2Char, (uint32)20))
+        T.IsFalse(ledger.HasCompletedQuest(act1Helper, (uint32)20))
+    }
+
+    // An online solo area runs on the server like a co-op one with one member:
+    // its kills roll loot on the ledger and count for quests.
+    SoloAreaRunsOnTheServer()
+    {
+        QuaxelLedgerService ledger
+        uint64 hero = (uint64)621
+        T.IsTrue(ledger.DefineArea((uint32)3, 2, 0.0, (uint32)0))
+        T.IsTrue(ledger.DefineArea((uint32)4, 2, 0.0, (uint32)60))
+        T.IsTrue(ledger.DefineQuest((uint32)60, (uint32)0))
+        T.IsTrue(ledger.AddNextQuestStep((uint32)60, QuaxelQuestTrigger.Kill, (uint32)42, 2) >= 0)
+        QuaxelCoopInstanceServer solo
+        // Locked until quest 60 is done.
+        T.IsFalse(solo.Open(ledger, hero, (uint32)4, 100.0))
+        T.IsTrue(solo.Open(ledger, hero, (uint32)3, 100.0))
+        T.AreEqual(solo.OwnerCharacterId, hero)
+        solo.AddMember((uint32)1, hero, vec3(0.0, 0.0, 0.0), 6)
+        solo.SpawnEnemy((uint16)42, vec3(0.0, 0.0, 3.0), 0.0, 1.0, 20)
+        solo.SpawnEnemy((uint16)42, vec3(0.0, 0.0, 3.0), 0.0, 1.0, 20)
+        solo.StepTick((float)Quaxel.FixedDeltaSeconds())
+        QuaxelHitConfirmEvent hit
+        T.IsTrue(solo.ValidatePlayerAttack((uint32)1, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 10.0, 25, 0, (uint8)1, ledger, hit))
+        T.IsTrue(hit.Killed)
+        T.IsTrue(solo.ValidatePlayerAttack((uint32)1, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 10.0, 25, 0, (uint8)2, ledger, hit))
+        T.IsTrue(hit.Killed)
+        int at = ledger.FindInstanceIndex(solo.InstanceId)
+        T.IsTrue(at >= 0)
+        T.AreEqual(ledger.Instances[at].KillsReported, 2)
+        T.AreEqual(ledger.Ledger.Items.Len, (long)2)
+        T.IsTrue(ledger.HasCompletedQuest(hero, (uint32)60))
+        // Now area 4 opens.
+        QuaxelCoopInstanceServer next
+        T.IsTrue(next.Open(ledger, hero, (uint32)4, 200.0))
+    }
+
+    // Talking goes through the server: only a member it has in reach of the
+    // person counts.
+    CoopTalkCountsOnlyInReach()
+    {
+        QuaxelLedgerService ledger
+        uint64 hero = (uint64)611
+        T.IsTrue(ledger.DefineQuest((uint32)50, (uint32)0))
+        T.IsTrue(ledger.AddNextQuestStep((uint32)50, QuaxelQuestTrigger.Talk, (uint32)7, 1) >= 0)
+        QuaxelCoopInstanceServer coop
+        coop.Reset((uint64)4, (uint32)2)
+        coop.AddMember((uint32)1, hero, vec3(0.0, 0.0, 0.0), 6)
+        coop.AddPerson((uint32)7, vec3(20.0, 0.0, 0.0), 3.0)
+        T.IsFalse(coop.RequestTalk((uint32)1, (uint32)7, (uint32)0, ledger))
+        T.IsFalse(coop.RequestTalk((uint32)1, (uint32)8, (uint32)0, ledger))
+        T.IsFalse(coop.RequestTalk((uint32)2, (uint32)7, (uint32)0, ledger))
+        T.IsFalse(ledger.HasCompletedQuest(hero, (uint32)50))
+        T.IsTrue(coop.UpdateMemberPose((uint32)1, vec3(18.5, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 6))
+        T.IsTrue(coop.RequestTalk((uint32)1, (uint32)7, (uint32)0, ledger))
+        T.IsTrue(ledger.HasCompletedQuest(hero, (uint32)50))
+        QuaxelQuestUpdate update
+        T.IsTrue(ledger.PopQuestUpdate(update))
+        T.AreEqual(update.CharacterId, hero)
+        T.IsTrue(update.Completed)
+    }
+}

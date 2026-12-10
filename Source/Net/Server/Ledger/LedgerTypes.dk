@@ -1,0 +1,197 @@
+// Server-only ledger data model: 128-bit item IDs, provenance, balances,
+// append-only journal entries, transactions, escrow trades and audit reports
+// (Multiplayer.md section 13). Never compiled into client builds.
+
+// 128-bit ledger-issued item identifier, never reused.
+QuaxelItemId
+{
+    uint64 Hi
+    uint64 Lo
+
+    bool IsZero() { return Hi == (uint64)0 && Lo == (uint64)0 }
+
+    bool Equals(QuaxelItemId other) { return Hi == other.Hi && Lo == other.Lo }
+}
+
+QuaxelItemOwnerKind : uint8
+#@{
+    Void,
+    Character,
+    AccountStash,
+    Escrow,
+    Ground
+}
+
+QuaxelItemStatus : uint8
+#@{
+    Live,
+    Consumed,
+    Destroyed,
+    Quarantined
+}
+
+QuaxelTxKind : uint8
+#@{
+    None,
+    LootDrop,
+    Pickup,
+    MoveItem,
+    DestroyItem,
+    InstanceCleanup,
+    TradeLock,
+    TradeCommit,
+    TradeCancel,
+    BalanceCredit,
+    BalanceDebit,
+    QuestReward,
+    Revert,
+    GmCompensation
+}
+
+QuaxelTxState : uint8
+#@{
+    Pending,
+    Committed,
+    Reverted
+}
+
+QuaxelJournalEntryKind : uint8
+#@{
+    ItemCreated,
+    ItemMoved,
+    ItemDestroyed,
+    ItemQuarantined,
+    BalanceChanged
+}
+
+// Authoritative item row (current cache of the append-only journal).
+QuaxelLedgerItem
+{
+    QuaxelItemId Id
+    uint32 TemplateId
+    uint64 RollSeed
+    uint64 CreatedByTxId
+    // Provenance: where this item entered the economy.
+    uint32 SourceAreaId
+    uint64 SourceInstanceId
+    QuaxelItemOwnerKind OwnerKind = QuaxelItemOwnerKind.Void
+    uint64 OwnerId
+    int LocationSlot
+    uint64 Version
+    QuaxelItemStatus Status = QuaxelItemStatus.Live
+}
+
+// Authoritative currency balance row. Amount is never allowed below zero;
+// shortfalls from a cheater cascade unwind are recorded in Debt.
+QuaxelLedgerBalance
+{
+    uint64 OwnerId
+    uint32 CurrencyId
+    long Amount
+    long Debt
+    uint64 Version
+}
+
+// Immutable append-only journal record. Never edited or deleted.
+QuaxelJournalEntry
+{
+    uint64 TxId
+    QuaxelJournalEntryKind Kind = QuaxelJournalEntryKind.ItemCreated
+    QuaxelItemId ItemId
+    uint32 TemplateId
+    uint64 RollSeed
+    uint32 SourceAreaId
+    uint64 SourceInstanceId
+    QuaxelItemOwnerKind FromOwnerKind = QuaxelItemOwnerKind.Void
+    uint64 FromOwnerId
+    int FromSlot
+    QuaxelItemOwnerKind ToOwnerKind = QuaxelItemOwnerKind.Void
+    uint64 ToOwnerId
+    int ToSlot
+    uint64 PrevVersion
+    uint64 NextVersion
+    // Balance fields (used when Kind == BalanceChanged).
+    uint64 BalanceOwnerId
+    uint32 CurrencyId
+    // Positive = credit, negative = debit.
+    long BalanceDelta
+    // Positive = new debt recorded, negative = debt paid off from income.
+    long DebtDelta
+    // True when currency enters or leaves the economy (loot/vendor/GM), false for peer transfers.
+    bool EconomyMintOrSink
+}
+
+// Transaction header linking actor, idempotency RequestId and journal slice.
+QuaxelLedgerTx
+{
+    uint64 TxId
+    QuaxelTxKind Kind = QuaxelTxKind.None
+    uint64 ActorId
+    uint64 RequestId
+    double CreatedSeconds
+    QuaxelTxState State = QuaxelTxState.Committed
+    uint64 RevertsTxId
+    uint64 RevertedByTxId
+    int EntryStart
+    int EntryCount
+    // Cached item created by this transaction (if any) for idempotent retry responses.
+    QuaxelItemId ResultItemId
+    uint64 ResultTradeId
+}
+
+// Two-step trade escrow record (Multiplayer.md section 13 "Trades: escrow in two steps").
+QuaxelLedgerEscrow
+{
+    uint64 TradeId
+    uint64 PartyA
+    uint64 PartyB
+    QuaxelItemId ItemA
+    bool HasItemA
+    int OrigSlotA
+    long GoldA
+    QuaxelItemId ItemB
+    bool HasItemB
+    int OrigSlotB
+    long GoldB
+    uint32 CurrencyId
+    uint64 LockTxId
+    uint64 CloseTxId
+    double CreatedSeconds
+    double TimeoutSeconds = 60.0
+    bool ConfirmedA
+    bool ConfirmedB
+    bool Closed
+    bool Committed
+}
+
+// Dry-run preview of a cascade unwind before a GM approves and commits it.
+QuaxelUnwindPreview
+{
+    uint64 RootBadTxId
+    int AffectedTxCount
+    int TaintedItemCount
+    int RefundCount
+    long TotalGoldClawback
+    long TotalInnocentRefunds
+    uint64 [] AffectedTxIds
+    QuaxelItemId [] TaintedItems
+    uint64 [] InnocentBuyerIds
+    long [] InnocentRefundAmounts
+}
+
+// Output of RunInvariantAudit verifying journal vs cache and economy conservation.
+QuaxelLedgerAuditReport
+{
+    int JournalMismatchCount
+    int NegativeBalanceCount
+    int StaleEscrowCount
+    int StaleGroundItemCount
+    long EconomyNetMinted
+    long EconomyCurrentTotal
+    bool CurrencyConserved
+
+    bool IsClean()
+    {
+        return JournalMismatchCount == 0 && NegativeBalanceCount == 0 && StaleEscrowCount == 0 && StaleGroundItemCount == 0 && CurrencyConserved
+    }
+}

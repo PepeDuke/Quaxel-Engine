@@ -30,6 +30,11 @@ QuaxelBrowser
     extern "C" double Now() = "emscripten_get_now"
     extern "C" int Icon(string path) = "qx_icon"
     extern "C" int Audio(int action, void* samples) = "qx_audio"
+    extern "C" int ReadClipboardInto(void* out, int max) = "qx_read_clipboard"
+    extern "C" int WriteClipboardText(string text) = "qx_write_clipboard"
+    extern "C" int TakeText() = "qx_take_text"
+    extern "C" ClearText() = "qx_clear_text"
+    extern "C" PushText(int code) = "qx_push_text"
 }
 
 QuaxelPlatformBackend
@@ -70,6 +75,18 @@ QuaxelPlatformBackend
         height = QuaxelBrowser.Input(262)
         return Opened
     }
+    string ReadClipboard(int max)
+    {
+        uint16 [1024] units
+        int n = QuaxelBrowser.ReadClipboardInto(&units[0], Math.Clamp(max, 0, 1024))
+        string text = ""
+        for i : 0; i < n; i++ { text = text + (string)char((int)units[i]) }
+        return text
+    }
+    bool WriteClipboard(string text) { return QuaxelBrowser.WriteClipboardText(text) != 0 }
+    int TakeTextEvent() { return QuaxelBrowser.TakeText() }
+    ClearTextEvents() { QuaxelBrowser.ClearText() }
+    PushTextEvent(int code) { QuaxelBrowser.PushText(code) }
     bool GetClockFrequency(long& frequency) { frequency = 1000000
         return true }
     bool ReadClock(long& ticks) { ticks = (long)(QuaxelBrowser.Now() * 1000.0)

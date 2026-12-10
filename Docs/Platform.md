@@ -8,7 +8,7 @@ runtime plugin loader.
 ```text
 Hellfeather -> quaxel_engine -> quaxel_core
                              -> quaxel_platform -> quaxel_platform_backend
-                                                   Windows OR Headless (Linux: future)
+                                                   Windows OR Headless (Windows or Linux)
 ```
 
 ## Ownership and dependencies
@@ -140,16 +140,39 @@ encoding conversion and read-only native borrowing. `cstring` remains a separate
 immutable, null-terminated UTF-8 literal-pointer interop type. Native string
 returns and writable buffers still need ownership and validation support.
 
-## Adding Linux
+## Linux
 
-Add `Source/Platform/Linux/` and `Quaxel.Linux.dkp`. Reference `Quaxel.dkp`, compile
-the same shared API source, and provide the same backend module/functions. Keep
-Linux-native library names and event translation inside that backend. A Linux
-implementation can select Wayland or X11 internally without changing game code.
-A renderer-specific surface adapter may also live alongside it.
+The headless build runs on Linux; the dedicated server builds from it
+(Docs/Multiplayer.md section 20). Build it there with Duck's `./duck`, or from
+Windows with `duck build --target linux` and a Linux sysroot (see Duck's
+BuildTool/README.md, "Building for Linux"). `Quaxel.Headless.dkp`,
+`Quaxel.Server.dkp` and the test projects are the same files on both systems.
 
-Linux is not implemented or validated yet. Selecting a backend is not
-cross-compilation: Duck/Clang and native libraries must support the target.
+The few calls core and the engine make into the system live in
+`Source/Platform/Native/<system>/`, and `{system}` in a source pattern picks
+the build's own (`Windows` or `Linux`):
+
+| File | Windows | Linux |
+| --- | --- | --- |
+| `Process.dk` (`QuaxelProcessNative`, in core) | `_wsystem` through cmd.exe, `GetModuleFileNameW`, cmd.exe quoting | `system` through /bin/sh with its exit status decoded, `readlink /proc/self/exe`, sh single quoting |
+| `Thread.dk` (`QuaxelThreadNative`, in the engine) | `SetThreadPriority(THREAD_PRIORITY_HIGHEST)` | `setpriority` to nice -5 for the thread, which needs `CAP_SYS_NICE` or an `RLIMIT_NICE` allowance and otherwise leaves it at normal priority |
+
+The audio thread itself (`Native/AudioThread.dk`) is the same everywhere: it
+sleeps with Duck's `Sleep`. The web has its own `Process.dk` and audio thread.
+
+The headless backend has no platform clock on any system, so headless runs
+behave the same on Windows and Linux; network time comes from
+`QuaxelNet.NowTicks()`, which is `CLOCK_MONOTONIC` on Linux.
+`Tests/Determinism.dk` holds destruction and physics hashes recorded on
+Windows that every system must reproduce, and `.github/workflows/linux.yml`
+runs the headless, server, loopback and mock tests on x86-64 and AArch64
+Linux.
+
+A windowed Linux backend is not written yet. It would add
+`Source/Platform/Linux/` and a `Quaxel.Linux.dkp` that references `Quaxel.dkp`,
+compiles the same shared API source, and provides the same backend
+module/functions, keeping Wayland or X11, library names and event translation
+inside that backend.
 
 ## Verification
 
@@ -163,8 +186,9 @@ The mock project supplies controlled clock readings and failure results.
 ../Duck/duck.cmd test Tests/Mock.dkp
 ```
 
-Run the Windows manifest on Windows. Add `--profile release` to any command
-to test the optimized build.
+Run the Windows manifest on Windows. On Linux, run the same commands with
+`../Duck/duck`, plus `Quaxel.Server.dkp` and `Tests/NetLoopback.dkp`. Add
+`--profile release` to any command to test the optimized build.
 
 For Windows tests, run `./configure-vulkan.ps1` once after installing the
 x64 Vulkan SDK. Set `$env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'`

@@ -1,0 +1,257 @@
+// Reliable unordered fragmentation for large payloads (e.g. gzipped chunk deltas)
+// that exceed the 1200-byte UDP MTU (Multiplayer.md section 16).
+
+QuaxelFragmentConstants
+#{
+    // Safe per-fragment payload under 1200-byte MTU (leaves room for header + future AEAD tag).
+    #int MaxFragmentPayload = 900
+    // Up to 64 fragments (~57 KB compressed chunk delta per transfer).
+    #int MaxFragments = 64
+    #int HeaderBytes = 12
+}
+
+QuaxelFragmentHeader
+{
+    uint32 TransferId
+    uint16 FragmentIndex
+    uint16 FragmentCount
+    uint32 TotalBytes
+}
+
+// Splits a byte array into MTU-safe fragments and tracks per-fragment acks + resends.
+QuaxelFragmentSender
+{
+    bool Active
+    uint32 TransferId
+    int TotalBytes
+    int FragmentCount
+    int AckedCount
+    int ResendCount
+    -uint8 [] Payload
+    -bool [64] Acked
+    -bool [64] SentOnce
+    -double [64] LastSentSeconds
+
+    Reset()
+    {
+        Active = false
+        TransferId = (uint32)0
+        TotalBytes = 0
+        FragmentCount = 0
+        AckedCount = 0
+        ResendCount = 0
+        while Payload.Len > 0 { Payload-- }
+        for i : 0; i < Acked.Len; i++ {
+            Acked[i] = false
+            SentOnce[i] = false
+            LastSentSeconds[i] = 0.0
+        }
+    }
+
+    bool IsComplete() { return Active && AckedCount >= FragmentCount }
+
+    // Begins a new fragmented transfer. Returns false if payload is empty or exceeds max capacity.
+    bool Start(uint32 transferId, uint8 []& data)
+    {
+        Reset()
+        int total = (int)data.Len
+        if transferId == (uint32)0 || total <= 0 { return false }
+        int frags = (total + QuaxelFragmentConstants.MaxFragmentPayload - 1) / QuaxelFragmentConstants.MaxFragmentPayload
+        if frags > QuaxelFragmentConstants.MaxFragments { return false }
+
+        Active = true
+        TransferId = transferId
+        TotalBytes = total
+        FragmentCount = frags
+        for i : 0; i < total; i++ { Payload += data[i] }
+        return true
+    }
+
+    // Marks one fragment acknowledged. Returns true when this newly completed the fragment.
+    bool AckFragment(uint32 transferId, uint16 fragmentIndex)
+    {
+        if !Active || transferId != TransferId { return false }
+        int idx = (int)fragmentIndex
+        if idx < 0 || idx >= FragmentCount || Acked[idx] { return false }
+        Acked[idx] = true
+        AckedCount++
+        return true
+    }
+
+    // Writes the next unsent or resend-due fragment into `writer` (starting after packet header).
+    bool WriteNextDue(double nowSeconds, double resendIntervalSeconds, QuaxelPacketWriter& writer, uint16& outFragIndex)
+    {
+        if !Active || IsComplete() { return false }
+        int pick = -1
+        for i : 0; i < FragmentCount; i++ {
+            if Acked[i] { continue }
+            if !SentOnce[i] || (nowSeconds - LastSentSeconds[i]) >= resendIntervalSeconds {
+                pick = i
+                break
+            }
+        }
+        if pick < 0 { return false }
+
+        if SentOnce[pick] { ResendCount++ }
+        SentOnce[pick] = true
+        LastSentSeconds[pick] = nowSeconds
+
+        int offset = pick * QuaxelFragmentConstants.MaxFragmentPayload
+        int len = TotalBytes - offset
+        if len > QuaxelFragmentConstants.MaxFragmentPayload { len = QuaxelFragmentConstants.MaxFragmentPayload }
+
+        writer.WriteU32(TransferId)
+        writer.WriteU16((uint16)pick)
+        writer.WriteU16((uint16)FragmentCount)
+        writer.WriteU32((uint32)TotalBytes)
+        writer.WriteU16((uint16)len)
+        for i : 0; i < len; i++ { writer.WriteU8(Payload[offset + i]) }
+        outFragIndex = (uint16)pick
+        return !writer.Overflow
+    }
+}
+
+// Reassembles fragments arriving in any order and ignores duplicates.
+QuaxelFragmentReceiver
+{
+    bool Active
+    uint32 TransferId
+    int TotalBytes
+    int FragmentCount
+    int ReceivedCount
+    -uint8 [] Buffer
+    -bool [64] Received
+
+    Reset()
+    {
+        Active = false
+        TransferId = (uint32)0
+        TotalBytes = 0
+        FragmentCount = 0
+        ReceivedCount = 0
+        while Buffer.Len > 0 { Buffer-- }
+        for i : 0; i < Received.Len; i++ { Received[i] = false }
+    }
+
+    bool IsComplete() { return Active && FragmentCount > 0 && ReceivedCount >= FragmentCount }
+
+    // Reads one fragment from `reader` (positioned after packet header).
+    // Returns true if the fragment was well-formed (even if duplicate) so the caller can ack it.
+    bool ReadFragment(QuaxelPacketReader& reader, uint8 [1200]& packetData, uint32& outTransferId, uint16& outFragIndex)
+    {
+        uint32 tid = reader.ReadU32(packetData)
+        uint16 idx = reader.ReadU16(packetData)
+        uint16 count = reader.ReadU16(packetData)
+        uint32 total = reader.ReadU32(packetData)
+        uint16 sliceLen = reader.ReadU16(packetData)
+        if reader.Failed { return false }
+        if tid == (uint32)0 || count == (uint16)0 || (int)count > QuaxelFragmentConstants.MaxFragments { return false }
+        if idx >= count || total == (uint32)0 { return false }
+
+        int expectedOffset = (int)idx * QuaxelFragmentConstants.MaxFragmentPayload
+        int maxAllowed = (int)total - expectedOffset
+        if maxAllowed > QuaxelFragmentConstants.MaxFragmentPayload { maxAllowed = QuaxelFragmentConstants.MaxFragmentPayload }
+        if (int)sliceLen <= 0 || (int)sliceLen != maxAllowed { return false }
+
+        if !Active || tid > TransferId {
+            Reset()
+            Active = true
+            TransferId = tid
+            TotalBytes = (int)total
+            FragmentCount = (int)count
+            for i : 0; i < TotalBytes; i++ { Buffer += (uint8)0 }
+        } else if tid < TransferId {
+            // Stale transfer: consume bytes cleanly and still report valid so sender stops resending.
+            for i : 0; i < (int)sliceLen; i++ { reader.ReadU8(packetData) }
+            outTransferId = tid
+            outFragIndex = idx
+            return !reader.Failed
+        } else {
+            if (int)count != FragmentCount || (int)total != TotalBytes { return false }
+        }
+
+        bool duplicate = Received[(int)idx]
+        for i : 0; i < (int)sliceLen; i++ {
+            uint8 b = reader.ReadU8(packetData)
+            if reader.Failed { return false }
+            if !duplicate { Buffer[expectedOffset + i] = b }
+        }
+        if !duplicate {
+            Received[(int)idx] = true
+            ReceivedCount++
+        }
+        outTransferId = tid
+        outFragIndex = idx
+        return true
+    }
+
+    // Copies the completed payload into `outPayload` and returns true when complete.
+    bool TakePayload(uint8 []& outPayload)
+    {
+        if !IsComplete() { return false }
+        while outPayload.Len > 0 { outPayload-- }
+        for i : 0; i < TotalBytes; i++ { outPayload += Buffer[i] }
+        return true
+    }
+}
+T{
+    FragmentsReassembleOutOfOrderWithDuplicatesAndResends()
+    {
+        uint8 [] original
+        for i : 0; i < 2300; i++ { original += (uint8)((i * 37 + 11) & 255) }
+
+        QuaxelFragmentSender sender
+        T.IsTrue(sender.Start((uint32)5, original))
+        T.AreEqual(sender.FragmentCount, 3)
+
+        // Emit all 3 fragments.
+        QuaxelPacketWriter w0
+        QuaxelPacketWriter w1
+        QuaxelPacketWriter w2
+        uint16 f0 = (uint16)0
+        uint16 f1 = (uint16)0
+        uint16 f2 = (uint16)0
+        T.IsTrue(sender.WriteNextDue(0.0, 0.1, w0, f0))
+        T.IsTrue(sender.WriteNextDue(0.0, 0.1, w1, f1))
+        T.IsTrue(sender.WriteNextDue(0.0, 0.1, w2, f2))
+        T.AreEqual((int)f0, 0)
+        T.AreEqual((int)f1, 1)
+        T.AreEqual((int)f2, 2)
+
+        // Deliver fragments 2 and 0 out of order (fragment 1 dropped).
+        QuaxelFragmentReceiver receiver
+        QuaxelPacketReader r
+        uint32 tid = (uint32)0
+        uint16 rIdx = (uint16)0
+        r.Begin(w2.Length)
+        T.IsTrue(receiver.ReadFragment(r, w2.Data, tid, rIdx))
+        T.IsTrue(sender.AckFragment(tid, rIdx))
+        r.Begin(w0.Length)
+        T.IsTrue(receiver.ReadFragment(r, w0.Data, tid, rIdx))
+        T.IsTrue(sender.AckFragment(tid, rIdx))
+        // Duplicate of fragment 0 does not double-count.
+        r.Begin(w0.Length)
+        T.IsTrue(receiver.ReadFragment(r, w0.Data, tid, rIdx))
+        T.IsFalse(receiver.IsComplete())
+
+        // After resend timeout, sender resends only missing fragment 1.
+        QuaxelPacketWriter resend
+        uint16 rf = (uint16)0
+        T.IsTrue(sender.WriteNextDue(0.15, 0.1, resend, rf))
+        T.AreEqual((int)rf, 1)
+        T.AreEqual(sender.ResendCount, 1)
+
+        r.Begin(resend.Length)
+        T.IsTrue(receiver.ReadFragment(r, resend.Data, tid, rIdx))
+        T.IsTrue(sender.AckFragment(tid, rIdx))
+        T.IsTrue(sender.IsComplete())
+        T.IsTrue(receiver.IsComplete())
+
+        uint8 [] assembled
+        T.IsTrue(receiver.TakePayload(assembled))
+        T.AreEqual((int)assembled.Len, (int)original.Len)
+        for i : 0; i < (int)original.Len; i++ {
+            if assembled[i] != original[i] { T.Fail("fragment mismatch") }
+        }
+    }
+}

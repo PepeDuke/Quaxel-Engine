@@ -1,9 +1,0 @@
-// The process calls behind QuaxelProcess. Files and folders use Duck's own
-// `file` type and file.Remove, file.MakeFolder and file.List instead.
-QuaxelProcessNative
-#{
-    extern "C" Exit(int code) = "exit"
-    // Runs a command through the shell and gives its exit code.
-    extern "C" int RunCommand(string command) = "_wsystem"
-    extern "C" int ModuleFileName(void* module, void* buffer, int size) = "GetModuleFileNameW"
-}

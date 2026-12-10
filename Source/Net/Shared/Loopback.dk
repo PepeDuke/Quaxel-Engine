@@ -1,0 +1,196 @@
+// In-process loopback transport with configurable network simulation
+// (latency, jitter, packet loss, duplication) for headless testing (Multiplayer.md section 17).
+
+QuaxelNetSimConfig
+{
+    // One-way base latency in milliseconds.
+    float OneWayLatencyMs = 0.0
+    // Symmetric uniform jitter amplitude in milliseconds.
+    float JitterMs = 0.0
+    // Packet drop probability in [0.0, 1.0].
+    float LossRate = 0.0
+    // Packet duplication probability in [0.0, 1.0].
+    float DuplicateRate = 0.0
+    uint32 Seed = 1
+}
+
+// One queued datagram inside a loopback pipe.
+QuaxelLoopbackPacket
+{
+    uint32 SenderId
+    double DeliverAtSeconds
+    int Length
+    uint8 [1200] Data
+}
+
+// Unidirectional simulated datagram queue.
+QuaxelLoopbackPipe
+{
+    -QuaxelLoopbackPacket [] Queue
+    -uint32 RngState = 1
+    QuaxelNetSimConfig Config
+    int EnqueuedCount
+    int DroppedCount
+    int DeliveredCount
+
+    Configure(QuaxelNetSimConfig config)
+    {
+        Config = config
+        RngState = config.Seed == (uint32)0 ? (uint32)1 | config.Seed
+    }
+
+    Reset()
+    {
+        while Queue.Len > 0 { Queue-- }
+        EnqueuedCount = 0
+        DroppedCount = 0
+        DeliveredCount = 0
+    }
+
+    int PendingCount() { return (int)Queue.Len }
+
+    -uint32 NextRand()
+    {
+        uint32 x = RngState
+        x = x ^ (x << (uint32)13)
+        x = x ^ (x >> (uint32)17)
+        x = x ^ (x << (uint32)5)
+        RngState = x == (uint32)0 ? (uint32)1 | x
+        return RngState
+    }
+
+    -float NextUnit()
+    {
+        return (float)(NextRand() & (uint32)16777215) / 16777216.0
+    }
+
+    Send(uint32 senderId, double nowSeconds, uint8 [1200]& payload, int length)
+    {
+        if length <= 0 || length > 1200 { return }
+        EnqueuedCount++
+        if Config.LossRate > 0.0 && NextUnit() < Config.LossRate {
+            DroppedCount++
+            return
+        }
+        EnqueueCopy(senderId, nowSeconds, payload, length)
+        if Config.DuplicateRate > 0.0 && NextUnit() < Config.DuplicateRate {
+            EnqueueCopy(senderId, nowSeconds, payload, length)
+        }
+    }
+
+    -EnqueueCopy(uint32 senderId, double nowSeconds, uint8 [1200]& payload, int length)
+    {
+        float jitter = Config.JitterMs > 0.0 ? (NextUnit() * 2.0 - 1.0) * Config.JitterMs | 0.0
+        double delayMs = (double)Config.OneWayLatencyMs + (double)jitter
+        if delayMs < 0.0 { delayMs = 0.0 }
+
+        QuaxelLoopbackPacket packet
+        packet.SenderId = senderId
+        packet.DeliverAtSeconds = nowSeconds + delayMs * 0.001
+        packet.Length = length
+        for i : 0; i < length; i++ { packet.Data[i] = payload[i] }
+        Queue += packet
+    }
+
+    // Pops the earliest due packet at or before nowSeconds. Returns false when none is ready.
+    bool Receive(double nowSeconds, uint32& senderId, uint8 [1200]& outPayload, int& outLength)
+    {
+        int count = (int)Queue.Len
+        int best = -1
+        double bestTime = 0.0
+        for i : 0; i < count; i++ {
+            if Queue[i].DeliverAtSeconds <= nowSeconds {
+                if best < 0 || Queue[i].DeliverAtSeconds < bestTime {
+                    best = i
+                    bestTime = Queue[i].DeliverAtSeconds
+                }
+            }
+        }
+        if best < 0 {
+            senderId = (uint32)0
+            outLength = 0
+            return false
+        }
+        senderId = Queue[best].SenderId
+        outLength = Queue[best].Length
+        for i : 0; i < outLength; i++ { outPayload[i] = Queue[best].Data[i] }
+        Queue -= [best]
+        DeliveredCount++
+        return true
+    }
+}
+
+// Bidirectional in-process link connecting a client and server for tests and loopback mode.
+QuaxelLoopbackLink
+{
+    QuaxelLoopbackPipe ClientToServer
+    QuaxelLoopbackPipe ServerToClient
+    double NowSeconds
+
+    Configure(QuaxelNetSimConfig config)
+    {
+        ClientToServer.Configure(config)
+        QuaxelNetSimConfig reverse = config
+        reverse.Seed = config.Seed + (uint32)7919
+        ServerToClient.Configure(reverse)
+    }
+
+    Reset()
+    {
+        NowSeconds = 0.0
+        ClientToServer.Reset()
+        ServerToClient.Reset()
+    }
+
+    Advance(double deltaSeconds)
+    {
+        if deltaSeconds > 0.0 { NowSeconds += deltaSeconds }
+    }
+
+    SendToServer(uint32 clientId, uint8 [1200]& payload, int length)
+    {
+        ClientToServer.Send(clientId, NowSeconds, payload, length)
+    }
+
+    SendToClient(uint32 targetClientId, uint8 [1200]& payload, int length)
+    {
+        ServerToClient.Send(targetClientId, NowSeconds, payload, length)
+    }
+
+    bool ReceiveAtServer(uint32& clientId, uint8 [1200]& outPayload, int& outLength)
+    {
+        return ClientToServer.Receive(NowSeconds, clientId, outPayload, outLength)
+    }
+
+    bool ReceiveAtClient(uint32& targetClientId, uint8 [1200]& outPayload, int& outLength)
+    {
+        return ServerToClient.Receive(NowSeconds, targetClientId, outPayload, outLength)
+    }
+}
+T{
+    LoopbackRespectsConfiguredLatency()
+    {
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig config
+        config.OneWayLatencyMs = 75.0
+        link.Configure(config)
+
+        uint8 [1200] payload
+        payload[0] = (uint8)17
+        payload[1] = (uint8)42
+        link.SendToServer((uint32)3, payload, 2)
+
+        uint32 sender = (uint32)0
+        uint8 [1200] received
+        int length = 0
+        link.Advance(0.05)
+        T.IsFalse(link.ReceiveAtServer(sender, received, length))
+
+        link.Advance(0.03)
+        T.IsTrue(link.ReceiveAtServer(sender, received, length))
+        T.AreEqual(sender, (uint32)3)
+        T.AreEqual(length, 2)
+        T.AreEqual((int)received[0], 17)
+        T.AreEqual((int)received[1], 42)
+    }
+}

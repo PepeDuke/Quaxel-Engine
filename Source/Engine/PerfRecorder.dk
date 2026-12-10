@@ -77,6 +77,10 @@ QuaxelPerfRecorder
     -long [] GpuFrames
     -double GpuTickNanos
 
+    // ---- Network telemetry counters recorded as Chrome trace "C" events. ----
+    -long [] NetTicks
+    -QuaxelNetStats [] NetSamples
+
     bool IsRecording() { return Recording }
 
     // Keeps the label table, from QuaxelEngine.Run; null when it ends.
@@ -118,6 +122,8 @@ QuaxelPerfRecorder
             SharedRecording = true
         }
         GpuFrames.Clear()
+        NetTicks.Clear()
+        while NetSamples.Len > 0 { NetSamples-- }
         GpuTracing = QuaxelRenderer.StartGpuTrace()
         Recording = true
         QuaxelPerfScope.Attach(Begin, End)
@@ -151,6 +157,16 @@ QuaxelPerfRecorder
             GpuTracing = false
         }
         QuaxelCpuProfile.UpdateEndFrameStages()
+    }
+
+    // Records one QuaxelNetStats snapshot as a Chrome Trace counter ("ph": "C")
+    // so Tools/PerfInspector and Perfetto graph RTT, loss, corrections, buffer
+    // depth, lead, time dilation and bandwidth alongside CPU/GPU timelines.
+    RecordNetStats(QuaxelNetStats stats)
+    {
+        if !Recording { return }
+        NetTicks += MainNow()
+        NetSamples += stats
     }
 
     // Ends one frame and begins the next; the section open goes on in it.
@@ -285,9 +301,40 @@ QuaxelPerfRecorder
             out.EndObject()
         }
         WriteGpu(out, origin, table)
+        WriteNetStats(out, origin)
         out.EndArray()
         out.EndObject()
         return QuaxelFiles.WriteBytes(path, out.Bytes)
+    }
+
+    -WriteNetStats(QuaxelJsonWriter& out, long origin)
+    {
+        for i : 0; i < NetSamples.Len; i++ {
+            QuaxelNetStats s = NetSamples[i]
+            out.BeginObject("")
+            out.String("ph", "C")
+            out.String("name", "Net")
+            out.String("cat", "net")
+            out.Int("pid", 1)
+            out.Int("tid", MainThread + 1)
+            out.Number("ts", Micros(NetTicks[i] - origin), 1)
+            out.BeginObject("args")
+            out.Number("rttMs", (double)s.RoundTripMs, 2)
+            out.Number("lossPct", (double)s.PacketLossPercent, 2)
+            out.Int("bytesSent", s.BytesSent)
+            out.Int("bytesReceived", s.BytesReceived)
+            out.Int("packetsSent", s.PacketsSent)
+            out.Int("packetsReceived", s.PacketsReceived)
+            out.Int("corrections", s.Corrections)
+            out.Number("maxCorrectionMm", (double)s.MaxCorrectionMeters * 1000.0, 2)
+            out.Int("terrainReplayCorrections", s.TerrainReplayCorrections)
+            out.Int("serverBufferDepth", s.ServerBufferDepth)
+            out.Int("clientLeadTicks", s.ClientLeadTicks)
+            out.Number("timeDilation", (double)s.TimeDilation, 4)
+            out.Number("interpDelayMs", (double)s.InterpDelayMs, 2)
+            out.EndObject()
+            out.EndObject()
+        }
     }
 
     -ThreadName(QuaxelJsonWriter& out, int thread, string title)

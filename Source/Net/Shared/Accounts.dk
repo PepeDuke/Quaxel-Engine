@@ -1,0 +1,446 @@
+// Accounts (Multiplayer.md section 22, "Accounts"): what a player sends to
+// register or log in, and the rules every field must meet. The same rules run
+// in the game, to tell the player early, and on the server, which is the
+// only place they count.
+//
+// Safety, by design:
+// - Every field is a run of bytes with a hard maximum length, checked against
+//   the message's real length before a byte is copied. Fields live in fixed
+//   buffers no larger than the maximum, and Duck traps any out-of-range index,
+//   so a long or lying field can't overrun anything.
+// - Every byte of every field must be in that field's small allowed set
+//   (letters, digits and a few marks; printable ASCII for passwords). Quotes,
+//   semicolons, backslashes, angle brackets, control bytes, NULs and anything
+//   above ASCII are refused in names and emails, so nothing a player types can
+//   mean anything to a database, a shell, a file path or the UI.
+// - No field is ever run, parsed as code, put in a query, used as a path or
+//   put in a command. Accounts are stored as length-prefixed binary fields.
+
+QuaxelAccountResultCode : uint8
+#@{
+    Ok,
+    // The message itself was malformed: a length past its field's maximum or
+    // past the end of the message.
+    Malformed,
+    BadEmail,
+    BadUserName,
+    BadPassword,
+    PasswordsDiffer,
+    TermsNotAccepted,
+    UserNameTaken,
+    EmailTaken,
+    // One registration per address per day.
+    TooManyRegistrations,
+    // The same answer for an unknown name and a wrong password.
+    WrongLogin,
+    // Too many wrong passwords for this account; try again later.
+    Locked,
+    // Too many wrong passwords from this address; try again later.
+    TooManyAttempts,
+    // This account already plays on another connection.
+    AlreadyPlaying,
+    // Accounts need an encrypted connection.
+    NotEncrypted,
+    ServerError,
+    // The client's own refusal: the server's key isn't pinned, so the
+    // password stays unsent.
+    UnknownServer
+}
+
+// One field's bytes. Never longer than QuaxelAccountRules.MaxField.
+QuaxelAccountField
+{
+    uint8 [100] Bytes
+    int Length
+
+    Set(string text)
+    {
+        Length = 0
+        int n = (int)Length(text)
+        for i : 0; i < n && i < 100; i++ {
+            int c = (int)CodeUnitAt(text, (long)i)
+            // Anything outside ASCII becomes 0, which no rule allows.
+            Bytes[i] = c >= 0 && c < 128 ? (uint8)c | (uint8)0
+            Length++
+        }
+        // Longer than a field can be: kept as too long, so rules refuse it.
+        if n > 100 { Length = 101 }
+    }
+
+    // Printable text of a field already checked by a rule.
+    string Text()
+    {
+        string out = ""
+        for i : 0; i < Length && i < 100; i++ { out = out + QuaxelAccountRules.CharText((int)Bytes[i]) }
+        return out
+    }
+
+    // Same letters, ignoring case.
+    bool SameAs(QuaxelAccountField& other)
+    {
+        if Length != other.Length { return false }
+        for i : 0; i < Length && i < 100; i++ {
+            if QuaxelAccountRules.Lower((int)Bytes[i]) != QuaxelAccountRules.Lower((int)other.Bytes[i]) { return false }
+        }
+        return true
+    }
+
+    Wipe()
+    {
+        for i : 0; i < 100; i++ { Bytes[i] = (uint8)0 }
+        Length = 0
+    }
+}
+
+QuaxelAccountRules
+#{
+    #int MaxField = 100
+    #int MinEmail = 6
+    #int MaxEmail = 100
+    #int MaxEmailLocal = 64
+    #int MinUserName = 3
+    #int MaxUserName = 20
+    #int MinPassword = 8
+    #int MaxPassword = 64
+
+    int Lower(int c) { return c >= 65 && c <= 90 ? c + 32 | c }
+
+    bool IsLetter(int c) { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+    bool IsDigit(int c) { return c >= 48 && c <= 57 }
+
+    // A user name: 3 to 20 of A-Z, a-z, 0-9 and _, starting with a letter.
+    bool ValidUserName(QuaxelAccountField& f)
+    {
+        if f.Length < QuaxelAccountRules.MinUserName || f.Length > QuaxelAccountRules.MaxUserName { return false }
+        if !IsLetter((int)f.Bytes[0]) { return false }
+        for i : 0; i < f.Length; i++ {
+            int c = (int)f.Bytes[i]
+            if !IsLetter(c) && !IsDigit(c) && c != 95 { return false }
+        }
+        return true
+    }
+
+    // A password: 8 to 64 printable ASCII characters (space to ~).
+    bool ValidPassword(QuaxelAccountField& f)
+    {
+        if f.Length < QuaxelAccountRules.MinPassword || f.Length > QuaxelAccountRules.MaxPassword { return false }
+        for i : 0; i < f.Length; i++ {
+            int c = (int)f.Bytes[i]
+            if c < 32 || c > 126 { return false }
+        }
+        return true
+    }
+
+    // An email: local@domain, at most 100 characters. The local part is 1 to
+    // 64 of A-Z a-z 0-9 . _ % + -, with no dot first, last or doubled. The
+    // domain is two or more labels of A-Z a-z 0-9 and -, each 1 to 63 long,
+    // not starting or ending with -, the last all letters and 2 or more long.
+    bool ValidEmail(QuaxelAccountField& f)
+    {
+        if f.Length < QuaxelAccountRules.MinEmail || f.Length > QuaxelAccountRules.MaxEmail { return false }
+        int at = -1
+        for i : 0; i < f.Length; i++ {
+            if (int)f.Bytes[i] == 64 {
+                if at >= 0 { return false }
+                at = i
+            }
+        }
+        if at < 1 || at > QuaxelAccountRules.MaxEmailLocal || at >= f.Length - 1 { return false }
+        // The local part.
+        for i : 0; i < at; i++ {
+            int c = (int)f.Bytes[i]
+            bool ok = IsLetter(c) || IsDigit(c) || c == 46 || c == 95 || c == 37 || c == 43 || c == 45
+            if !ok { return false }
+            if c == 46 && (i == 0 || i == at - 1 || (int)f.Bytes[i - 1] == 46) { return false }
+        }
+        // The domain, label by label.
+        int labels = 0
+        int start = at + 1
+        bool lastAllLetters = false
+        int lastLength = 0
+        for i : at + 1; i <= f.Length; i++ {
+            bool end = i == f.Length || (int)f.Bytes[i] == 46
+            if !end {
+                int c = (int)f.Bytes[i]
+                if !IsLetter(c) && !IsDigit(c) && c != 45 { return false }
+                continue
+            }
+            int length = i - start
+            if length < 1 || length > 63 { return false }
+            if (int)f.Bytes[start] == 45 || (int)f.Bytes[i - 1] == 45 { return false }
+            lastAllLetters = true
+            for k : start; k < i; k++ {
+                if !IsLetter((int)f.Bytes[k]) { lastAllLetters = false }
+            }
+            lastLength = length
+            labels++
+            start = i + 1
+        }
+        return labels >= 2 && lastAllLetters && lastLength >= 2
+    }
+
+    // What's wrong with a registration, or Ok. The server's word on it.
+    QuaxelAccountResultCode CheckRegistration(QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool acceptedTerms)
+    {
+        if !ValidEmail(email) { return QuaxelAccountResultCode.BadEmail }
+        if !ValidUserName(userName) { return QuaxelAccountResultCode.BadUserName }
+        if !ValidPassword(password) || password.SameAs(userName) { return QuaxelAccountResultCode.BadPassword }
+        if password.Length != confirm.Length { return QuaxelAccountResultCode.PasswordsDiffer }
+        for i : 0; i < password.Length; i++ {
+            if password.Bytes[i] != confirm.Bytes[i] { return QuaxelAccountResultCode.PasswordsDiffer }
+        }
+        if !acceptedTerms { return QuaxelAccountResultCode.TermsNotAccepted }
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // The words a player sees for a result.
+    string Message(QuaxelAccountResultCode code)
+    {
+        if code == QuaxelAccountResultCode.Ok { return "Welcome" }
+        if code == QuaxelAccountResultCode.BadEmail { return "That email address isn't valid (at most 100 characters)" }
+        if code == QuaxelAccountResultCode.BadUserName { return "User names are 3 to 20 letters, digits or _, starting with a letter" }
+        if code == QuaxelAccountResultCode.BadPassword { return "Passwords are 8 to 64 characters, not your user name" }
+        if code == QuaxelAccountResultCode.PasswordsDiffer { return "The passwords don't match" }
+        if code == QuaxelAccountResultCode.TermsNotAccepted { return "Please accept the Terms of Service" }
+        if code == QuaxelAccountResultCode.UserNameTaken { return "That user name is taken" }
+        if code == QuaxelAccountResultCode.EmailTaken { return "That email address already has an account" }
+        if code == QuaxelAccountResultCode.TooManyRegistrations { return "Only one new account a day from one network. Try again tomorrow" }
+        if code == QuaxelAccountResultCode.WrongLogin { return "Wrong user name or password" }
+        if code == QuaxelAccountResultCode.Locked { return "Too many wrong passwords. Try again in 15 minutes" }
+        if code == QuaxelAccountResultCode.TooManyAttempts { return "Too many attempts. Try again later" }
+        if code == QuaxelAccountResultCode.AlreadyPlaying { return "This account is already playing" }
+        if code == QuaxelAccountResultCode.NotEncrypted { return "The connection isn't secure" }
+        if code == QuaxelAccountResultCode.Malformed { return "The request was malformed" }
+        if code == QuaxelAccountResultCode.UnknownServer { return "This server can't be verified, so your password wasn't sent" }
+        return "The server couldn't do that. Try again later"
+    }
+
+    // One printable ASCII character as text; anything else as nothing.
+    string CharText(int c)
+    {
+        if c < 32 || c > 126 { return "" }
+        return (string)char(c)
+    }
+}
+
+// The messages. Each field goes as one length byte and its bytes; the decoder
+// checks every length against the field's maximum and the bytes left before
+// copying, and refuses anything left over.
+QuaxelAccountCodec
+#{
+    #uint8 Register = 1
+    #uint8 Login = 2
+
+    -bool PutField(uint8 [256]& buf, int& at, QuaxelAccountField& f, int max)
+    {
+        if f.Length < 0 || f.Length > max || at + 1 + f.Length > 256 { return false }
+        buf[at] = (uint8)f.Length
+        at++
+        for i : 0; i < f.Length; i++ {
+            buf[at] = f.Bytes[i]
+            at++
+        }
+        return true
+    }
+
+    -bool GetField(uint8 [256]& buf, int length, int& at, QuaxelAccountField& f, int max)
+    {
+        f.Wipe()
+        if at >= length { return false }
+        int n = (int)buf[at]
+        at++
+        if n > max || n > QuaxelAccountRules.MaxField || at + n > length { return false }
+        for i : 0; i < n; i++ {
+            f.Bytes[i] = buf[at]
+            at++
+        }
+        f.Length = n
+        return true
+    }
+
+    // Register: email, user name, password, the password again, terms.
+    int EncodeRegister(QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool acceptedTerms, uint8 [256]& outBuf)
+    {
+        int at = 0
+        outBuf[at] = QuaxelAccountCodec.Register
+        at++
+        outBuf[at] = acceptedTerms ? (uint8)1 | (uint8)0
+        at++
+        if !PutField(outBuf, at, email, QuaxelAccountRules.MaxEmail) { return 0 }
+        if !PutField(outBuf, at, userName, QuaxelAccountRules.MaxUserName) { return 0 }
+        if !PutField(outBuf, at, password, QuaxelAccountRules.MaxPassword) { return 0 }
+        if !PutField(outBuf, at, confirm, QuaxelAccountRules.MaxPassword) { return 0 }
+        return at
+    }
+
+    bool DecodeRegister(uint8 [256]& buf, int length, QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool& acceptedTerms)
+    {
+        if length < 2 || length > 256 || buf[0] != QuaxelAccountCodec.Register { return false }
+        if buf[1] > (uint8)1 { return false }
+        acceptedTerms = buf[1] == (uint8)1
+        int at = 2
+        if !GetField(buf, length, at, email, QuaxelAccountRules.MaxEmail) { return false }
+        if !GetField(buf, length, at, userName, QuaxelAccountRules.MaxUserName) { return false }
+        if !GetField(buf, length, at, password, QuaxelAccountRules.MaxPassword) { return false }
+        if !GetField(buf, length, at, confirm, QuaxelAccountRules.MaxPassword) { return false }
+        return at == length
+    }
+
+    // Login: user name or email, and password.
+    int EncodeLogin(QuaxelAccountField& loginName, QuaxelAccountField& password, uint8 [256]& outBuf)
+    {
+        int at = 0
+        outBuf[at] = QuaxelAccountCodec.Login
+        at++
+        if !PutField(outBuf, at, loginName, QuaxelAccountRules.MaxEmail) { return 0 }
+        if !PutField(outBuf, at, password, QuaxelAccountRules.MaxPassword) { return 0 }
+        return at
+    }
+
+    bool DecodeLogin(uint8 [256]& buf, int length, QuaxelAccountField& loginName, QuaxelAccountField& password)
+    {
+        if length < 1 || length > 256 || buf[0] != QuaxelAccountCodec.Login { return false }
+        int at = 1
+        if !GetField(buf, length, at, loginName, QuaxelAccountRules.MaxEmail) { return false }
+        if !GetField(buf, length, at, password, QuaxelAccountRules.MaxPassword) { return false }
+        return at == length
+    }
+
+    // The answer: a result code, and on success her user name.
+    int EncodeResult(QuaxelAccountResultCode code, QuaxelAccountField& userName, uint8 [256]& outBuf)
+    {
+        outBuf[0] = (uint8)code
+        int at = 1
+        if code == QuaxelAccountResultCode.Ok {
+            if !PutField(outBuf, at, userName, QuaxelAccountRules.MaxUserName) { return 0 }
+        }
+        return at
+    }
+
+    bool DecodeResult(uint8 [256]& buf, int length, QuaxelAccountResultCode& outCode, QuaxelAccountField& outUserName)
+    {
+        outUserName.Wipe()
+        if length < 1 || length > 256 { return false }
+        int raw = (int)buf[0]
+        if !IsValid((QuaxelAccountResultCode)raw) { return false }
+        outCode = (QuaxelAccountResultCode)raw
+        if outCode != QuaxelAccountResultCode.Ok { return length == 1 }
+        int at = 1
+        if !GetField(buf, length, at, outUserName, QuaxelAccountRules.MaxUserName) { return false }
+        return at == length && QuaxelAccountRules.ValidUserName(outUserName)
+    }
+}
+T{
+    UserNamesPasswordsAndEmailsFollowTheirRules()
+    {
+        QuaxelAccountField f
+        f.Set("Raven_01")
+        T.IsTrue(QuaxelAccountRules.ValidUserName(f))
+        string [] badNames = {"ab", "1raven", "_raven", "raven-x", "raven x", "rav'en", "a;DROP TABLE users;--", "raven\"", "abcdefghijklmnopqrstu", "rav<b>", "ravén", "", "x\\y", "a/../b"}
+        for bad : badNames {
+            f.Set(bad)
+            T.IsFalse(QuaxelAccountRules.ValidUserName(f))
+        }
+        f.Set("correct horse 9")
+        T.IsTrue(QuaxelAccountRules.ValidPassword(f))
+        string [] badPasswords = {"short", "", "tab\there1", "new\nline12", "ünïcödé123", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        for bad : badPasswords {
+            f.Set(bad)
+            T.IsFalse(QuaxelAccountRules.ValidPassword(f))
+        }
+        // Passwords may hold quotes and marks: they are hashed, never used as text.
+        f.Set("' OR 1=1; --")
+        T.IsTrue(QuaxelAccountRules.ValidPassword(f))
+        string [] goodEmails = {"a@b.co", "first.last+tag@mail.example.com", "x_y%z@sub-domain.example.org"}
+        for good : goodEmails {
+            f.Set(good)
+            T.IsTrue(QuaxelAccountRules.ValidEmail(f))
+        }
+        string [] badEmails = {"plain", "@b.co", "a@", "a@b", "a@b.c", "a@@b.co", "a@b..co", ".a@b.co", "a.@b.co", "a..b@c.co", "a@-b.co", "a@b-.co", "a@b.c0m", "a b@c.co", "a'@b.co", "a@b.co;rm -rf", "a\"@b.co", "a@b.co<script>", "a@b.co\n", "ä@b.co"}
+        for bad : badEmails {
+            f.Set(bad)
+            T.IsFalse(QuaxelAccountRules.ValidEmail(f))
+        }
+        // 101 characters: too long, whatever they are.
+        string longMail = "a@"
+        for i : 0; i < 96; i++ { longMail = longMail + "b" }
+        longMail = longMail + ".com"
+        f.Set(longMail)
+        T.IsFalse(QuaxelAccountRules.ValidEmail(f))
+    }
+
+    RegistrationChecksEveryField()
+    {
+        QuaxelAccountField email
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        QuaxelAccountField again
+        email.Set("raven@example.com")
+        user.Set("Raven")
+        pass.Set("feathers and ash")
+        again.Set("feathers and ash")
+        T.AreEqual(QuaxelAccountRules.CheckRegistration(email, user, pass, again, true), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountRules.CheckRegistration(email, user, pass, again, false), QuaxelAccountResultCode.TermsNotAccepted)
+        again.Set("feathers and asH")
+        T.AreEqual(QuaxelAccountRules.CheckRegistration(email, user, pass, again, true), QuaxelAccountResultCode.PasswordsDiffer)
+        pass.Set("RAVEN")
+        T.AreEqual(QuaxelAccountRules.CheckRegistration(email, user, pass, again, true), QuaxelAccountResultCode.BadPassword)
+        pass.Set("ravenRAV")
+        user.Set("RavenRav")
+        T.AreEqual(QuaxelAccountRules.CheckRegistration(email, user, pass, pass, true), QuaxelAccountResultCode.BadPassword)
+    }
+
+    // Lengths that lie are refused before any byte is copied, and nothing may
+    // trail the last field.
+    AccountMessagesRefuseLyingLengths()
+    {
+        QuaxelAccountField email
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        email.Set("raven@example.com")
+        user.Set("Raven")
+        pass.Set("feathers and ash")
+        uint8 [256] buf
+        int n = QuaxelAccountCodec.EncodeRegister(email, user, pass, pass, true, buf)
+        T.IsTrue(n > 0)
+        QuaxelAccountField e2
+        QuaxelAccountField userBack
+        QuaxelAccountField p2
+        QuaxelAccountField c2
+        bool terms = false
+        T.IsTrue(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        T.IsTrue(terms && userBack.SameAs(user) && e2.SameAs(email))
+        // Cut short, padded, a length past the message, a length past the field.
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n - 1, e2, userBack, p2, c2, terms))
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n + 1, e2, userBack, p2, c2, terms))
+        uint8 saved = buf[2]
+        buf[2] = (uint8)250
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        buf[2] = saved
+        int userAt = 2 + 1 + (int)buf[2]
+        buf[userAt] = (uint8)60
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        // A terms byte other than 0 or 1, and a field too long to send at all.
+        buf[userAt] = (uint8)user.Length
+        buf[1] = (uint8)7
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        QuaxelAccountField huge
+        huge.Set("abcdefghijklmnopqrstuvwxyz")
+        T.AreEqual(QuaxelAccountCodec.EncodeRegister(email, huge, pass, pass, true, buf), 0)
+        // Every length byte from 0 to 255 in a login: never a crash, and only
+        // the honest one decodes.
+        QuaxelAccountField loginField
+        loginField.Set("Raven")
+        int m = QuaxelAccountCodec.EncodeLogin(loginField, pass, buf)
+        int honest = 0
+        for v : 0; v < 256; v++ {
+            buf[1] = (uint8)v
+            if QuaxelAccountCodec.DecodeLogin(buf, m, e2, p2) { honest++ }
+        }
+        T.AreEqual(honest, 1)
+        QuaxelAccountResultCode code = QuaxelAccountResultCode.Ok
+        buf[0] = (uint8)200
+        T.IsFalse(QuaxelAccountCodec.DecodeResult(buf, 1, code, userBack))
+    }
+}

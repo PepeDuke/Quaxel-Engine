@@ -1,0 +1,284 @@
+// Shared hub protocol types and codecs: spawn/despawn, chat, emotes,
+// group circles, party quest eligibility and instance handoffs (Multiplayer.md section 12).
+
+QuaxelChatScope : uint8
+#@{
+    Local,
+    Hub,
+    Party
+}
+
+// Per-member quest status shown in group circles and menu group finder (section 1 & 12).
+QuaxelQuestCreditStatus : uint8
+#@{
+    Counts,
+    HelpOnly
+}
+
+QuaxelHubSpawnEvent
+{
+    uint32 NetId
+    uint16 ArchetypeId
+    vec3 Position
+    uint16 Yaw
+}
+
+QuaxelHubDespawnEvent
+{
+    uint32 NetId
+    QuaxelDespawnReason Reason = QuaxelDespawnReason.LeftInterest
+}
+
+QuaxelChatMessage
+{
+    QuaxelChatScope Scope = QuaxelChatScope.Hub
+    uint32 SenderNetId
+    uint32 PartyId
+    uint32 Tick
+    int TextLength
+    uint8 [160] TextUtf8
+}
+
+QuaxelEmoteEvent
+{
+    uint32 SenderNetId
+    uint16 EmoteId
+    uint32 StartTick
+}
+
+QuaxelPartyMemberView
+{
+    uint64 CharacterId
+    uint32 NetId
+    QuaxelQuestCreditStatus QuestStatus
+    bool IsLeader
+}
+
+QuaxelGroupCircleView
+{
+    uint32 CircleId
+    uint32 PartyId
+    uint32 ActNumber
+    uint32 QuestId
+    int MemberCount
+    int MaxMembers = 4
+    vec3 Center
+    float Radius = 3.0
+    bool Launching
+}
+
+// Issued by the hub/party service when a party launches into a co-op instance (section 9 & 12).
+QuaxelInstanceHandoff
+{
+    bool Valid
+    uint32 PartyId
+    uint32 AreaId
+    uint64 InstanceId
+    uint64 AreaSeed
+    uint64 ConnectTokenId
+    uint16 TeleportCounter
+}
+
+// Compact binary codecs packing hub events into 256-byte QuaxelReliableMessage payloads.
+QuaxelHubCodec
+#{
+    -WriteU8(uint8 [256]& buf, int& cur, uint8 v)
+    {
+        buf[cur] = v
+        cur++
+    }
+
+    -WriteU16(uint8 [256]& buf, int& cur, uint16 v)
+    {
+        WriteU8(buf, cur, (uint8)(v & (uint16)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint16)8) & (uint16)255))
+    }
+
+    -WriteU32(uint8 [256]& buf, int& cur, uint32 v)
+    {
+        WriteU8(buf, cur, (uint8)(v & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)8) & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)16) & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)24) & (uint32)255))
+    }
+
+    -uint8 ReadU8(uint8 [256]& buf, int& cur)
+    {
+        uint8 v = buf[cur]
+        cur++
+        return v
+    }
+
+    -uint16 ReadU16(uint8 [256]& buf, int& cur)
+    {
+        uint16 lo = (uint16)ReadU8(buf, cur)
+        uint16 hi = (uint16)ReadU8(buf, cur)
+        return lo | (hi << (uint16)8)
+    }
+
+    -uint32 ReadU32(uint8 [256]& buf, int& cur)
+    {
+        uint32 b0 = (uint32)ReadU8(buf, cur)
+        uint32 b1 = (uint32)ReadU8(buf, cur)
+        uint32 b2 = (uint32)ReadU8(buf, cur)
+        uint32 b3 = (uint32)ReadU8(buf, cur)
+        return b0 | (b1 << (uint32)8) | (b2 << (uint32)16) | (b3 << (uint32)24)
+    }
+
+    bool EncodeSpawn(QuaxelHubSpawnEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU32(outBuf, cur, ev.NetId)
+        WriteU16(outBuf, cur, ev.ArchetypeId)
+        WriteU32(outBuf, cur, (uint32)(int)Math.Round(ev.Position.X * 1000.0))
+        WriteU32(outBuf, cur, (uint32)(int)Math.Round(ev.Position.Y * 1000.0))
+        WriteU32(outBuf, cur, (uint32)(int)Math.Round(ev.Position.Z * 1000.0))
+        WriteU16(outBuf, cur, ev.Yaw)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeSpawn(uint8 [256]& buf, int len, QuaxelHubSpawnEvent& outEv)
+    {
+        if len != 20 { return false }
+        int cur = 0
+        outEv.NetId = ReadU32(buf, cur)
+        outEv.ArchetypeId = ReadU16(buf, cur)
+        float x = (float)(int)ReadU32(buf, cur) * 0.001
+        float y = (float)(int)ReadU32(buf, cur) * 0.001
+        float z = (float)(int)ReadU32(buf, cur) * 0.001
+        outEv.Position = vec3(x, y, z)
+        outEv.Yaw = ReadU16(buf, cur)
+        return true
+    }
+
+    bool EncodeDespawn(QuaxelHubDespawnEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU32(outBuf, cur, ev.NetId)
+        WriteU8(outBuf, cur, (uint8)ev.Reason)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeDespawn(uint8 [256]& buf, int len, QuaxelHubDespawnEvent& outEv)
+    {
+        if len != 5 { return false }
+        int cur = 0
+        outEv.NetId = ReadU32(buf, cur)
+        uint8 rawReason = ReadU8(buf, cur)
+        if !IsValid((QuaxelDespawnReason)rawReason) { return false }
+        outEv.Reason = (QuaxelDespawnReason)rawReason
+        return true
+    }
+
+    bool EncodeEmote(QuaxelEmoteEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU32(outBuf, cur, ev.SenderNetId)
+        WriteU16(outBuf, cur, ev.EmoteId)
+        WriteU32(outBuf, cur, ev.StartTick)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeEmote(uint8 [256]& buf, int len, QuaxelEmoteEvent& outEv)
+    {
+        if len != 10 { return false }
+        int cur = 0
+        outEv.SenderNetId = ReadU32(buf, cur)
+        outEv.EmoteId = ReadU16(buf, cur)
+        outEv.StartTick = ReadU32(buf, cur)
+        return true
+    }
+
+    QuaxelChatMessage MakeChat(QuaxelChatScope scope, uint32 senderNetId, uint32 partyId, uint32 tick, string text)
+    {
+        QuaxelChatMessage msg
+        msg.Scope = scope
+        msg.SenderNetId = senderNetId
+        msg.PartyId = partyId
+        msg.Tick = tick
+        uint8 [] utf8
+        QuaxelBytes.AppendText(utf8, text)
+        int n = (int)utf8.Len
+        if n > 160 { n = 160 }
+        msg.TextLength = n
+        for i : 0; i < n; i++ { msg.TextUtf8[i] = utf8[i] }
+        return msg
+    }
+
+    bool EncodeChat(QuaxelChatMessage msg, uint8 [256]& outBuf, int& outLen)
+    {
+        if msg.TextLength < 0 || msg.TextLength > 160 { return false }
+        int cur = 0
+        WriteU8(outBuf, cur, (uint8)msg.Scope)
+        WriteU32(outBuf, cur, msg.SenderNetId)
+        WriteU32(outBuf, cur, msg.PartyId)
+        WriteU32(outBuf, cur, msg.Tick)
+        WriteU8(outBuf, cur, (uint8)msg.TextLength)
+        for i : 0; i < msg.TextLength; i++ { WriteU8(outBuf, cur, msg.TextUtf8[i]) }
+        outLen = cur
+        return true
+    }
+
+    bool DecodeChat(uint8 [256]& buf, int len, QuaxelChatMessage& outMsg)
+    {
+        if len < 14 || len > 174 { return false }
+        int cur = 0
+        uint8 scopeRaw = ReadU8(buf, cur)
+        if !IsValid((QuaxelChatScope)scopeRaw) { return false }
+        outMsg.Scope = (QuaxelChatScope)scopeRaw
+        outMsg.SenderNetId = ReadU32(buf, cur)
+        outMsg.PartyId = ReadU32(buf, cur)
+        outMsg.Tick = ReadU32(buf, cur)
+        int textLen = (int)ReadU8(buf, cur)
+        if textLen < 0 || textLen > 160 || cur + textLen != len { return false }
+        outMsg.TextLength = textLen
+        for i : 0; i < textLen; i++ { outMsg.TextUtf8[i] = ReadU8(buf, cur) }
+        return true
+    }
+}
+T{
+    HubEventCodecsRoundTripCleanly()
+    {
+        uint8 [256] buf
+        int len = 0
+
+        QuaxelHubSpawnEvent sp
+        sp.NetId = (uint32)12
+        sp.ArchetypeId = (uint16)3
+        sp.Position = vec3(4.25, 0.0, -9.5)
+        sp.Yaw = (uint16)8192
+        T.IsTrue(QuaxelHubCodec.EncodeSpawn(sp, buf, len))
+        QuaxelHubSpawnEvent spOut
+        T.IsTrue(QuaxelHubCodec.DecodeSpawn(buf, len, spOut))
+        T.AreEqual(spOut.NetId, (uint32)12)
+        T.IsTrue((spOut.Position - sp.Position).Length() < 0.002)
+
+        QuaxelHubDespawnEvent ds
+        ds.NetId = (uint32)12
+        ds.Reason = QuaxelDespawnReason.LeftInterest
+        T.IsTrue(QuaxelHubCodec.EncodeDespawn(ds, buf, len))
+        QuaxelHubDespawnEvent dsOut
+        T.IsTrue(QuaxelHubCodec.DecodeDespawn(buf, len, dsOut))
+        T.AreEqual(dsOut.Reason, QuaxelDespawnReason.LeftInterest)
+
+        QuaxelChatMessage chat = QuaxelHubCodec.MakeChat(QuaxelChatScope.Party, (uint32)7, (uint32)2, (uint32)90, "ready for boss")
+        T.IsTrue(QuaxelHubCodec.EncodeChat(chat, buf, len))
+        QuaxelChatMessage chatOut
+        T.IsTrue(QuaxelHubCodec.DecodeChat(buf, len, chatOut))
+        T.AreEqual(chatOut.Scope, QuaxelChatScope.Party)
+        T.AreEqual(chatOut.TextLength, chat.TextLength)
+
+        QuaxelEmoteEvent em
+        em.SenderNetId = (uint32)7
+        em.EmoteId = (uint16)4
+        em.StartTick = (uint32)120
+        T.IsTrue(QuaxelHubCodec.EncodeEmote(em, buf, len))
+        QuaxelEmoteEvent emOut
+        T.IsTrue(QuaxelHubCodec.DecodeEmote(buf, len, emOut))
+        T.AreEqual((int)emOut.EmoteId, 4)
+        T.AreEqual(emOut.StartTick, (uint32)120)
+    }
+}

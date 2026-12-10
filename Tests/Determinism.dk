@@ -1,0 +1,138 @@
+// Recorded hashes for destruction and physics (Docs/Multiplayer.md section
+// 17). Every system that runs the simulation (Windows players, Linux servers,
+// the web) must reproduce them bit for bit, or clients and the server drift
+// apart. The constants were recorded on Windows; a Linux or web run that gives
+// a different value has found a platform difference. A deliberate change to
+// terrain, destruction or physics changes them too: record the new values and
+// say so in the change.
+QuaxelDeterminismHash
+#{
+    // FNV-1a over the four bytes of value, low byte first.
+    uint64 Mix(uint64 hash, uint32 value)
+    {
+        uint64 h = hash
+        for shift : 0; shift < 32; shift += 8 {
+            h = (h ^ (uint64)((value >> (uint32)shift) & (uint32)255)) * (uint64)1099511628211
+        }
+        return h
+    }
+
+    // Floats by their bits, so -0.0 and the last bit of rounding count.
+    uint64 MixVec(uint64 hash, vec3 v)
+    {
+        return Mix(Mix(Mix(hash, Bits(v.X)), Bits(v.Y)), Bits(v.Z))
+    }
+
+    uint64 MixQuat(uint64 hash, quat q)
+    {
+        return Mix(Mix(Mix(Mix(hash, Bits(q.X)), Bits(q.Y)), Bits(q.Z)), Bits(q.W))
+    }
+
+    uint64 Start() { return (uint64)14695981039346656037 }
+
+    // The breaks a server applies: every shape, on terrain and placements.
+    QuaxelBreakRequest Break(QuaxelBreakShape shape, vec3 origin, float radius, int power)
+    {
+        QuaxelBreakRequest request
+        request.Shape = shape
+        request.Origin = origin
+        request.End = origin + vec3(1.2, 0.3, -0.4)
+        request.Direction = vec3(0.6, -0.2, 0.77).Normalize()
+        request.Orientation = quat.FromEuler(0.3, 0.9, -0.2)
+        request.HalfExtents = vec3(0.7, 0.5, 0.4)
+        request.Radius = radius
+        request.InnerRadius = radius * 0.4
+        request.BreakPower = power
+        request.TargetFlags = QuaxelVoxelMaterial.All
+        request.AllowTerrainCarve = true
+        request.ImpulseMode = QuaxelImpulseMode.RadialOutward
+        request.ImpulseStrength = 4.0
+        request.UpwardLift = 3.0
+        request.ClumpSize = 5
+        return request
+    }
+}
+
+QuaxelDeterminismTests
+{
+}
+T{
+    // Section 10.1: the same break list gives the same chunk hashes everywhere.
+    DestructionMatchesRecordedHash()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        terrain.SpawnDebris = false
+        QuaxelTerrainConfig config
+        config.Seed = (uint)17
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        QuaxelBreakShape [5] shapes = {QuaxelBreakShape.Sphere, QuaxelBreakShape.Capsule, QuaxelBreakShape.OrientedBox, QuaxelBreakShape.Ring, QuaxelBreakShape.Cone}
+        uint64 hash = QuaxelDeterminismHash.Start()
+        for i : 0; i < 15; i++ {
+            float x = Math.Sin((float)i * 1.7) * 6.0
+            float z = Math.Cos((float)i * 2.3) * 6.0
+            vec3 origin = vec3(x, terrain.TerrainHeightAt(x, z) + 0.1 * (float)(i % 3), z)
+            QuaxelBreakRequest request = QuaxelDeterminismHash.Break(shapes[i % 5], origin, 0.6 + 0.15 * (float)(i % 4), 25 + 10 * (i % 4))
+            QuaxelBreakResult result = terrain.ApplyBreak(world, request)
+            hash = QuaxelDeterminismHash.Mix(hash, (uint32)result.TerrainColumnsCarved)
+        }
+        int changed = 0
+        for cx : -1; cx <= 1; cx++ {
+            for cz : -1; cz <= 1; cz++ {
+                uint64 chunk = terrain.HashChunk(world, cx, cz)
+                if chunk != (uint64)0 { changed++ }
+                hash = QuaxelDeterminismHash.Mix(QuaxelDeterminismHash.Mix(hash, (uint32)(chunk & (uint64)0xFFFFFFFF)), (uint32)(chunk >> (uint64)32))
+            }
+        }
+        T.IsTrue(changed > 0)
+        T.AreEqual(hash, (uint64)15653926804654293691)
+    }
+
+    // Bodies falling, colliding, stacking and going to sleep: positions,
+    // orientations and velocities every 20 steps.
+    PhysicsMatchesRecordedHash()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)7
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        float vox = 0.0625
+        vec3 half = vec3(3.0 * vox, 3.0 * vox, 3.0 * vox)
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        QuaxelDestructibleMaterial [3] materials = {QuaxelDestructibleMaterial.Wood(), QuaxelDestructibleMaterial.Stone(), QuaxelDestructibleMaterial.Masonry()}
+        int [] bodies
+        for i : 0; i < 6; i++ {
+            int volume = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+            T.IsTrue(volume >= 0)
+            for x : 0; x < 6; x++ | y : 0; y < 6; y++ | z : 0; z < 6; z++ {
+                world.SetVoxel(volume, x, y, z, 0x8a5a32)
+            }
+            vec3 start = vec3(-0.6 + 0.25 * (float)i, groundY + 0.4 + 0.45 * (float)i, 0.05 * (float)(i % 2))
+            quat spin = quat.FromEuler(0.2 * (float)i, 0.5, -0.3 * (float)i)
+            vec3 velocity = vec3(i % 2 == 0 ? 2.5 | -1.5, 0.5, 0.3 * (float)(i % 3))
+            vec3 angular = vec3(1.0, -0.5 * (float)i, 0.7)
+            int body = terrain.SpawnDebrisBody(world, volume, start, spin, vox, 216, half, materials[i % 3], velocity, angular)
+            T.IsTrue(body >= 0)
+            bodies += body
+        }
+        uint64 hash = QuaxelDeterminismHash.Start()
+        for step : 1; step <= 240; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+            if step % 20 == 0 {
+                for body : bodies {
+                    hash = QuaxelDeterminismHash.MixVec(hash, terrain.PhysicsBodies[body].Position)
+                    hash = QuaxelDeterminismHash.MixQuat(hash, terrain.PhysicsBodies[body].Orientation)
+                    hash = QuaxelDeterminismHash.MixVec(hash, terrain.PhysicsBodies[body].LinearVelocity)
+                    hash = QuaxelDeterminismHash.MixVec(hash, terrain.PhysicsBodies[body].AngularVelocity)
+                    hash = QuaxelDeterminismHash.Mix(hash, terrain.PhysicsBodies[body].Sleeping ? (uint32)1 | (uint32)0)
+                }
+            }
+        }
+        T.AreEqual(hash, (uint64)13138336106400183055)
+    }
+}

@@ -1,0 +1,53 @@
+// Typed characters and editing keys, in the order they came, for text fields.
+// Window messages fill it (WM_CHAR, and WM_KEYDOWN with the system's own key
+// repeat), so nothing typed while a frame takes long is lost, and characters
+// follow the keyboard's layout. The codes are those QuaxelTextInput names.
+QuaxelPlatformBackend
+#{
+    -int [256] TextQueue
+    -int TextHead
+    -int TextCount
+
+    -QueueText(int code)
+    {
+        // A full queue drops the newest; nobody types 256 keys in one frame.
+        if TextCount >= 256 { return }
+        TextQueue[(TextHead + TextCount) % 256] = code
+        TextCount++
+    }
+
+    // A character from WM_CHAR: printable ones, and Ctrl+C, Ctrl+V, Ctrl+X.
+    -QueueChar(uint64 unit)
+    {
+        int c = (int)(unit & (uint64)0xFFFF)
+        if c == 3 { QueueText(-1001) }
+        else if c == 24 { QueueText(-1002) }
+        else if c == 22 { QueueText(-1003) }
+        else if c >= 32 && c != 127 { QueueText(c) }
+    }
+
+    // A key from WM_KEYDOWN, when it is one a text field uses.
+    -QueueKey(uint64 virtualKey)
+    {
+        int k = (int)(virtualKey & (uint64)0xFF)
+        bool editing = k == 8 || k == 9 || k == 13 || k == 27 || (k >= 35 && k <= 40) || k == 46
+        if editing { QueueText(-k) }
+    }
+
+    int TakeTextEvent()
+    {
+        if TextCount == 0 { return 0 }
+        int code = TextQueue[TextHead]
+        TextHead = (TextHead + 1) % 256
+        TextCount--
+        return code
+    }
+
+    ClearTextEvents()
+    {
+        TextHead = 0
+        TextCount = 0
+    }
+
+    PushTextEvent(int code) { if code != 0 { QueueText(code) } }
+}

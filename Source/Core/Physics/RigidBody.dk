@@ -195,6 +195,10 @@ QuaxelRigidBody
 {
     int Id
     bool Alive
+    // False for client-only cosmetic debris; true for replicated gameplay bodies (Multiplayer.md section 10.3-10.4).
+    bool Gameplay
+    uint32 NetId
+    uint32 OwnerClientId
     int Node
     int Volume
     float VoxelSize = 0.0625

@@ -1,0 +1,330 @@
+// Server-only ownership, cheap validation, strike/fallback escalation, witness
+// evidence aggregation and outcome checks for Gameplay = true physics bodies
+// (Multiplayer.md section 10.4). The server relays & validates without stepping physics
+// except for bodies placed in Server fallback mode.
+
+QuaxelServerGameplayBody
+{
+    uint32 NetId
+    bool MultiPlayerStandable
+    QuaxelBodyOwnerKind OwnerKind = QuaxelBodyOwnerKind.None
+    uint32 OwnerClientId
+    QuaxelBodyNetState ValidatedState
+    // Hysteresis state (10 ticks candidate contact, 30 ticks owner no-contact).
+    int OwnerNoContactTicks
+    uint32 CandidateClientId
+    int CandidateContactTicks
+    // Witness tracking for the current witness round.
+    uint32 WitnessRoundTick
+    int WitnessAgreements
+    int WitnessDisagreements
+    int ConsecutiveUnanimousDisagreements
+    // Telemetry (section 17 metrics).
+    int OwnershipChanges
+    int RejectedUpdates
+    int TotalWitnessDisagreements
+}
+
+QuaxelClientStrikeRecord
+{
+    uint32 ClientId
+    int Strikes
+    bool Flagged
+}
+
+QuaxelServerGameplayBodies
+{
+    // Section 10.4 limits & validation bounds.
+    int MaxAwakeGameplayBodies = 32
+    float MaxLinearSpeed = 28.0
+    float MaxAngularSpeed = 18.0
+    float MaxContactDeltaV = 18.0
+    int ContactTransferTicks = 10
+    int OwnerReleaseTicks = 30
+    int StrikeThreshold = 3
+    int WitnessMinReporters = 2
+    int WitnessFlagRounds = 2
+
+    QuaxelServerGameplayBody [] Bodies
+    QuaxelClientStrikeRecord [] Strikes
+
+    Reset()
+    {
+        while Bodies.Len > 0 { Bodies-- }
+        while Strikes.Len > 0 { Strikes-- }
+    }
+
+    int FindBodyIndex(uint32 netId)
+    {
+        for i : 0; i < Bodies.Len; i++ {
+            if Bodies[i].NetId == netId { return (int)i }
+        }
+        return -1
+    }
+
+    int AwakeBodyCount()
+    {
+        int n = 0
+        for i : 0; i < Bodies.Len; i++ {
+            if !Bodies[i].ValidatedState.Sleeping { n++ }
+        }
+        return n
+    }
+
+    bool IsClientFlagged(uint32 clientId)
+    {
+        for i : 0; i < Strikes.Len; i++ {
+            if Strikes[i].ClientId == clientId { return Strikes[i].Flagged }
+        }
+        return false
+    }
+
+    int StrikesFor(uint32 clientId)
+    {
+        for i : 0; i < Strikes.Len; i++ {
+            if Strikes[i].ClientId == clientId { return Strikes[i].Strikes }
+        }
+        return 0
+    }
+
+    // Registers a gameplay physics body. Bodies other players stand on (e.g. bridges)
+    // are always server-owned; other bodies start unowned (sleeping) or owned by an initial client.
+    bool RegisterBody(uint32 netId, QuaxelBodyNetState initial, bool multiPlayerStandable)
+    {
+        if netId == (uint32)0 || FindBodyIndex(netId) >= 0 { return false }
+        if !initial.Sleeping && AwakeBodyCount() >= MaxAwakeGameplayBodies { return false }
+
+        QuaxelServerGameplayBody b
+        b.NetId = netId
+        b.MultiPlayerStandable = multiPlayerStandable
+        b.ValidatedState = initial
+        b.ValidatedState.NetId = netId
+        b.OwnerKind = multiPlayerStandable ? QuaxelBodyOwnerKind.Server | QuaxelBodyOwnerKind.None
+        b.OwnerClientId = (uint32)0
+        Bodies += b
+        return true
+    }
+
+    // Updates contact hysteresis and assigns/transfers ownership without flip-flopping.
+    // Transfers only after a new candidate has >= 10 ticks of contact OR current owner
+    // has >= 30 ticks with no contact (Multiplayer.md section 10.4).
+    bool UpdateOwnership(uint32 netId, uint32 tick, uint32 contactingClientId, bool ownerHasContact, QuaxelBodyOwnerChange& outChange)
+    {
+        outChange.Changed = false
+        int idx = FindBodyIndex(netId)
+        if idx < 0 { return false }
+
+        // Multi-player standable bodies and server-fallback bodies stay owned by the server.
+        if Bodies[idx].MultiPlayerStandable || Bodies[idx].OwnerKind == QuaxelBodyOwnerKind.Server {
+            return false
+        }
+
+        // Unowned body: assign immediately to the first non-flagged contacting client.
+        if Bodies[idx].OwnerKind == QuaxelBodyOwnerKind.None {
+            if contactingClientId == (uint32)0 || IsClientFlagged(contactingClientId) { return false }
+            return CommitOwnerChange(idx, QuaxelBodyOwnerKind.Client, contactingClientId, tick, outChange)
+        }
+
+        // Owned by a client: track owner idle ticks and candidate contact streak.
+        if ownerHasContact {
+            Bodies[idx].OwnerNoContactTicks = 0
+        } else {
+            Bodies[idx].OwnerNoContactTicks++
+        }
+
+        if contactingClientId != (uint32)0 && contactingClientId != Bodies[idx].OwnerClientId && !IsClientFlagged(contactingClientId) {
+            if Bodies[idx].CandidateClientId == contactingClientId {
+                Bodies[idx].CandidateContactTicks++
+            } else {
+                Bodies[idx].CandidateClientId = contactingClientId
+                Bodies[idx].CandidateContactTicks = 1
+            }
+
+            if Bodies[idx].CandidateContactTicks >= ContactTransferTicks || Bodies[idx].OwnerNoContactTicks >= OwnerReleaseTicks {
+                uint32 newOwner = Bodies[idx].CandidateClientId
+                Bodies[idx].CandidateClientId = (uint32)0
+                Bodies[idx].CandidateContactTicks = 0
+                Bodies[idx].OwnerNoContactTicks = 0
+                return CommitOwnerChange(idx, QuaxelBodyOwnerKind.Client, newOwner, tick, outChange)
+            }
+        } else {
+            Bodies[idx].CandidateClientId = (uint32)0
+            Bodies[idx].CandidateContactTicks = 0
+        }
+
+        // Put back to unowned when sleeping and idle for a full release window.
+        if Bodies[idx].ValidatedState.Sleeping && Bodies[idx].OwnerNoContactTicks >= OwnerReleaseTicks {
+            Bodies[idx].OwnerNoContactTicks = 0
+            return CommitOwnerChange(idx, QuaxelBodyOwnerKind.None, (uint32)0, tick, outChange)
+        }
+        return false
+    }
+
+    // Moves ownership to server fallback if the current owner disconnects mid-motion.
+    bool OnClientDisconnect(uint32 clientId, uint32 tick, QuaxelBodyOwnerChange& outChange)
+    {
+        outChange.Changed = false
+        for i : 0; i < Bodies.Len; i++ {
+            if Bodies[i].OwnerKind == QuaxelBodyOwnerKind.Client && Bodies[i].OwnerClientId == clientId {
+                QuaxelBodyOwnerKind nextKind = Bodies[i].ValidatedState.Sleeping ? QuaxelBodyOwnerKind.None | QuaxelBodyOwnerKind.Server
+                return CommitOwnerChange((int)i, nextKind, (uint32)0, tick, outChange)
+            }
+        }
+        return false
+    }
+
+    // Cheap validation of an owner's reported body state (no server physics step).
+    // Rejects speed/continuity/terrain/wake violations, returns last valid state for
+    // correction, records a strike, and escalates to Server fallback + flag at StrikeThreshold.
+    bool SubmitOwnerUpdate(uint32 senderClientId, QuaxelBodyNetState state, bool terrainBlocked, float terrainGroundY, bool wakeAuthorized, bool& outCorrectionNeeded, QuaxelBodyNetState& outLastValid, bool& outFallbackTriggered)
+    {
+        outCorrectionNeeded = false
+        outFallbackTriggered = false
+        int idx = FindBodyIndex(state.NetId)
+        if idx < 0 { return false }
+        if Bodies[idx].OwnerKind != QuaxelBodyOwnerKind.Client || Bodies[idx].OwnerClientId != senderClientId {
+            outCorrectionNeeded = true
+            outLastValid = Bodies[idx].ValidatedState
+            return false
+        }
+
+        QuaxelBodyNetState prev = Bodies[idx].ValidatedState
+        int tickDelta = state.Tick > prev.Tick ? (int)(state.Tick - prev.Tick) | 1
+        float dt = (float)tickDelta * (float)Quaxel.FixedDeltaSeconds()
+        if dt < 0.001 { dt = (float)Quaxel.FixedDeltaSeconds() }
+
+        bool valid = true
+        // 1. Speed caps (28 m/s linear, 18 rad/s angular).
+        float newSpeed = state.LinearVelocity.Length()
+        float prevSpeed = prev.LinearVelocity.Length()
+        if newSpeed > MaxLinearSpeed || state.AngularVelocity.Length() > MaxAngularSpeed {
+            valid = false
+        }
+        // 2. Bounded velocity change (gravity * dt + contact impulse).
+        float deltaV = (state.LinearVelocity - prev.LinearVelocity).Length()
+        if deltaV > 9.81 * dt + MaxContactDeltaV {
+            valid = false
+        }
+        // 3. Continuity: position must be reachable from last valid position (no teleporting).
+        float maxReach = (Math.Max(prevSpeed, newSpeed) + 2.0) * dt + 0.05
+        if (state.Position - prev.Position).Length() > maxReach {
+            valid = false
+        }
+        // 4. World terrain bounds (must not be inside solid terrain or below ground).
+        if terrainBlocked || state.Position.Y < terrainGroundY - 0.5 {
+            valid = false
+        }
+        // 5. Wake rules & awake body cap.
+        if prev.Sleeping && !state.Sleeping {
+            if !wakeAuthorized || AwakeBodyCount() >= MaxAwakeGameplayBodies {
+                valid = false
+            }
+        }
+
+        if !valid {
+            Bodies[idx].RejectedUpdates++
+            outCorrectionNeeded = true
+            outLastValid = prev
+            int strikes = RecordStrike(senderClientId)
+            if strikes >= StrikeThreshold {
+                FlagClient(senderClientId)
+                QuaxelBodyOwnerChange fallback
+                CommitOwnerChange(idx, QuaxelBodyOwnerKind.Server, (uint32)0, prev.Tick, fallback)
+                outFallbackTriggered = true
+            }
+            return false
+        }
+
+        Bodies[idx].ValidatedState = state
+        return true
+    }
+
+    // Processes a non-owner witness report (10 cm hash). Witnesses never change body state;
+    // repeated unanimous disagreement from >= WitnessMinReporters flags the owner.
+    bool SubmitWitness(QuaxelBodyWitnessReport report, bool& outOwnerFlagged)
+    {
+        outOwnerFlagged = false
+        int idx = FindBodyIndex(report.NetId)
+        if idx < 0 || Bodies[idx].OwnerKind != QuaxelBodyOwnerKind.Client { return false }
+        if report.WitnessClientId == Bodies[idx].OwnerClientId { return false }
+
+        if report.Tick != Bodies[idx].WitnessRoundTick {
+            Bodies[idx].WitnessRoundTick = report.Tick
+            Bodies[idx].WitnessAgreements = 0
+            Bodies[idx].WitnessDisagreements = 0
+        }
+
+        uint64 expectedHash = QuaxelBodyNetCodec.ComputeWitnessHash(Bodies[idx].ValidatedState.Position)
+        if report.PositionHash10Cm == expectedHash {
+            Bodies[idx].WitnessAgreements++
+            Bodies[idx].ConsecutiveUnanimousDisagreements = 0
+        } else {
+            Bodies[idx].WitnessDisagreements++
+            Bodies[idx].TotalWitnessDisagreements++
+            if Bodies[idx].WitnessAgreements == 0 && Bodies[idx].WitnessDisagreements >= WitnessMinReporters {
+                Bodies[idx].ConsecutiveUnanimousDisagreements++
+                if Bodies[idx].ConsecutiveUnanimousDisagreements >= WitnessFlagRounds {
+                    FlagClient(Bodies[idx].OwnerClientId)
+                    outOwnerFlagged = true
+                }
+            }
+        }
+        return true
+    }
+
+    // Server-decided gameplay outcome check strictly from ValidatedState (section 10.4):
+    // e.g. "was the rolling boulder within hitRadius of the enemy moving >= minSpeed?"
+    bool CheckOutcomeImpact(uint32 netId, vec3 targetPosition, float hitRadius, float minSpeedMetersPerSec)
+    {
+        int idx = FindBodyIndex(netId)
+        if idx < 0 || Bodies[idx].ValidatedState.Sleeping { return false }
+        float dist = (Bodies[idx].ValidatedState.Position - targetPosition).Length()
+        float speed = Bodies[idx].ValidatedState.LinearVelocity.Length()
+        return dist <= hitRadius && speed >= minSpeedMetersPerSec
+    }
+
+    -bool CommitOwnerChange(int idx, QuaxelBodyOwnerKind newKind, uint32 newClientId, uint32 tick, QuaxelBodyOwnerChange& outChange)
+    {
+        Bodies[idx].OwnerKind = newKind
+        Bodies[idx].OwnerClientId = newClientId
+        Bodies[idx].OwnershipChanges++
+        outChange.Changed = true
+        outChange.NetId = Bodies[idx].NetId
+        outChange.OwnerKind = newKind
+        outChange.OwnerClientId = newClientId
+        outChange.FromTick = tick
+        outChange.State = Bodies[idx].ValidatedState
+        return true
+    }
+
+    -int RecordStrike(uint32 clientId)
+    {
+        for i : 0; i < Strikes.Len; i++ {
+            if Strikes[i].ClientId == clientId {
+                Strikes[i].Strikes++
+                return Strikes[i].Strikes
+            }
+        }
+        QuaxelClientStrikeRecord rec
+        rec.ClientId = clientId
+        rec.Strikes = 1
+        rec.Flagged = false
+        Strikes += rec
+        return 1
+    }
+
+    -FlagClient(uint32 clientId)
+    {
+        for i : 0; i < Strikes.Len; i++ {
+            if Strikes[i].ClientId == clientId {
+                Strikes[i].Flagged = true
+                return
+            }
+        }
+        QuaxelClientStrikeRecord rec
+        rec.ClientId = clientId
+        rec.Strikes = 0
+        rec.Flagged = true
+        Strikes += rec
+    }
+}

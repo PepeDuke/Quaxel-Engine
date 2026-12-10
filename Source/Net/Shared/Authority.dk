@@ -1,0 +1,59 @@
+// Shared authority contract for outcomes owned by the ledger or local offline saves
+// (Multiplayer.md section 13). Offline uses LocalAuthority; online solo, hubs and
+// co-op instances route through a remote/server authority using the same calls.
+
+QuaxelAreaTicket
+{
+    bool Accepted
+    uint32 AreaId
+    uint64 InstanceId
+    uint64 AreaSeed
+}
+
+QuaxelAuthorityRequestKind : uint8
+#@{
+    None,
+    EnterArea,
+    ReportKill,
+    PickupItem,
+    MoveItem,
+    QuestStepCompleted
+}
+
+// Base authority interface. Derived types implement local offline persistence or
+// ledger-backed transactional calls.
+QuaxelAuthority
+{
+    bool IsOnline() { return false }
+
+    QuaxelAreaTicket EnterArea(uint32 areaId, uint64 requestId)
+    {
+        QuaxelAreaTicket ticket
+        ticket.Accepted = true
+        ticket.AreaId = areaId
+        ticket.InstanceId = requestId
+        ticket.AreaSeed = (uint64)areaId * (uint64)2654435761 + (uint64)1
+        return ticket
+    }
+
+    bool ReportKill(uint64 instanceId, uint32 monsterId, uint32 tick, uint64 requestId)
+    {
+        return instanceId != (uint64)0 && monsterId != (uint32)0
+    }
+
+    bool QuestStepCompleted(uint32 characterId, uint32 questId, int step, uint64 requestId)
+    {
+        return characterId != (uint32)0 && questId != (uint32)0 && step >= 0
+    }
+}
+T{
+    DefaultOfflineAuthorityIssuesAreaTicket()
+    {
+        QuaxelAuthority authority
+        T.IsFalse(authority.IsOnline())
+        QuaxelAreaTicket ticket = authority.EnterArea((uint32)7, (uint64)99)
+        T.IsTrue(ticket.Accepted)
+        T.AreEqual(ticket.AreaId, (uint32)7)
+        T.AreEqual(ticket.InstanceId, (uint64)99)
+    }
+}

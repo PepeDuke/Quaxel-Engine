@@ -38,6 +38,29 @@ EM_JS(int, qx_resize_window, (int w, int h, int *state), {
 int qx_window(const char16_t *title, int w, int h) { return qx_open_window(title, w, h, input_state); }
 int qx_resize(int w, int h) { return qx_resize_window(w, h, input_state); }
 EM_JS(int, qx_icon, (const char16_t *path), { return Quaxel.icon(UTF16ToString(Number(path)), FS); });
+// Pasting arrives as a browser paste event, kept until the game takes it.
+EM_JS(int, qx_read_clipboard, (char16_t *out, int max), {
+    const text = Quaxel.pasted || '';
+    Quaxel.pasted = '';
+    const n = Math.min(text.length, max);
+    const at = Number(out) / 2;
+    for (let i = 0; i < n; i++) HEAPU16[at + i] = text.charCodeAt(i);
+    return n;
+});
+EM_JS(int, qx_write_clipboard, (const char16_t *text), {
+    if (!navigator.clipboard) return 0;
+    navigator.clipboard.writeText(UTF16ToString(Number(text))).catch(() => {});
+    return 1;
+});
+// Typed characters and editing keys, queued by browser.js in the order they came.
+EM_JS(int, qx_take_text, (void), {
+    const queue = Quaxel.textQueue;
+    return queue && queue.length ? queue.shift() : 0;
+});
+EM_JS(void, qx_clear_text, (void), { Quaxel.textQueue = []; });
+EM_JS(void, qx_push_text, (int code), {
+    (Quaxel.textQueue ||= []).push(code);
+});
 int qx_input(int index) {
     if (index < 0 || index >= 264) return 0;
     int value = input_state[index];

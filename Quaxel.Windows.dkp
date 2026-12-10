@@ -11,9 +11,13 @@ sources = ["Source/Platform/Api/**/*.dk", "Tests/Windows.dk"]
 depends = ["quaxel_platform_backend"]
 
 [modules.quaxel_engine]
-sources = ["Source/Engine/**/*.dk", "Source/Platform/Native/AudioThread.dk", "Tests/EffectGpu.dk"]
-depends = ["quaxel_core", "quaxel_platform"]
+sources = ["Source/Engine/**/*.dk", "Source/Platform/Native/AudioThread.dk", "Source/Platform/Native/Windows/Thread.dk", "Tests/EffectGpu.dk", "Tests/Determinism.dk"]
+depends = ["quaxel_core", "quaxel_platform", "quaxel_net_shared"]
 
 [modules.quaxel_platform_backend]
 sources = ["Source/Platform/Windows/**/*.dk", "Tests/VoxelGpu.dk"]
 libraries = ["Kernel32", "User32", "Winmm", ".duck/vulkan/vulkan-1.lib"]
+
+[modules.quaxel_net_client]
+sources = ["Source/Net/Client/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]

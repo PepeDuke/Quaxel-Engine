@@ -1,0 +1,168 @@
+// Client-only projectile tracker: spawns local predicted arrows immediately,
+// merges matching authoritative server spawns by (OwnerNetId, SpawnTick, ActionSeq)
+// with smooth visual blending, and fast-forwards enemy/remote projectiles from a
+// single spawn event with no per-tick snapshots (Multiplayer.md section 11).
+
+QuaxelClientProjectile
+{
+    QuaxelProjectileState State
+    bool Confirmed
+    vec3 BlendOffset
+}
+
+QuaxelClientProjectileTracker
+{
+    QuaxelClientProjectile [] Projectiles
+    // Visual blend decay window when merging predicted projectile into authoritative one.
+    float BlendDecaySeconds = 0.08
+    int MergedCount
+
+    Reset()
+    {
+        while Projectiles.Len > 0 { Projectiles-- }
+        MergedCount = 0
+    }
+
+    int ActiveCount()
+    {
+        int n = 0
+        for i : 0; i < Projectiles.Len; i++ {
+            if Projectiles[i].State.Active { n++ }
+        }
+        return n
+    }
+
+    // Spawns a local player's predicted projectile immediately on input with zero RTT delay.
+    int SpawnPredicted(uint32 ownerNetId, uint32 spawnTick, uint8 actionSeq, vec3 origin, vec3 direction, float speed, float radius, float maxRange)
+    {
+        QuaxelProjectileSpawnEvent ev
+        ev.ProjectileNetId = (uint32)0
+        ev.OwnerNetId = ownerNetId
+        ev.SpawnTick = spawnTick
+        ev.ActionSeq = actionSeq
+        ev.IsEnemyProjectile = false
+        ev.Origin = origin
+        ev.Direction = direction
+        ev.Speed = speed
+        ev.Radius = radius
+        ev.MaxRange = maxRange
+
+        QuaxelClientProjectile entry
+        entry.State = QuaxelProjectileSim.FromSpawn(ev)
+        entry.Confirmed = false
+        entry.BlendOffset = vec3(0.0, 0.0, 0.0)
+        return (int)(Projectiles += entry)
+    }
+
+    // Handles an authoritative server projectile spawn.
+    // - If an unconfirmed local prediction matches (OwnerNetId, SpawnTick, ActionSeq),
+    //   blends into it without spawning a duplicate.
+    // - Otherwise spawns and fast-forwards from ev.SpawnTick to currentTick.
+    int OnAuthoritativeSpawn(QuaxelProjectileSpawnEvent ev, uint32 currentTick, float dt)
+    {
+        QuaxelProjectileState authState = QuaxelProjectileSim.FastForward(ev, currentTick, dt)
+
+        // Match predicted local projectile by (OwnerNetId, SpawnTick, ActionSeq).
+        if !ev.IsEnemyProjectile {
+            for i : 0; i < Projectiles.Len; i++ {
+                if !Projectiles[i].State.Active || Projectiles[i].Confirmed { continue }
+                if Projectiles[i].State.OwnerNetId == ev.OwnerNetId && Projectiles[i].State.SpawnTick == ev.SpawnTick && Projectiles[i].State.ActionSeq == ev.ActionSeq {
+                    vec3 oldVisual = Projectiles[i].State.Position + Projectiles[i].BlendOffset
+                    Projectiles[i].State = authState
+                    Projectiles[i].Confirmed = true
+                    Projectiles[i].BlendOffset = oldVisual - authState.Position
+                    MergedCount++
+                    return (int)i
+                }
+            }
+        }
+
+        if !authState.Active { return -1 }
+        QuaxelClientProjectile entry
+        entry.State = authState
+        entry.Confirmed = true
+        entry.BlendOffset = vec3(0.0, 0.0, 0.0)
+        return (int)(Projectiles += entry)
+    }
+
+    bool DespawnByNetId(uint32 projectileNetId)
+    {
+        if projectileNetId == (uint32)0 { return false }
+        for i : 0; i < Projectiles.Len; i++ {
+            if Projectiles[i].State.Active && Projectiles[i].State.ProjectileNetId == projectileNetId {
+                Projectiles[i].State.Active = false
+                return true
+            }
+        }
+        return false
+    }
+
+    vec3 VisualPosition(int index)
+    {
+        if index < 0 || index >= (int)Projectiles.Len { return vec3(0.0, 0.0, 0.0) }
+        return Projectiles[index].State.Position + Projectiles[index].BlendOffset
+    }
+
+    // Steps all active projectiles and decays visual blend offsets.
+    StepAll(float dt)
+    {
+        float decay = BlendDecaySeconds > 0.0 ? Math.Exp(-dt / (BlendDecaySeconds * 0.35)) | 0.0
+        for i : (int)Projectiles.Len - 1; i >= 0; i-- {
+            if !Projectiles[i].State.Active {
+                Projectiles -= [i]
+                continue
+            }
+            Projectiles[i].State = QuaxelProjectileSim.Step(Projectiles[i].State, dt)
+            Projectiles[i].BlendOffset = Projectiles[i].BlendOffset * decay
+            if Projectiles[i].BlendOffset.Length() < 0.0005 {
+                Projectiles[i].BlendOffset = vec3(0.0, 0.0, 0.0)
+            }
+            if !Projectiles[i].State.Active { Projectiles -= [i] }
+        }
+    }
+}
+T{
+    PredictedProjectileMergesWithAuthoritativeAndEnemyFastForwards()
+    {
+        QuaxelClientProjectileTracker tracker
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+
+        // Local player predicts arrow at tick 10 and simulates 6 ticks while packet is in flight.
+        int idx = tracker.SpawnPredicted((uint32)1, (uint32)10, (uint8)2, vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), 18.0, 0.25, 30.0)
+        for t : 0; t < 6; t++ { tracker.StepAll(dt) }
+        T.AreEqual(tracker.ActiveCount(), 1)
+
+        // Authoritative spawn arrives at tick 16 with slightly shifted origin (+0.1 m X):
+        // must merge into the existing projectile (still ActiveCount == 1) and blend smoothly.
+        QuaxelProjectileSpawnEvent auth
+        auth.ProjectileNetId = (uint32)99
+        auth.OwnerNetId = (uint32)1
+        auth.SpawnTick = (uint32)10
+        auth.ActionSeq = (uint8)2
+        auth.Origin = vec3(0.1, 1.0, 0.0)
+        auth.Direction = vec3(0.0, 0.0, 1.0)
+        auth.Speed = 18.0
+        auth.Radius = 0.25
+        auth.MaxRange = 30.0
+        tracker.OnAuthoritativeSpawn(auth, (uint32)16, dt)
+        T.AreEqual(tracker.ActiveCount(), 1)
+        T.AreEqual(tracker.MergedCount, 1)
+        T.IsTrue(Math.Abs(tracker.Projectiles[0].BlendOffset.X + 0.1) < 0.005)
+
+        // Enemy projectile from tick 10 arrives at tick 16 -> spawns and fast-forwards 6 ticks (1.8 m).
+        QuaxelProjectileSpawnEvent enemyEv
+        enemyEv.ProjectileNetId = (uint32)100
+        enemyEv.OwnerNetId = (uint32)50
+        enemyEv.SpawnTick = (uint32)10
+        enemyEv.IsEnemyProjectile = true
+        enemyEv.Origin = vec3(5.0, 1.0, 10.0)
+        enemyEv.Direction = vec3(0.0, 0.0, -1.0)
+        enemyEv.Speed = 18.0
+        enemyEv.Radius = 0.25
+        enemyEv.MaxRange = 30.0
+        int eIdx = tracker.OnAuthoritativeSpawn(enemyEv, (uint32)16, dt)
+        T.AreEqual(tracker.ActiveCount(), 2)
+        vec3 enemyPos = tracker.VisualPosition(eIdx)
+        T.IsTrue(Math.Abs(enemyPos.Z - 8.2) < 0.05)
+    }
+}

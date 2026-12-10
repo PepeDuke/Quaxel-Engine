@@ -1,0 +1,95 @@
+// Maps server-issued 32-bit NetIds to local QuaxelWorld node ids (Multiplayer.md section 14).
+// Local node ids are never sent over the network.
+
+QuaxelNetEntityMap
+{
+    -uint32 [] NetIds
+    -int [] LocalNodes
+
+    Clear()
+    {
+        while NetIds.Len > 0 { NetIds-- }
+        while LocalNodes.Len > 0 { LocalNodes-- }
+    }
+
+    int Count() { return (int)NetIds.Len }
+
+    // Associates netId with localNode, updating the mapping if netId already exists.
+    Bind(uint32 netId, int localNode)
+    {
+        if netId == (uint32)0 { return }
+        int count = (int)NetIds.Len
+        for i : 0; i < count; i++ {
+            if NetIds[i] == netId {
+                LocalNodes[i] = localNode
+                return
+            }
+        }
+        NetIds += netId
+        LocalNodes += localNode
+    }
+
+    // Removes the mapping for netId. Returns true when a binding existed.
+    bool Unbind(uint32 netId)
+    {
+        int count = (int)NetIds.Len
+        for i : 0; i < count; i++ {
+            if NetIds[i] == netId {
+                int last = count - 1
+                if i != last {
+                    NetIds[i] = NetIds[last]
+                    LocalNodes[i] = LocalNodes[last]
+                }
+                NetIds--
+                LocalNodes--
+                return true
+            }
+        }
+        return false
+    }
+
+    // Returns the local world node id for netId, or 0 if not mapped.
+    int FindNode(uint32 netId)
+    {
+        int count = (int)NetIds.Len
+        for i : 0; i < count; i++ {
+            if NetIds[i] == netId { return LocalNodes[i] }
+        }
+        return 0
+    }
+
+    // Returns the NetId for a local world node, or 0 if it is local-only (effects, debris, UI).
+    uint32 FindNetId(int localNode)
+    {
+        if localNode <= 0 { return (uint32)0 }
+        int count = (int)LocalNodes.Len
+        for i : 0; i < count; i++ {
+            if LocalNodes[i] == localNode { return NetIds[i] }
+        }
+        return (uint32)0
+    }
+}
+T{
+    BindLookupAndUnbindPreserveRemainingEntries()
+    {
+        QuaxelNetEntityMap map
+        map.Bind((uint32)10, 101)
+        map.Bind((uint32)20, 202)
+        map.Bind((uint32)30, 303)
+        T.AreEqual(map.Count(), 3)
+        T.AreEqual(map.FindNode((uint32)20), 202)
+        T.AreEqual(map.FindNetId(303), (uint32)30)
+
+        map.Bind((uint32)20, 222)
+        T.AreEqual(map.Count(), 3)
+        T.AreEqual(map.FindNode((uint32)20), 222)
+
+        T.IsTrue(map.Unbind((uint32)10))
+        T.AreEqual(map.Count(), 2)
+        T.AreEqual(map.FindNode((uint32)10), 0)
+        T.AreEqual(map.FindNode((uint32)30), 303)
+
+        map.Clear()
+        T.AreEqual(map.Count(), 0)
+    }
+}

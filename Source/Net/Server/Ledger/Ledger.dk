@@ -1,0 +1,412 @@
+// Server-only transactional item & balance ledger with append-only journal,
+// optimistic version checks, idempotent RequestIds, debt settlement, two-step
+// escrow trades, cascade unwind and invariant audits (Multiplayer.md section 13).
+
+QuaxelLedger
+{
+    QuaxelLedgerItem [] Items
+    QuaxelLedgerBalance [] Balances
+    QuaxelLedgerTx [] Transactions
+    QuaxelJournalEntry [] Journal
+    QuaxelLedgerEscrow [] Escrows
+    -uint64 [] ClosedInstances
+    -uint64 NextTxId = 1
+    -uint64 NextItemLo = 1
+    -uint64 NextTradeId = 1
+
+    Reset()
+    {
+        while Items.Len > 0 { Items-- }
+        while Balances.Len > 0 { Balances-- }
+        while Transactions.Len > 0 { Transactions-- }
+        while Journal.Len > 0 { Journal-- }
+        while Escrows.Len > 0 { Escrows-- }
+        while ClosedInstances.Len > 0 { ClosedInstances-- }
+        NextTxId = (uint64)1
+        NextItemLo = (uint64)1
+        NextTradeId = (uint64)1
+    }
+
+    int ItemCount() { return (int)Items.Len }
+    int TxCount() { return (int)Transactions.Len }
+    int JournalCount() { return (int)Journal.Len }
+
+    int FindItemIndex(QuaxelItemId id)
+    {
+        if id.IsZero() { return -1 }
+        int count = (int)Items.Len
+        for i : 0; i < count; i++ {
+            if Items[i].Id.Equals(id) { return i }
+        }
+        return -1
+    }
+
+    bool GetItem(QuaxelItemId id, QuaxelLedgerItem& outItem)
+    {
+        int idx = FindItemIndex(id)
+        if idx < 0 { return false }
+        outItem = Items[idx]
+        return true
+    }
+
+    int FindBalanceIndex(uint64 ownerId, uint32 currencyId)
+    {
+        int count = (int)Balances.Len
+        for i : 0; i < count; i++ {
+            if Balances[i].OwnerId == ownerId && Balances[i].CurrencyId == currencyId { return i }
+        }
+        return -1
+    }
+
+    long GetBalance(uint64 ownerId, uint32 currencyId)
+    {
+        int idx = FindBalanceIndex(ownerId, currencyId)
+        return idx >= 0 ? Balances[idx].Amount | 0
+    }
+
+    long GetDebt(uint64 ownerId, uint32 currencyId)
+    {
+        int idx = FindBalanceIndex(ownerId, currencyId)
+        return idx >= 0 ? Balances[idx].Debt | 0
+    }
+
+    bool IsInstanceClosed(uint64 instanceId)
+    {
+        int count = (int)ClosedInstances.Len
+        for i : 0; i < count; i++ {
+            if ClosedInstances[i] == instanceId { return true }
+        }
+        return false
+    }
+
+    // Looks up a previously committed idempotent request for (actorId, requestId).
+    int FindIdempotentTx(uint64 actorId, uint64 requestId)
+    {
+        if requestId == (uint64)0 { return -1 }
+        int count = (int)Transactions.Len
+        for i : 0; i < count; i++ {
+            if Transactions[i].ActorId == actorId && Transactions[i].RequestId == requestId {
+                return i
+            }
+        }
+        return -1
+    }
+
+    int FindTxIndex(uint64 txId)
+    {
+        int count = (int)Transactions.Len
+        for i : 0; i < count; i++ {
+            if Transactions[i].TxId == txId { return i }
+        }
+        return -1
+    }
+
+    -QuaxelItemId AllocateItemId(uint64 txId)
+    {
+        QuaxelItemId id
+        id.Hi = txId
+        id.Lo = NextItemLo
+        NextItemLo = NextItemLo + (uint64)1
+        return id
+    }
+
+    -uint64 AllocateTxId()
+    {
+        uint64 id = NextTxId
+        NextTxId = NextTxId + (uint64)1
+        return id
+    }
+
+    -int EnsureBalanceSlot(uint64 ownerId, uint32 currencyId)
+    {
+        int idx = FindBalanceIndex(ownerId, currencyId)
+        if idx >= 0 { return idx }
+        QuaxelLedgerBalance b
+        b.OwnerId = ownerId
+        b.CurrencyId = currencyId
+        b.Amount = 0
+        b.Debt = 0
+        b.Version = (uint64)0
+        return (int)(Balances += b)
+    }
+
+    // Applies a currency credit/debit and appends the BalanceChanged journal entry.
+    // Incoming credits automatically settle recorded Debt first.
+    // When allowDebt is true (cascade unwind only), shortfalls become Debt so Amount stays >= 0.
+    -ApplyBalanceDelta(uint64 txId, uint64 ownerId, uint32 currencyId, long delta, bool economyMintOrSink, bool allowDebt)
+    {
+        int idx = EnsureBalanceSlot(ownerId, currencyId)
+        long appliedBalance = 0
+        long appliedDebt = 0
+
+        if delta > 0 {
+            long remaining = delta
+            if Balances[idx].Debt > 0 {
+                long pay = remaining < Balances[idx].Debt ? remaining | Balances[idx].Debt
+                Balances[idx].Debt -= pay
+                appliedDebt = -pay
+                remaining -= pay
+            }
+            Balances[idx].Amount += remaining
+            appliedBalance = remaining
+        } else if delta < 0 {
+            long cost = -delta
+            if Balances[idx].Amount >= cost {
+                Balances[idx].Amount -= cost
+                appliedBalance = -cost
+            } else if allowDebt {
+                long avail = Balances[idx].Amount
+                long shortfall = cost - avail
+                Balances[idx].Amount = 0
+                Balances[idx].Debt += shortfall
+                appliedBalance = -avail
+                appliedDebt = shortfall
+            }
+        }
+        uint64 prevVer = Balances[idx].Version
+        Balances[idx].Version = prevVer + (uint64)1
+
+        QuaxelJournalEntry entry
+        entry.TxId = txId
+        entry.Kind = QuaxelJournalEntryKind.BalanceChanged
+        entry.BalanceOwnerId = ownerId
+        entry.CurrencyId = currencyId
+        entry.BalanceDelta = appliedBalance
+        entry.DebtDelta = appliedDebt
+        entry.PrevVersion = prevVer
+        entry.NextVersion = Balances[idx].Version
+        entry.EconomyMintOrSink = economyMintOrSink
+        Journal += entry
+    }
+
+    // Mints a brand-new item inside a committed ledger transaction (loot roll, quest reward, vendor).
+    bool MintItem(uint64 actorId, uint64 requestId, double nowSec, QuaxelTxKind kind, QuaxelItemOwnerKind ownerKind, uint64 ownerId, int slot, uint32 templateId, uint64 rollSeed, uint32 areaId, uint64 instanceId, uint64& outTxId, QuaxelItemId& outItemId)
+    {
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outTxId = Transactions[prev].TxId
+            outItemId = Transactions[prev].ResultItemId
+            return true
+        }
+        if ownerKind == QuaxelItemOwnerKind.Void || templateId == (uint32)0 { return false }
+        if ownerKind == QuaxelItemOwnerKind.Ground && IsInstanceClosed(instanceId) { return false }
+
+        uint64 txId = AllocateTxId()
+        QuaxelItemId itemId = AllocateItemId(txId)
+        int entryStart = (int)Journal.Len
+
+        QuaxelLedgerItem item
+        item.Id = itemId
+        item.TemplateId = templateId
+        item.RollSeed = rollSeed
+        item.CreatedByTxId = txId
+        item.SourceAreaId = areaId
+        item.SourceInstanceId = instanceId
+        item.OwnerKind = ownerKind
+        item.OwnerId = ownerId
+        item.LocationSlot = slot
+        item.Version = (uint64)1
+        item.Status = QuaxelItemStatus.Live
+        Items += item
+
+        QuaxelJournalEntry entry
+        entry.TxId = txId
+        entry.Kind = QuaxelJournalEntryKind.ItemCreated
+        entry.ItemId = itemId
+        entry.TemplateId = templateId
+        entry.RollSeed = rollSeed
+        entry.SourceAreaId = areaId
+        entry.SourceInstanceId = instanceId
+        entry.ToOwnerKind = ownerKind
+        entry.ToOwnerId = ownerId
+        entry.ToSlot = slot
+        entry.PrevVersion = (uint64)0
+        entry.NextVersion = (uint64)1
+        Journal += entry
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = kind
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = 1
+        tx.ResultItemId = itemId
+        Transactions += tx
+
+        outTxId = txId
+        outItemId = itemId
+        return true
+    }
+
+    // Version-checked item move (pickup, equip, stash, drop). Aborts if owner or version differs.
+    bool MoveItem(uint64 actorId, uint64 requestId, double nowSec, QuaxelTxKind kind, QuaxelItemId itemId, QuaxelItemOwnerKind expectedOwnerKind, uint64 expectedOwnerId, uint64 expectedVersion, QuaxelItemOwnerKind toOwnerKind, uint64 toOwnerId, int toSlot, uint64& outTxId)
+    {
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outTxId = Transactions[prev].TxId
+            return true
+        }
+        int idx = FindItemIndex(itemId)
+        if idx < 0 { return false }
+        if Items[idx].Status != QuaxelItemStatus.Live { return false }
+        if Items[idx].OwnerKind != expectedOwnerKind || Items[idx].OwnerId != expectedOwnerId || Items[idx].Version != expectedVersion {
+            return false
+        }
+        if toOwnerKind == QuaxelItemOwnerKind.Ground && IsInstanceClosed(toOwnerId) { return false }
+
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        int fromSlot = Items[idx].LocationSlot
+        uint64 nextVer = expectedVersion + (uint64)1
+
+        Items[idx].OwnerKind = toOwnerKind
+        Items[idx].OwnerId = toOwnerId
+        Items[idx].LocationSlot = toSlot
+        Items[idx].Version = nextVer
+
+        QuaxelJournalEntry entry
+        entry.TxId = txId
+        entry.Kind = QuaxelJournalEntryKind.ItemMoved
+        entry.ItemId = itemId
+        entry.FromOwnerKind = expectedOwnerKind
+        entry.FromOwnerId = expectedOwnerId
+        entry.FromSlot = fromSlot
+        entry.ToOwnerKind = toOwnerKind
+        entry.ToOwnerId = toOwnerId
+        entry.ToSlot = toSlot
+        entry.PrevVersion = expectedVersion
+        entry.NextVersion = nextVer
+        Journal += entry
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = kind
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = 1
+        Transactions += tx
+
+        outTxId = txId
+        return true
+    }
+
+    // Credits currency entering the economy (loot gold, vendor sale, quest reward).
+    // Automatically pays down any recorded Debt first.
+    bool CreditCurrency(uint64 actorId, uint64 requestId, double nowSec, uint64 ownerId, uint32 currencyId, long amount, uint64& outTxId)
+    {
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outTxId = Transactions[prev].TxId
+            return true
+        }
+        if amount <= 0 { return false }
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        ApplyBalanceDelta(txId, ownerId, currencyId, amount, true, false)
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = QuaxelTxKind.BalanceCredit
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = 1
+        Transactions += tx
+        outTxId = txId
+        return true
+    }
+
+    // Debits currency leaving the economy (vendor purchase, repair, crafting fee).
+    // Rejects atomically if the owner's balance is below `amount`.
+    bool DebitCurrency(uint64 actorId, uint64 requestId, double nowSec, uint64 ownerId, uint32 currencyId, long amount, uint64& outTxId)
+    {
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outTxId = Transactions[prev].TxId
+            return true
+        }
+        if amount <= 0 || GetBalance(ownerId, currencyId) < amount { return false }
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        ApplyBalanceDelta(txId, ownerId, currencyId, -amount, true, false)
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = QuaxelTxKind.BalanceDebit
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = 1
+        Transactions += tx
+        outTxId = txId
+        return true
+    }
+
+    // Closes an instance and atomically destroys all unclaimed ground items belonging to it
+    // so they cannot be picked up later from a stale instance (section 13).
+    bool CloseInstanceGround(uint64 actorId, uint64 requestId, double nowSec, uint64 instanceId, uint64& outTxId)
+    {
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outTxId = Transactions[prev].TxId
+            return true
+        }
+        if instanceId == (uint64)0 { return false }
+        if !IsInstanceClosed(instanceId) { ClosedInstances += instanceId }
+
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        int count = (int)Items.Len
+        for i : 0; i < count; i++ {
+            if Items[i].Status == QuaxelItemStatus.Live && Items[i].OwnerKind == QuaxelItemOwnerKind.Ground && Items[i].OwnerId == instanceId {
+                uint64 prevVer = Items[i].Version
+                uint64 nextVer = prevVer + (uint64)1
+                QuaxelItemOwnerKind prevKind = Items[i].OwnerKind
+                uint64 prevOwner = Items[i].OwnerId
+                int prevSlot = Items[i].LocationSlot
+
+                Items[i].Status = QuaxelItemStatus.Destroyed
+                Items[i].OwnerKind = QuaxelItemOwnerKind.Void
+                Items[i].OwnerId = (uint64)0
+                Items[i].LocationSlot = 0
+                Items[i].Version = nextVer
+
+                QuaxelJournalEntry entry
+                entry.TxId = txId
+                entry.Kind = QuaxelJournalEntryKind.ItemDestroyed
+                entry.ItemId = Items[i].Id
+                entry.FromOwnerKind = prevKind
+                entry.FromOwnerId = prevOwner
+                entry.FromSlot = prevSlot
+                entry.ToOwnerKind = QuaxelItemOwnerKind.Void
+                entry.ToOwnerId = (uint64)0
+                entry.PrevVersion = prevVer
+                entry.NextVersion = nextVer
+                Journal += entry
+            }
+        }
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = QuaxelTxKind.InstanceCleanup
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = (int)Journal.Len - entryStart
+        Transactions += tx
+        outTxId = txId
+        return true
+    }
+}

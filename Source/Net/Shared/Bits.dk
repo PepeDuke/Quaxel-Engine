@@ -1,0 +1,269 @@
+// Bit-level packet writer/reader with varints, 1 mm quantized positions and
+// smallest-three 32-bit quaternion packing (Multiplayer.md sections 10.4, 16, 20).
+
+QuaxelNetBitWriter
+{
+    uint8 [1200] Data
+    int ByteLength
+    -uint64 Scratch
+    -int ScratchBits
+    bool Overflow
+
+    Reset()
+    {
+        ByteLength = 0
+        Scratch = (uint64)0
+        ScratchBits = 0
+        Overflow = false
+    }
+
+    int TotalBits() { return ByteLength * 8 + ScratchBits }
+
+    WriteBits(uint32 value, int bitCount)
+    {
+        if bitCount <= 0 || bitCount > 32 || Overflow { return }
+        uint64 mask = bitCount == 32 ? (uint64)0xFFFFFFFF | (((uint64)1 << (uint64)bitCount) - (uint64)1)
+        Scratch = Scratch | (((uint64)value & mask) << (uint64)ScratchBits)
+        ScratchBits += bitCount
+        while ScratchBits >= 8 {
+            if ByteLength >= Data.Len {
+                Overflow = true
+                return
+            }
+            Data[ByteLength] = (uint8)(Scratch & (uint64)255)
+            ByteLength++
+            Scratch = Scratch >> (uint64)8
+            ScratchBits -= 8
+        }
+    }
+
+    WriteBool(bool value) { WriteBits(value ? (uint32)1 | (uint32)0, 1) }
+
+    WriteU8(uint8 value) { WriteBits((uint32)value, 8) }
+
+    WriteU16(uint16 value) { WriteBits((uint32)value, 16) }
+
+    WriteI16(int16 value) { WriteBits((uint32)(uint16)value, 16) }
+
+    WriteU32(uint32 value) { WriteBits(value, 32) }
+
+    // 7-bit LEB128 unsigned varint.
+    WriteVarU32(uint32 value)
+    {
+        uint32 v = value
+        while v >= (uint32)128 {
+            WriteBits((v & (uint32)127) | (uint32)128, 8)
+            v = v >> (uint32)7
+        }
+        WriteBits(v & (uint32)127, 8)
+    }
+
+    // Zigzag-encoded signed varint.
+    WriteVarI32(int value)
+    {
+        uint32 u = (uint32)value
+        uint32 zigzag = (u << (uint32)1) ^ (uint32)(value >> 31)
+        WriteVarU32(zigzag)
+    }
+
+    // Quantizes a position relative to `origin` in 1 mm units using zigzag varints.
+    WritePositionMm(vec3 position, vec3 origin)
+    {
+        vec3 rel = position - origin
+        WriteVarI32((int)Math.Round(rel.X * 1000.0))
+        WriteVarI32((int)Math.Round(rel.Y * 1000.0))
+        WriteVarI32((int)Math.Round(rel.Z * 1000.0))
+    }
+
+    // Quantizes velocity in 1 cm/s units as 3 signed 16-bit integers (range +/-327.67 m/s).
+    WriteVelocityCm(vec3 velocity)
+    {
+        WriteI16((int16)Math.Clamp((int)Math.Round(velocity.X * 100.0), -32767, 32767))
+        WriteI16((int16)Math.Clamp((int)Math.Round(velocity.Y * 100.0), -32767, 32767))
+        WriteI16((int16)Math.Clamp((int)Math.Round(velocity.Z * 100.0), -32767, 32767))
+    }
+
+    // Packs a unit quaternion in 32 bits: 2-bit largest-component index + 3x10-bit signed components.
+    WriteSmallestThreeQuat(quat q)
+    {
+        float [4] c
+        c[0] = q.X
+        c[1] = q.Y
+        c[2] = q.Z
+        c[3] = q.W
+        int largest = 0
+        float maxAbs = Math.Abs(c[0])
+        for i : 1; i < 4; i++ {
+            float a = Math.Abs(c[i])
+            if a > maxAbs {
+                maxAbs = a
+                largest = i
+            }
+        }
+        float sign = c[largest] < 0.0 ? -1.0 | 1.0
+        WriteBits((uint32)largest, 2)
+        // Remaining components lie in [-1/sqrt(2), +1/sqrt(2)].
+        float invRange = 1.41421356
+        for i : 0; i < 4; i++ {
+            if i == largest { continue }
+            float norm = Math.Clamp((c[i] * sign * invRange) * 0.5 + 0.5, 0.0, 1.0)
+            uint32 packed = (uint32)Math.Round(norm * 1023.0)
+            if packed > (uint32)1023 { packed = (uint32)1023 }
+            WriteBits(packed, 10)
+        }
+    }
+
+    // Pads the trailing partial byte with zeros so ByteLength holds the full byte count.
+    Flush()
+    {
+        if ScratchBits > 0 {
+            if ByteLength >= Data.Len {
+                Overflow = true
+                return
+            }
+            Data[ByteLength] = (uint8)(Scratch & (uint64)255)
+            ByteLength++
+            Scratch = (uint64)0
+            ScratchBits = 0
+        }
+    }
+}
+
+QuaxelNetBitReader
+{
+    -int ByteCursor
+    -int ByteLimit
+    -uint64 Scratch
+    -int ScratchBits
+    bool Failed
+
+    Begin(int byteLength)
+    {
+        ByteCursor = 0
+        ByteLimit = byteLength
+        Scratch = (uint64)0
+        ScratchBits = 0
+        Failed = byteLength < 0 || byteLength > 1200
+    }
+
+    uint32 ReadBits(uint8 [1200]& data, int bitCount)
+    {
+        if Failed || bitCount <= 0 || bitCount > 32 {
+            Failed = true
+            return (uint32)0
+        }
+        while ScratchBits < bitCount {
+            if ByteCursor >= ByteLimit {
+                Failed = true
+                return (uint32)0
+            }
+            Scratch = Scratch | ((uint64)data[ByteCursor] << (uint64)ScratchBits)
+            ByteCursor++
+            ScratchBits += 8
+        }
+        uint64 mask = bitCount == 32 ? (uint64)0xFFFFFFFF | (((uint64)1 << (uint64)bitCount) - (uint64)1)
+        uint32 result = (uint32)(Scratch & mask)
+        Scratch = Scratch >> (uint64)bitCount
+        ScratchBits -= bitCount
+        return result
+    }
+
+    bool ReadBool(uint8 [1200]& data) { return ReadBits(data, 1) != (uint32)0 }
+
+    uint8 ReadU8(uint8 [1200]& data) { return (uint8)ReadBits(data, 8) }
+
+    uint16 ReadU16(uint8 [1200]& data) { return (uint16)ReadBits(data, 16) }
+
+    int16 ReadI16(uint8 [1200]& data) { return (int16)ReadBits(data, 16) }
+
+    uint32 ReadU32(uint8 [1200]& data) { return ReadBits(data, 32) }
+
+    uint32 ReadVarU32(uint8 [1200]& data)
+    {
+        uint32 result = (uint32)0
+        uint32 shift = (uint32)0
+        for i : 0; i < 5; i++ {
+            uint32 b = ReadBits(data, 8)
+            if Failed { return (uint32)0 }
+            result = result | ((b & (uint32)127) << shift)
+            if (b & (uint32)128) == (uint32)0 { return result }
+            shift += (uint32)7
+        }
+        Failed = true
+        return (uint32)0
+    }
+
+    int ReadVarI32(uint8 [1200]& data)
+    {
+        uint32 z = ReadVarU32(data)
+        return (int)((z >> (uint32)1) ^ (uint32)(0 - (int)(z & (uint32)1)))
+    }
+
+    vec3 ReadPositionMm(uint8 [1200]& data, vec3 origin)
+    {
+        float x = (float)ReadVarI32(data) * 0.001
+        float y = (float)ReadVarI32(data) * 0.001
+        float z = (float)ReadVarI32(data) * 0.001
+        return origin + vec3(x, y, z)
+    }
+
+    vec3 ReadVelocityCm(uint8 [1200]& data)
+    {
+        float x = (float)ReadI16(data) * 0.01
+        float y = (float)ReadI16(data) * 0.01
+        float z = (float)ReadI16(data) * 0.01
+        return vec3(x, y, z)
+    }
+
+    quat ReadSmallestThreeQuat(uint8 [1200]& data)
+    {
+        int largest = (int)ReadBits(data, 2)
+        float [4] c
+        float sumSq = 0.0
+        float maxComponent = 0.70710678
+        for i : 0; i < 4; i++ {
+            if i == largest { continue }
+            uint32 packed = ReadBits(data, 10)
+            float val = (((float)packed / 1023.0) * 2.0 - 1.0) * maxComponent
+            c[i] = val
+            sumSq += val * val
+        }
+        float rem = 1.0 - sumSq
+        c[largest] = rem > 0.0 ? Math.Sqrt(rem) | 0.0
+        return quat(c[0], c[1], c[2], c[3])
+    }
+}
+T{
+    BitPackingVarintsPositionAndQuatRoundTrip()
+    {
+        QuaxelNetBitWriter w
+        w.WriteBool(true)
+        w.WriteBits((uint32)19, 5)
+        w.WriteVarU32((uint32)300)
+        w.WriteVarI32(-42000)
+        vec3 origin = vec3(10.0, 0.0, -5.0)
+        vec3 pos = vec3(12.345, 1.25, -4.876)
+        w.WritePositionMm(pos, origin)
+        vec3 vel = vec3(-3.5, 0.25, 6.4)
+        w.WriteVelocityCm(vel)
+        quat q = quat.FromEuler(0.2, 1.1, -0.3)
+        w.WriteSmallestThreeQuat(q)
+        w.Flush()
+        T.IsFalse(w.Overflow)
+
+        QuaxelNetBitReader r
+        r.Begin(w.ByteLength)
+        T.IsTrue(r.ReadBool(w.Data))
+        T.AreEqual(r.ReadBits(w.Data, 5), (uint32)19)
+        T.AreEqual(r.ReadVarU32(w.Data), (uint32)300)
+        T.AreEqual(r.ReadVarI32(w.Data), -42000)
+        vec3 outPos = r.ReadPositionMm(w.Data, origin)
+        T.IsTrue((outPos - pos).Length() < 0.002)
+        vec3 outVel = r.ReadVelocityCm(w.Data)
+        T.IsTrue((outVel - vel).Length() < 0.02)
+        quat outQ = r.ReadSmallestThreeQuat(w.Data)
+        vec3 sample = vec3(1.0, 0.5, -0.25)
+        T.IsTrue((outQ.Rotate(sample) - q.Rotate(sample)).Length() < 0.01)
+        T.IsFalse(r.Failed)
+    }
+}

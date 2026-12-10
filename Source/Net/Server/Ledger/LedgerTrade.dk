@@ -1,0 +1,292 @@
+// Server-only two-step escrow trading and timeout recovery merged onto QuaxelLedger
+// (Multiplayer.md section 13 "Trades: escrow in two steps").
+
+QuaxelLedger
+{
+    // Synthetic balance owner id for currency held in escrow so total economy currency
+    // stays strictly conserved even during a crash mid-trade.
+    -uint64 EscrowBalanceOwner(uint64 tradeId)
+    {
+        return (uint64)0x8000000000000000 | tradeId
+    }
+
+    int FindEscrowIndex(uint64 tradeId)
+    {
+        int count = (int)Escrows.Len
+        for i : 0; i < count; i++ {
+            if Escrows[i].TradeId == tradeId { return i }
+        }
+        return -1
+    }
+
+    // Step 1 (Lock): atomically moves offered items and currency from both players into Escrow.
+    // Fails with zero mutations if any item version changed, item is already locked, or balance is short.
+    bool LockTrade(uint64 requestId, double nowSec, uint64 partyA, uint64 partyB, uint32 currencyId, QuaxelItemId itemA, uint64 verA, long goldA, QuaxelItemId itemB, uint64 verB, long goldB, uint64& outTradeId, uint64& outLockTxId)
+    {
+        int prev = FindIdempotentTx(partyA, requestId)
+        if prev >= 0 {
+            outTradeId = Transactions[prev].ResultTradeId
+            outLockTxId = Transactions[prev].TxId
+            return true
+        }
+        if partyA == (uint64)0 || partyB == (uint64)0 || partyA == partyB { return false }
+        if goldA < 0 || goldB < 0 { return false }
+        bool hasA = !itemA.IsZero()
+        bool hasB = !itemB.IsZero()
+        if !hasA && !hasB && goldA == 0 && goldB == 0 { return false }
+        if hasA && hasB && itemA.Equals(itemB) { return false }
+
+        // Validate all preconditions before mutating anything.
+        int idxA = -1
+        if hasA {
+            idxA = FindItemIndex(itemA)
+            if idxA < 0 || Items[idxA].Status != QuaxelItemStatus.Live { return false }
+            if Items[idxA].OwnerKind != QuaxelItemOwnerKind.Character || Items[idxA].OwnerId != partyA || Items[idxA].Version != verA {
+                return false
+            }
+        }
+        int idxB = -1
+        if hasB {
+            idxB = FindItemIndex(itemB)
+            if idxB < 0 || Items[idxB].Status != QuaxelItemStatus.Live { return false }
+            if Items[idxB].OwnerKind != QuaxelItemOwnerKind.Character || Items[idxB].OwnerId != partyB || Items[idxB].Version != verB {
+                return false
+            }
+        }
+        if goldA > 0 && GetBalance(partyA, currencyId) < goldA { return false }
+        if goldB > 0 && GetBalance(partyB, currencyId) < goldB { return false }
+
+        // Commit Lock transaction atomically.
+        uint64 tradeId = NextTradeId
+        NextTradeId = NextTradeId + (uint64)1
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        uint64 escrowVault = EscrowBalanceOwner(tradeId)
+
+        QuaxelLedgerEscrow escrow
+        escrow.TradeId = tradeId
+        escrow.PartyA = partyA
+        escrow.PartyB = partyB
+        escrow.ItemA = itemA
+        escrow.HasItemA = hasA
+        escrow.GoldA = goldA
+        escrow.ItemB = itemB
+        escrow.HasItemB = hasB
+        escrow.GoldB = goldB
+        escrow.CurrencyId = currencyId
+        escrow.LockTxId = txId
+        escrow.CreatedSeconds = nowSec
+        escrow.TimeoutSeconds = 60.0
+
+        if hasA {
+            escrow.OrigSlotA = Items[idxA].LocationSlot
+            MoveItemInternal(txId, idxA, QuaxelItemOwnerKind.Escrow, tradeId, 0)
+        }
+        if hasB {
+            escrow.OrigSlotB = Items[idxB].LocationSlot
+            MoveItemInternal(txId, idxB, QuaxelItemOwnerKind.Escrow, tradeId, 1)
+        }
+        if goldA > 0 {
+            ApplyBalanceDelta(txId, partyA, currencyId, -goldA, false, false)
+            ApplyBalanceDelta(txId, escrowVault, currencyId, goldA, false, false)
+        }
+        if goldB > 0 {
+            ApplyBalanceDelta(txId, partyB, currencyId, -goldB, false, false)
+            ApplyBalanceDelta(txId, escrowVault, currencyId, goldB, false, false)
+        }
+
+        Escrows += escrow
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = QuaxelTxKind.TradeLock
+        tx.ActorId = partyA
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = (int)Journal.Len - entryStart
+        tx.ResultTradeId = tradeId
+        Transactions += tx
+
+        outTradeId = tradeId
+        outLockTxId = txId
+        return true
+    }
+
+    // Step 2 (Confirm): records confirmation for partyA or partyB. Once both confirm,
+    // commits the swap atomically in one transaction (outCommitTxId > 0).
+    bool ConfirmTrade(uint64 tradeId, uint64 actorId, uint64 requestId, double nowSec, uint64& outCommitTxId)
+    {
+        outCommitTxId = (uint64)0
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outCommitTxId = Transactions[prev].TxId
+            return true
+        }
+        int eIdx = FindEscrowIndex(tradeId)
+        if eIdx < 0 || Escrows[eIdx].Closed { return false }
+        if nowSec - Escrows[eIdx].CreatedSeconds >= Escrows[eIdx].TimeoutSeconds { return false }
+
+        if actorId == Escrows[eIdx].PartyA {
+            Escrows[eIdx].ConfirmedA = true
+        } else if actorId == Escrows[eIdx].PartyB {
+            Escrows[eIdx].ConfirmedB = true
+        } else {
+            return false
+        }
+
+        if !Escrows[eIdx].ConfirmedA || !Escrows[eIdx].ConfirmedB { return true }
+
+        // Both confirmed: swap escrowed items and currency atomically.
+        int idxA = Escrows[eIdx].HasItemA ? FindItemIndex(Escrows[eIdx].ItemA) | -1
+        int idxB = Escrows[eIdx].HasItemB ? FindItemIndex(Escrows[eIdx].ItemB) | -1
+        if Escrows[eIdx].HasItemA && (idxA < 0 || Items[idxA].OwnerKind != QuaxelItemOwnerKind.Escrow || Items[idxA].OwnerId != tradeId) {
+            return false
+        }
+        if Escrows[eIdx].HasItemB && (idxB < 0 || Items[idxB].OwnerKind != QuaxelItemOwnerKind.Escrow || Items[idxB].OwnerId != tradeId) {
+            return false
+        }
+
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        uint64 escrowVault = EscrowBalanceOwner(tradeId)
+
+        if Escrows[eIdx].HasItemA {
+            MoveItemInternal(txId, idxA, QuaxelItemOwnerKind.Character, Escrows[eIdx].PartyB, Escrows[eIdx].OrigSlotB)
+        }
+        if Escrows[eIdx].HasItemB {
+            MoveItemInternal(txId, idxB, QuaxelItemOwnerKind.Character, Escrows[eIdx].PartyA, Escrows[eIdx].OrigSlotA)
+        }
+        if Escrows[eIdx].GoldA > 0 {
+            ApplyBalanceDelta(txId, escrowVault, Escrows[eIdx].CurrencyId, -Escrows[eIdx].GoldA, false, false)
+            ApplyBalanceDelta(txId, Escrows[eIdx].PartyB, Escrows[eIdx].CurrencyId, Escrows[eIdx].GoldA, false, false)
+        }
+        if Escrows[eIdx].GoldB > 0 {
+            ApplyBalanceDelta(txId, escrowVault, Escrows[eIdx].CurrencyId, -Escrows[eIdx].GoldB, false, false)
+            ApplyBalanceDelta(txId, Escrows[eIdx].PartyA, Escrows[eIdx].CurrencyId, Escrows[eIdx].GoldB, false, false)
+        }
+
+        Escrows[eIdx].Closed = true
+        Escrows[eIdx].Committed = true
+        Escrows[eIdx].CloseTxId = txId
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = QuaxelTxKind.TradeCommit
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = (int)Journal.Len - entryStart
+        tx.ResultTradeId = tradeId
+        Transactions += tx
+
+        outCommitTxId = txId
+        return true
+    }
+
+    // Cancels an open escrow (player cancel, disconnect, or timeout), returning all items
+    // and currency to their original owners in one atomic transaction.
+    bool CancelTrade(uint64 tradeId, uint64 actorId, uint64 requestId, double nowSec, uint64& outCancelTxId)
+    {
+        outCancelTxId = (uint64)0
+        int prev = FindIdempotentTx(actorId, requestId)
+        if prev >= 0 {
+            outCancelTxId = Transactions[prev].TxId
+            return true
+        }
+        int eIdx = FindEscrowIndex(tradeId)
+        if eIdx < 0 || Escrows[eIdx].Closed { return false }
+
+        uint64 txId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+        uint64 escrowVault = EscrowBalanceOwner(tradeId)
+
+        if Escrows[eIdx].HasItemA {
+            int idxA = FindItemIndex(Escrows[eIdx].ItemA)
+            if idxA >= 0 && Items[idxA].OwnerKind == QuaxelItemOwnerKind.Escrow && Items[idxA].OwnerId == tradeId {
+                MoveItemInternal(txId, idxA, QuaxelItemOwnerKind.Character, Escrows[eIdx].PartyA, Escrows[eIdx].OrigSlotA)
+            }
+        }
+        if Escrows[eIdx].HasItemB {
+            int idxB = FindItemIndex(Escrows[eIdx].ItemB)
+            if idxB >= 0 && Items[idxB].OwnerKind == QuaxelItemOwnerKind.Escrow && Items[idxB].OwnerId == tradeId {
+                MoveItemInternal(txId, idxB, QuaxelItemOwnerKind.Character, Escrows[eIdx].PartyB, Escrows[eIdx].OrigSlotB)
+            }
+        }
+        if Escrows[eIdx].GoldA > 0 {
+            ApplyBalanceDelta(txId, escrowVault, Escrows[eIdx].CurrencyId, -Escrows[eIdx].GoldA, false, false)
+            ApplyBalanceDelta(txId, Escrows[eIdx].PartyA, Escrows[eIdx].CurrencyId, Escrows[eIdx].GoldA, false, false)
+        }
+        if Escrows[eIdx].GoldB > 0 {
+            ApplyBalanceDelta(txId, escrowVault, Escrows[eIdx].CurrencyId, -Escrows[eIdx].GoldB, false, false)
+            ApplyBalanceDelta(txId, Escrows[eIdx].PartyB, Escrows[eIdx].CurrencyId, Escrows[eIdx].GoldB, false, false)
+        }
+
+        Escrows[eIdx].Closed = true
+        Escrows[eIdx].Committed = false
+        Escrows[eIdx].CloseTxId = txId
+
+        QuaxelLedgerTx tx
+        tx.TxId = txId
+        tx.Kind = QuaxelTxKind.TradeCancel
+        tx.ActorId = actorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.EntryStart = entryStart
+        tx.EntryCount = (int)Journal.Len - entryStart
+        tx.ResultTradeId = tradeId
+        Transactions += tx
+
+        outCancelTxId = txId
+        return true
+    }
+
+    // Background recovery job: returns any open escrow older than its timeout (60 s).
+    int SweepExpiredEscrows(double nowSec)
+    {
+        int swept = 0
+        int count = (int)Escrows.Len
+        for i : 0; i < count; i++ {
+            if Escrows[i].Closed { continue }
+            if nowSec - Escrows[i].CreatedSeconds >= Escrows[i].TimeoutSeconds {
+                uint64 cancelTx = (uint64)0
+                if CancelTrade(Escrows[i].TradeId, (uint64)0, (uint64)0, nowSec, cancelTx) {
+                    swept++
+                }
+            }
+        }
+        return swept
+    }
+
+    -MoveItemInternal(uint64 txId, int itemIdx, QuaxelItemOwnerKind toKind, uint64 toOwner, int toSlot)
+    {
+        QuaxelItemOwnerKind fromKind = Items[itemIdx].OwnerKind
+        uint64 fromOwner = Items[itemIdx].OwnerId
+        int fromSlot = Items[itemIdx].LocationSlot
+        uint64 prevVer = Items[itemIdx].Version
+        uint64 nextVer = prevVer + (uint64)1
+
+        Items[itemIdx].OwnerKind = toKind
+        Items[itemIdx].OwnerId = toOwner
+        Items[itemIdx].LocationSlot = toSlot
+        Items[itemIdx].Version = nextVer
+
+        QuaxelJournalEntry entry
+        entry.TxId = txId
+        entry.Kind = QuaxelJournalEntryKind.ItemMoved
+        entry.ItemId = Items[itemIdx].Id
+        entry.FromOwnerKind = fromKind
+        entry.FromOwnerId = fromOwner
+        entry.FromSlot = fromSlot
+        entry.ToOwnerKind = toKind
+        entry.ToOwnerId = toOwner
+        entry.ToSlot = toSlot
+        entry.PrevVersion = prevVer
+        entry.NextVersion = nextVer
+        Journal += entry
+    }
+}

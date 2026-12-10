@@ -1,0 +1,335 @@
+// Simulation events, replay deduplication, destruction replication codec
+// and scheduled movement effects (Multiplayer.md sections 3, 7.4, 9, 10).
+
+QuaxelSimEventKind : int
+#@{
+    None,
+    Footstep,
+    Swing,
+    Hit,
+    Break,
+    EnemyDied,
+    Teleport,
+    Spawn,
+    Despawn
+}
+
+// Reason an entity left the client world (Multiplayer.md section 14).
+QuaxelDespawnReason : uint8
+#@{
+    LeftInterest,
+    Died,
+    LoggedOut,
+    LevelTravel
+}
+
+// Stable simulation event identity: (Tick, SourceNetId, Sequence) lets presentation
+// skip events already shown before a reconciliation replay (section 7.4).
+QuaxelSimEvent
+{
+    QuaxelSimEventKind Kind = QuaxelSimEventKind.None
+    uint32 Tick
+    uint32 SourceNetId
+    uint16 Sequence
+    vec3 Position
+    vec3 Direction
+    int Payload
+}
+
+QuaxelSeenSimEvent
+{
+    bool Valid
+    uint32 Tick
+    uint32 SourceNetId
+    uint16 Sequence
+}
+
+// Ring buffer of recently presented simulation event keys so reconciliation replays
+// never play duplicate footsteps, swings, sounds or effects (section 7.4).
+QuaxelSimEventDeduper
+{
+    -QuaxelSeenSimEvent [256] Seen
+    -int Cursor
+
+    Reset()
+    {
+        for i : 0; i < Seen.Len; i++ { Seen[i].Valid = false }
+        Cursor = 0
+    }
+
+    // Returns true the first time an event key is observed, false on replay duplicates.
+    bool ShouldPresent(QuaxelSimEvent ev)
+    {
+        for i : 0; i < Seen.Len; i++ {
+            if Seen[i].Valid && Seen[i].Tick == ev.Tick && Seen[i].SourceNetId == ev.SourceNetId && Seen[i].Sequence == ev.Sequence {
+                return false
+            }
+        }
+        Seen[Cursor].Valid = true
+        Seen[Cursor].Tick = ev.Tick
+        Seen[Cursor].SourceNetId = ev.SourceNetId
+        Seen[Cursor].Sequence = ev.Sequence
+        Cursor = (Cursor + 1) & 255
+        return true
+    }
+}
+
+// Replicated break request with optional predicted id for local-player echo dedupe (section 10.1-10.2).
+QuaxelBreakEvent
+{
+    uint32 BreakId
+    uint32 Tick
+    uint32 SourceNetId
+    uint8 ActionSeq
+    QuaxelBreakRequest Request
+    uint64 ChunkHashAfter
+}
+
+// Compact binary codec (~64-72 bytes) for packing QuaxelBreakEvent into a 256-byte
+// QuaxelReliableMessage payload (Multiplayer.md section 10.1).
+QuaxelBreakEventCodec
+#{
+    -WriteU8(uint8 [256]& buf, int& cur, uint8 v)
+    {
+        buf[cur] = v
+        cur++
+    }
+
+    -WriteU16(uint8 [256]& buf, int& cur, uint16 v)
+    {
+        WriteU8(buf, cur, (uint8)(v & (uint16)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint16)8) & (uint16)255))
+    }
+
+    -WriteU32(uint8 [256]& buf, int& cur, uint32 v)
+    {
+        WriteU8(buf, cur, (uint8)(v & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)8) & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)16) & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)24) & (uint32)255))
+    }
+
+    -WriteU64(uint8 [256]& buf, int& cur, uint64 v)
+    {
+        WriteU32(buf, cur, (uint32)(v & (uint64)0xFFFFFFFF))
+        WriteU32(buf, cur, (uint32)((v >> (uint64)32) & (uint64)0xFFFFFFFF))
+    }
+
+    -WriteVec3Mm(uint8 [256]& buf, int& cur, vec3 v)
+    {
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v.X * 1000.0))
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v.Y * 1000.0))
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v.Z * 1000.0))
+    }
+
+    -WriteFloatMm(uint8 [256]& buf, int& cur, float v)
+    {
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v * 1000.0))
+    }
+
+    -uint8 ReadU8(uint8 [256]& buf, int& cur)
+    {
+        uint8 v = buf[cur]
+        cur++
+        return v
+    }
+
+    -uint16 ReadU16(uint8 [256]& buf, int& cur)
+    {
+        uint16 lo = (uint16)ReadU8(buf, cur)
+        uint16 hi = (uint16)ReadU8(buf, cur)
+        return lo | (hi << (uint16)8)
+    }
+
+    -uint32 ReadU32(uint8 [256]& buf, int& cur)
+    {
+        uint32 b0 = (uint32)ReadU8(buf, cur)
+        uint32 b1 = (uint32)ReadU8(buf, cur)
+        uint32 b2 = (uint32)ReadU8(buf, cur)
+        uint32 b3 = (uint32)ReadU8(buf, cur)
+        return b0 | (b1 << (uint32)8) | (b2 << (uint32)16) | (b3 << (uint32)24)
+    }
+
+    -uint64 ReadU64(uint8 [256]& buf, int& cur)
+    {
+        uint64 lo = (uint64)ReadU32(buf, cur)
+        uint64 hi = (uint64)ReadU32(buf, cur)
+        return lo | (hi << (uint64)32)
+    }
+
+    -vec3 ReadVec3Mm(uint8 [256]& buf, int& cur)
+    {
+        float x = (float)(int)ReadU32(buf, cur) * 0.001
+        float y = (float)(int)ReadU32(buf, cur) * 0.001
+        float z = (float)(int)ReadU32(buf, cur) * 0.001
+        return vec3(x, y, z)
+    }
+
+    -float ReadFloatMm(uint8 [256]& buf, int& cur)
+    {
+        return (float)(int)ReadU32(buf, cur) * 0.001
+    }
+
+    bool Encode(QuaxelBreakEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU32(outBuf, cur, ev.BreakId)
+        WriteU32(outBuf, cur, ev.Tick)
+        WriteU32(outBuf, cur, ev.SourceNetId)
+        WriteU8(outBuf, cur, ev.ActionSeq)
+        WriteU64(outBuf, cur, ev.ChunkHashAfter)
+
+        QuaxelBreakRequest r = ev.Request
+        WriteU8(outBuf, cur, (uint8)r.Shape)
+        WriteVec3Mm(outBuf, cur, r.Origin)
+        WriteVec3Mm(outBuf, cur, r.End)
+        WriteVec3Mm(outBuf, cur, r.Direction)
+        WriteVec3Mm(outBuf, cur, r.HalfExtents)
+        WriteFloatMm(outBuf, cur, r.Radius)
+        WriteFloatMm(outBuf, cur, r.InnerRadius)
+        WriteFloatMm(outBuf, cur, r.Height)
+        WriteFloatMm(outBuf, cur, r.HalfAngle)
+        WriteU16(outBuf, cur, (uint16)r.BreakPower)
+        WriteU16(outBuf, cur, (uint16)r.TargetFlags)
+        uint8 boolFlags = (r.AllowTerrainCarve ? (uint8)1 | (uint8)0) | (r.CarveToDebris ? (uint8)2 | (uint8)0)
+        WriteU8(outBuf, cur, boolFlags)
+        WriteU8(outBuf, cur, (uint8)r.ImpulseMode)
+        WriteFloatMm(outBuf, cur, r.ImpulseStrength)
+        WriteFloatMm(outBuf, cur, r.UpwardLift)
+        WriteFloatMm(outBuf, cur, r.AngularImpulse)
+        WriteFloatMm(outBuf, cur, r.CarveNoise)
+        WriteU8(outBuf, cur, (uint8)Math.Clamp(r.ClumpSize, 0, 255))
+        WriteU8(outBuf, cur, (uint8)Math.Clamp(r.MaxClumpsPerHit, 0, 255))
+        WriteU8(outBuf, cur, (uint8)Math.Clamp(r.MaxTerrainDrop, 0, 255))
+
+        outLen = cur
+        return cur <= 256
+    }
+
+    bool Decode(uint8 [256]& buf, int length, QuaxelBreakEvent& outEv)
+    {
+        if length < 110 || length > 256 { return false }
+        int cur = 0
+        outEv.BreakId = ReadU32(buf, cur)
+        outEv.Tick = ReadU32(buf, cur)
+        outEv.SourceNetId = ReadU32(buf, cur)
+        outEv.ActionSeq = ReadU8(buf, cur)
+        outEv.ChunkHashAfter = ReadU64(buf, cur)
+
+        uint8 shapeRaw = ReadU8(buf, cur)
+        if !IsValid((QuaxelBreakShape)(int)shapeRaw) { return false }
+        outEv.Request.Shape = (QuaxelBreakShape)(int)shapeRaw
+        outEv.Request.Origin = ReadVec3Mm(buf, cur)
+        outEv.Request.End = ReadVec3Mm(buf, cur)
+        outEv.Request.Direction = ReadVec3Mm(buf, cur)
+        outEv.Request.HalfExtents = ReadVec3Mm(buf, cur)
+        outEv.Request.Radius = ReadFloatMm(buf, cur)
+        outEv.Request.InnerRadius = ReadFloatMm(buf, cur)
+        outEv.Request.Height = ReadFloatMm(buf, cur)
+        outEv.Request.HalfAngle = ReadFloatMm(buf, cur)
+        outEv.Request.BreakPower = (int)ReadU16(buf, cur)
+        outEv.Request.TargetFlags = (int)ReadU16(buf, cur)
+        uint8 boolFlags = ReadU8(buf, cur)
+        outEv.Request.AllowTerrainCarve = (boolFlags & (uint8)1) != (uint8)0
+        outEv.Request.CarveToDebris = (boolFlags & (uint8)2) != (uint8)0
+        uint8 impRaw = ReadU8(buf, cur)
+        if !IsValid((QuaxelImpulseMode)(int)impRaw) { return false }
+        outEv.Request.ImpulseMode = (QuaxelImpulseMode)(int)impRaw
+        outEv.Request.ImpulseStrength = ReadFloatMm(buf, cur)
+        outEv.Request.UpwardLift = ReadFloatMm(buf, cur)
+        outEv.Request.AngularImpulse = ReadFloatMm(buf, cur)
+        outEv.Request.CarveNoise = ReadFloatMm(buf, cur)
+        outEv.Request.ClumpSize = (int)ReadU8(buf, cur)
+        outEv.Request.MaxClumpsPerHit = (int)ReadU8(buf, cur)
+        outEv.Request.MaxTerrainDrop = (int)ReadU8(buf, cur)
+        return cur == length
+    }
+}
+
+// Movement-altering status effects scheduled for a future tick to prevent rubber-banding (section 9).
+QuaxelScheduledEffectKind : uint8
+#@{
+    None,
+    Slow,
+    Stun,
+    Root,
+    Knockback,
+    Teleport
+}
+
+QuaxelScheduledEffect
+{
+    QuaxelScheduledEffectKind Kind = QuaxelScheduledEffectKind.None
+    uint32 TargetNetId
+    uint32 StartTick
+    uint32 EndTick
+    // Strength in percent (for Slow) or magnitude (for Knockback).
+    float Amount
+    vec3 Vector
+    uint16 TeleportCounter
+
+    bool ActiveAt(uint32 tick)
+    {
+        if Kind == QuaxelScheduledEffectKind.None { return false }
+        return tick >= StartTick && tick < EndTick
+    }
+}
+T{
+    ScheduledEffectWindowMatchesTicks()
+    {
+        QuaxelScheduledEffect effect
+        effect.Kind = QuaxelScheduledEffectKind.Slow
+        effect.StartTick = (uint32)100
+        effect.EndTick = (uint32)160
+        effect.Amount = 30.0
+        T.IsFalse(effect.ActiveAt((uint32)99))
+        T.IsTrue(effect.ActiveAt((uint32)100))
+        T.IsTrue(effect.ActiveAt((uint32)159))
+        T.IsFalse(effect.ActiveAt((uint32)160))
+    }
+
+    SimEventDeduperBlocksReplayDuplicates()
+    {
+        QuaxelSimEventDeduper deduper
+        QuaxelSimEvent ev
+        ev.Kind = QuaxelSimEventKind.Footstep
+        ev.Tick = (uint32)12
+        ev.SourceNetId = (uint32)1
+        ev.Sequence = (uint16)0
+        T.IsTrue(deduper.ShouldPresent(ev))
+        T.IsFalse(deduper.ShouldPresent(ev))
+
+        ev.Sequence = (uint16)1
+        T.IsTrue(deduper.ShouldPresent(ev))
+    }
+
+    BreakEventCodecRoundTrips()
+    {
+        QuaxelBreakEvent src
+        src.BreakId = (uint32)9
+        src.Tick = (uint32)55
+        src.SourceNetId = (uint32)2
+        src.ActionSeq = (uint8)4
+        src.ChunkHashAfter = (uint64)987654321
+        src.Request.Shape = QuaxelBreakShape.Sphere
+        src.Request.Origin = vec3(3.25, 1.5, -2.75)
+        src.Request.Radius = 1.2
+        src.Request.BreakPower = 40
+        src.Request.AllowTerrainCarve = true
+        src.Request.CarveToDebris = false
+
+        uint8 [256] buf
+        int len = 0
+        T.IsTrue(QuaxelBreakEventCodec.Encode(src, buf, len))
+
+        QuaxelBreakEvent dst
+        T.IsTrue(QuaxelBreakEventCodec.Decode(buf, len, dst))
+        T.AreEqual(dst.BreakId, (uint32)9)
+        T.AreEqual(dst.Tick, (uint32)55)
+        T.AreEqual(dst.ChunkHashAfter, (uint64)987654321)
+        T.AreEqual(dst.Request.BreakPower, 40)
+        T.IsTrue(dst.Request.AllowTerrainCarve)
+        T.IsFalse(dst.Request.CarveToDebris)
+        T.IsTrue((dst.Request.Origin - src.Request.Origin).Length() < 0.002)
+    }
+}

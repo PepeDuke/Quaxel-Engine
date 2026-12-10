@@ -1,0 +1,48 @@
+// The process calls behind QuaxelProcess, on Linux. Files and folders use
+// Duck's own `file` type and file.Remove, file.MakeFolder and file.List instead.
+QuaxelProcessNative
+#{
+    extern "C" Exit(int code) = "exit"
+    -extern "C" int System(name command) = "system"
+    -extern "C" long ReadLink(name path, void* buffer, long size) = "readlink"
+
+    // Runs a command line through /bin/sh and gives its exit code as the
+    // shell would: 128 plus the signal's number for one a signal ended, and
+    // -1 when no shell could start.
+    int RunCommand(string command)
+    {
+        int status = System((name)command)
+        if status == -1 { return -1 }
+        if (status & 0x7F) == 0 { return (status >> 8) & 0xFF }
+        return 128 + (status & 0x7F)
+    }
+
+    // The full path of the running program, or "".
+    string ExecutablePath()
+    {
+        uint8 [4096] buffer
+        long length = ReadLink((name)"/proc/self/exe", &buffer[0], 4096)
+        if length <= 0 || length >= 4096 { return "" }
+        uint8 [] bytes
+        for i : (long)0; i < length; i++ { bytes += buffer[i] }
+        return QuaxelBytes.ToText(bytes)
+    }
+
+    // One argument for /bin/sh: as it is when every character is one the
+    // shell treats as plain, otherwise in single quotes, where only a single
+    // quote itself needs care ('\'' ends the quotes, adds one, and reopens).
+    string Quote(string argument)
+    {
+        bool plain = Length(argument) > 0
+        string quoted = "'"
+        for i : (long)0; i < Length(argument); i++ {
+            int c = (int)CodeUnitAt(argument, i)
+            bool alphanumeric = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            // - _ . / = : , + @ %
+            bool punctuation = c == 45 || c == 95 || c == 46 || c == 47 || c == 61 || c == 58 || c == 44 || c == 43 || c == 64 || c == 37
+            if !alphanumeric && !punctuation { plain = false }
+            quoted += c == 39 ? "'\''" | (string)char(c)
+        }
+        return plain ? argument | quoted + "'"
+    }
+}

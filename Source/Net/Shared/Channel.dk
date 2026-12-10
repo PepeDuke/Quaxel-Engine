@@ -1,0 +1,367 @@
+// Packet acknowledgement, RTT/loss tracking and reliable ordered message channel
+// (Multiplayer.md section 16). Shared by both client and server sessions.
+
+QuaxelSentPacketRecord
+{
+    bool Occupied
+    bool Acked
+    bool CountedLost
+    uint32 Sequence
+    double SentAtSeconds
+}
+
+// Tracks outgoing packet sequences, smoothed RTT and rolling packet loss from incoming acks.
+QuaxelAckTracker
+{
+    -QuaxelSentPacketRecord [] Sent
+    -int AckedTotal
+    -int LostTotal
+    bool HasRtt
+    float RoundTripMs
+    float PacketLossPercent
+
+    Reset()
+    {
+        while Sent.Len > 0 { Sent-- }
+        AckedTotal = 0
+        LostTotal = 0
+        HasRtt = false
+        RoundTripMs = 0.0
+        PacketLossPercent = 0.0
+    }
+
+    -EnsureSlots()
+    {
+        while Sent.Len < 64 {
+            QuaxelSentPacketRecord empty
+            Sent += empty
+        }
+    }
+
+    RecordSent(uint32 sequence, double nowSeconds)
+    {
+        if sequence == (uint32)0 { return }
+        EnsureSlots()
+        int slot = (int)(sequence & (uint32)63)
+        if Sent[slot].Occupied && !Sent[slot].Acked && !Sent[slot].CountedLost {
+            LostTotal++
+        }
+        Sent[slot].Occupied = true
+        Sent[slot].Acked = false
+        Sent[slot].CountedLost = false
+        Sent[slot].Sequence = sequence
+        Sent[slot].SentAtSeconds = nowSeconds
+    }
+
+    // Marks sequences confirmed by (ack, ackBits), updates EWMA RTT and expires old unacked packets.
+    int ProcessAck(uint32 ack, uint32 ackBits, double nowSeconds)
+    {
+        int newlyAcked = 0
+        if Sent.Len == 0 { return 0 }
+        if ack != (uint32)0 {
+            if MarkAcked(ack, nowSeconds) { newlyAcked++ }
+            for bit : 0; bit < 32; bit++ {
+                if (ackBits & ((uint32)1 << (uint32)bit)) != (uint32)0 {
+                    uint32 target = ack - (uint32)(bit + 1)
+                    if target != (uint32)0 && MarkAcked(target, nowSeconds) { newlyAcked++ }
+                }
+            }
+        }
+
+        double lossCutoff = HasRtt ? Math.Max(0.25, (double)RoundTripMs * 0.0025) | 0.5
+        for i : 0; i < Sent.Len; i++ {
+            if Sent[i].Occupied && !Sent[i].Acked && !Sent[i].CountedLost {
+                if nowSeconds - Sent[i].SentAtSeconds > lossCutoff {
+                    Sent[i].CountedLost = true
+                    LostTotal++
+                }
+            }
+        }
+        int total = AckedTotal + LostTotal
+        PacketLossPercent = total > 0 ? ((float)LostTotal * 100.0) / (float)total | 0.0
+        return newlyAcked
+    }
+
+    bool WasAcked(uint32 sequence)
+    {
+        if Sent.Len < 64 { return false }
+        int slot = (int)(sequence & (uint32)63)
+        return Sent[slot].Occupied && Sent[slot].Sequence == sequence && Sent[slot].Acked
+    }
+
+    -bool MarkAcked(uint32 sequence, double nowSeconds)
+    {
+        int slot = (int)(sequence & (uint32)63)
+        if !Sent[slot].Occupied || Sent[slot].Sequence != sequence || Sent[slot].Acked { return false }
+        Sent[slot].Acked = true
+        AckedTotal++
+        double rttMs = (nowSeconds - Sent[slot].SentAtSeconds) * 1000.0
+        if rttMs >= 0.0 {
+            if !HasRtt {
+                RoundTripMs = (float)rttMs
+                HasRtt = true
+            } else {
+                RoundTripMs = RoundTripMs * 0.875 + (float)rttMs * 0.125
+            }
+        }
+        return true
+    }
+}
+
+// One reliable ordered message payload (break events, spawns, despawns, scheduled effects).
+QuaxelReliableMessage
+{
+    uint32 MessageId
+    QuaxelPacketKind Kind = QuaxelPacketKind.Invalid
+    int Length
+    uint8 [256] Data
+}
+
+QuaxelReliableSendMeta
+{
+    bool SentOnce
+    double LastSentSeconds
+    uint32 MessageId
+    QuaxelPacketKind Kind
+    int Offset
+    int Length
+}
+
+QuaxelReliableRecvMeta
+{
+    uint32 MessageId
+    QuaxelPacketKind Kind
+    int Offset
+    int Length
+}
+
+// Reliable ordered message channel backed by compact dynamic queues (zero idle buffer bloat).
+QuaxelReliableChannel
+{
+    -QuaxelReliableSendMeta [] Outgoing
+    -uint8 [] OutBytes
+    -QuaxelReliableRecvMeta [] Incoming
+    -uint8 [] InBytes
+    -uint32 NextSendId = 1
+    -uint32 NextDeliverId = 1
+    -uint32 HighestReceivedId
+    -uint32 RecvAckBits
+    int PendingSendCount
+    int ResendCount
+
+    Reset()
+    {
+        while Outgoing.Len > 0 { Outgoing-- }
+        while OutBytes.Len > 0 { OutBytes-- }
+        while Incoming.Len > 0 { Incoming-- }
+        while InBytes.Len > 0 { InBytes-- }
+        NextSendId = (uint32)1
+        NextDeliverId = (uint32)1
+        HighestReceivedId = (uint32)0
+        RecvAckBits = (uint32)0
+        PendingSendCount = 0
+        ResendCount = 0
+    }
+
+    uint32 ReceiveAckId() { return HighestReceivedId }
+
+    uint32 ReceiveAckBits() { return RecvAckBits }
+
+    // Queues a message for reliable ordered delivery. Returns its assigned MessageId, or 0 if full.
+    uint32 Enqueue(QuaxelPacketKind kind, uint8 [256]& data, int length)
+    {
+        if length < 0 || length > 256 || Outgoing.Len >= 64 { return (uint32)0 }
+        uint32 id = NextSendId
+        QuaxelReliableSendMeta meta
+        meta.MessageId = id
+        meta.Kind = kind
+        meta.Offset = (int)OutBytes.Len
+        meta.Length = length
+        for i : 0; i < length; i++ { OutBytes += data[i] }
+        Outgoing += meta
+        NextSendId++
+        PendingSendCount = (int)Outgoing.Len
+        return id
+    }
+
+    // Finds the oldest unacked outgoing message that has not been sent or is past resendInterval.
+    bool NextDueToSend(double nowSeconds, double resendIntervalSeconds, QuaxelReliableMessage& outMsg)
+    {
+        int best = -1
+        uint32 bestId = (uint32)0
+        int count = (int)Outgoing.Len
+        for i : 0; i < count; i++ {
+            bool due = !Outgoing[i].SentOnce || (nowSeconds - Outgoing[i].LastSentSeconds) >= resendIntervalSeconds
+            if due {
+                if best < 0 || Outgoing[i].MessageId < bestId {
+                    best = i
+                    bestId = Outgoing[i].MessageId
+                }
+            }
+        }
+        if best < 0 { return false }
+        if Outgoing[best].SentOnce { ResendCount++ }
+        Outgoing[best].SentOnce = true
+        Outgoing[best].LastSentSeconds = nowSeconds
+        outMsg.MessageId = Outgoing[best].MessageId
+        outMsg.Kind = Outgoing[best].Kind
+        outMsg.Length = Outgoing[best].Length
+        int off = Outgoing[best].Offset
+        for i : 0; i < outMsg.Length; i++ { outMsg.Data[i] = OutBytes[off + i] }
+        return true
+    }
+
+    // Retires outgoing messages acknowledged by the peer's (ackId, ackBits).
+    ProcessRemoteAck(uint32 ackId, uint32 ackBits)
+    {
+        if ackId == (uint32)0 { return }
+        RetireSend(ackId)
+        for bit : 0; bit < 32; bit++ {
+            if (ackBits & ((uint32)1 << (uint32)bit)) != (uint32)0 {
+                uint32 target = ackId - (uint32)(bit + 1)
+                if target != (uint32)0 { RetireSend(target) }
+            }
+        }
+        if Outgoing.Len == 0 {
+            while OutBytes.Len > 0 { OutBytes-- }
+        }
+    }
+
+    // Records an incoming reliable message (ignoring duplicates and already-delivered ids).
+    bool OnReceive(QuaxelReliableMessage msg)
+    {
+        if msg.MessageId == (uint32)0 || msg.Length < 0 || msg.Length > 256 { return false }
+        RecordReceiveAck(msg.MessageId)
+        if msg.MessageId < NextDeliverId { return false }
+        if msg.MessageId - NextDeliverId >= (uint32)64 { return false }
+
+        int count = (int)Incoming.Len
+        for i : 0; i < count; i++ {
+            if Incoming[i].MessageId == msg.MessageId { return false }
+        }
+        QuaxelReliableRecvMeta meta
+        meta.MessageId = msg.MessageId
+        meta.Kind = msg.Kind
+        meta.Offset = (int)InBytes.Len
+        meta.Length = msg.Length
+        for i : 0; i < msg.Length; i++ { InBytes += msg.Data[i] }
+        Incoming += meta
+        return true
+    }
+
+    // Pops the next strictly in-order reliable message, or returns false if a gap remains.
+    bool PopOrdered(QuaxelReliableMessage& outMsg)
+    {
+        int found = -1
+        int count = (int)Incoming.Len
+        for i : 0; i < count; i++ {
+            if Incoming[i].MessageId == NextDeliverId {
+                found = i
+                break
+            }
+        }
+        if found < 0 { return false }
+        outMsg.MessageId = Incoming[found].MessageId
+        outMsg.Kind = Incoming[found].Kind
+        outMsg.Length = Incoming[found].Length
+        int off = Incoming[found].Offset
+        for i : 0; i < outMsg.Length; i++ { outMsg.Data[i] = InBytes[off + i] }
+        Incoming -= [found]
+        NextDeliverId++
+        if Incoming.Len == 0 {
+            while InBytes.Len > 0 { InBytes-- }
+        }
+        return true
+    }
+
+    -RetireSend(uint32 id)
+    {
+        int count = (int)Outgoing.Len
+        for i : 0; i < count; i++ {
+            if Outgoing[i].MessageId == id {
+                Outgoing -= [i]
+                PendingSendCount = (int)Outgoing.Len
+                return
+            }
+        }
+    }
+
+    -RecordReceiveAck(uint32 id)
+    {
+        if id > HighestReceivedId {
+            uint32 diff = id - HighestReceivedId
+            if diff >= (uint32)32 {
+                RecvAckBits = (uint32)0
+            } else {
+                RecvAckBits = (RecvAckBits << diff) | ((uint32)1 << (diff - (uint32)1))
+            }
+            HighestReceivedId = id
+        } else if id < HighestReceivedId {
+            uint32 diff = HighestReceivedId - id
+            if diff <= (uint32)32 {
+                RecvAckBits = RecvAckBits | ((uint32)1 << (diff - (uint32)1))
+            }
+        }
+    }
+}
+T{
+    AckTrackerMeasuresRttAndLoss()
+    {
+        QuaxelAckTracker tracker
+        tracker.RecordSent((uint32)1, 1.00)
+        tracker.RecordSent((uint32)2, 1.05)
+        tracker.RecordSent((uint32)3, 1.10)
+
+        // Packet 3 acked at 1.25 (150 ms RTT), bit 1 confirms packet 1 (packet 2 dropped).
+        int newly = tracker.ProcessAck((uint32)3, (uint32)2, 1.25)
+        T.AreEqual(newly, 2)
+        T.IsTrue(tracker.WasAcked((uint32)1))
+        T.IsFalse(tracker.WasAcked((uint32)2))
+        T.IsTrue(tracker.WasAcked((uint32)3))
+        T.IsTrue(tracker.HasRtt)
+        T.IsTrue(tracker.RoundTripMs >= 140.0 && tracker.RoundTripMs <= 260.0)
+    }
+
+    ReliableChannelReordersResendsAndDedupes()
+    {
+        QuaxelReliableChannel sender
+        QuaxelReliableChannel receiver
+
+        uint8 [256] p1
+        p1[0] = (uint8)11
+        uint8 [256] p2
+        p2[0] = (uint8)22
+        T.AreEqual(sender.Enqueue(QuaxelPacketKind.BreakEvent, p1, 1), (uint32)1)
+        T.AreEqual(sender.Enqueue(QuaxelPacketKind.BreakEvent, p2, 1), (uint32)2)
+
+        QuaxelReliableMessage m1
+        QuaxelReliableMessage m2
+        T.IsTrue(sender.NextDueToSend(0.0, 0.1, m1))
+        T.IsTrue(sender.NextDueToSend(0.0, 0.1, m2))
+
+        // Deliver message 2 first (message 1 dropped): receiver buffers 2 and yields nothing yet.
+        T.IsTrue(receiver.OnReceive(m2))
+        QuaxelReliableMessage delivered
+        T.IsFalse(receiver.PopOrdered(delivered))
+
+        // Ack message 2 back to sender so only message 1 resends after timeout.
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits())
+        T.AreEqual(sender.PendingSendCount, 1)
+
+        QuaxelReliableMessage resend
+        T.IsTrue(sender.NextDueToSend(0.15, 0.1, resend))
+        T.AreEqual(resend.MessageId, (uint32)1)
+        T.AreEqual(sender.ResendCount, 1)
+
+        // Deliver message 1 (plus duplicate): receiver now yields 1 then 2 in strict order.
+        T.IsTrue(receiver.OnReceive(resend))
+        T.IsFalse(receiver.OnReceive(resend))
+        T.IsTrue(receiver.PopOrdered(delivered))
+        T.AreEqual(delivered.MessageId, (uint32)1)
+        T.AreEqual((int)delivered.Data[0], 11)
+        T.IsTrue(receiver.PopOrdered(delivered))
+        T.AreEqual(delivered.MessageId, (uint32)2)
+        T.AreEqual((int)delivered.Data[0], 22)
+        T.IsFalse(receiver.PopOrdered(delivered))
+    }
+}

@@ -382,3 +382,58 @@ T{
         T.IsFalse(world.WantsPreload(plain))
     }
 }
+
+QuaxelNetServerTestGame : QuaxelGameInstance
+{
+    int NetSteps
+    int NetworkPumps
+    int CommandsBuilt
+    int UiUpdates
+    int FixedSteps
+    uint32 LastTick
+    bool SawReplay
+    QuaxelNetRole LastRole = QuaxelNetRole.Offline
+
+    int HeadlessSteps() { return 4 }
+
+    QuaxelNetRole NetRole() { return QuaxelNetRole.Server }
+
+    bool UseNetStep() { return true }
+
+    PumpNetwork(QuaxelWorld& world, bool needsResync) { NetworkPumps++ }
+
+    BuildCommand(QuaxelWorld& world, QuaxelInputState& input, uint32 tick) { CommandsBuilt++ }
+
+    FixedStep(QuaxelWorld& world, QuaxelInputState& input, float deltaSeconds) { FixedSteps++ }
+
+    NetStep(QuaxelWorld& world, QuaxelTickContext& tick)
+    {
+        NetSteps++
+        LastTick = tick.Tick
+        LastRole = tick.Role
+        if tick.IsReplay { SawReplay = true }
+    }
+
+    UpdateUi(QuaxelUi& ui, QuaxelWorld& world) { UiUpdates++ }
+}
+T{
+    ServerRoleUsesNetStepAndSkipsClientPresentationHooks()
+    {
+        QuaxelNetServerTestGame game()
+        T.IsTrue(QuaxelEngine.Run(game))
+        T.AreEqual(game.NetSteps, 4)
+        T.AreEqual(game.NetworkPumps, 4)
+        T.AreEqual(game.LastTick, (uint32)4)
+        T.AreEqual(game.LastRole, QuaxelNetRole.Server)
+        T.AreEqual(game.FixedSteps, 0)
+        T.AreEqual(game.CommandsBuilt, 0)
+        T.AreEqual(game.UiUpdates, 0)
+        T.IsFalse(game.SawReplay)
+
+        QuaxelWorld world()
+        QuaxelEngine.StepReplay(game, world, (uint32)42)
+        T.IsTrue(game.SawReplay)
+        T.AreEqual(game.LastTick, (uint32)42)
+        T.AreEqual(game.CommandsBuilt, 0)
+    }
+}

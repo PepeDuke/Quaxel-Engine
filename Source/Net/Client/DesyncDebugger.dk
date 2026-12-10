@@ -1,0 +1,106 @@
+// Client-only desync debugger (Multiplayer.md section 17).
+// When a server snapshot diverges from QuaxelPredictionBuffer, captures both
+// MoveStates, updates QuaxelNetStats correction counters, collects the surrounding
+// PlayerCommands, and writes a JSON diff report via QuaxelDesyncDump.
+
+QuaxelDesyncDebugger
+{
+    bool Enabled = true
+    int WindowTicksBefore = 8
+    int WindowTicksAfter = 4
+    int DumpsWritten
+    uint32 LastDivergedTick
+    float LastErrorMeters
+
+    Reset()
+    {
+        DumpsWritten = 0
+        LastDivergedTick = (uint32)0
+        LastErrorMeters = 0.0
+    }
+
+    // Checks authoritative `serverState` at `tick` against `prediction`.
+    // Returns true when a desync occurred (and updates `stats`, dumping JSON if Enabled and dumpPath non-empty).
+    bool CheckAndDump(uint32 tick, QuaxelNetMoveState serverState, QuaxelPredictionBuffer& prediction, QuaxelNetStats& stats, string dumpPath)
+    {
+        if !prediction.NeedsCorrection(tick, serverState.Position, serverState.TeleportCounter) {
+            return false
+        }
+
+        QuaxelPredictedTick stored
+        QuaxelNetMoveState clientState
+        if prediction.TryGet(tick, stored) {
+            clientState.Position = stored.Position
+            clientState.Velocity = stored.Velocity
+            clientState.Yaw = stored.Command.AimYaw
+            clientState.TeleportCounter = stored.TeleportCounter
+        }
+
+        float err = (serverState.Position - clientState.Position).Length()
+        stats.Corrections++
+        if err > stats.MaxCorrectionMeters { stats.MaxCorrectionMeters = err }
+        LastDivergedTick = tick
+        LastErrorMeters = err
+
+        if !Enabled || Length(dumpPath) == 0 { return true }
+
+        QuaxelPlayerCommand [] windowCmds
+        uint32 startTick = tick > (uint32)WindowTicksBefore ? tick - (uint32)WindowTicksBefore | (uint32)1
+        uint32 endTick = tick + (uint32)WindowTicksAfter
+        for t : startTick; t <= endTick; t++ {
+            QuaxelPredictedTick entry
+            if prediction.TryGet(t, entry) { windowCmds += entry.Command }
+        }
+
+        if QuaxelDesyncDump.WriteJson(dumpPath, tick, clientState, serverState, windowCmds) {
+            DumpsWritten++
+        }
+        return true
+    }
+}
+T{
+    DesyncDebuggerDetectsMismatchUpdatesStatsAndDumpsDiffJson()
+    {
+        QuaxelPredictionBuffer prediction
+        QuaxelCommandBuilder builder
+        QuaxelNetStats stats
+        QuaxelDesyncDebugger dbg
+
+        for t : 1; t <= 12; t++ {
+            QuaxelPlayerCommand cmd = builder.Build((uint32)t, vec3(1.0, 0.0, 0.0), 0.5, 0.0, (uint16)0)
+            vec3 pos = vec3((float)t * 0.1, 0.0, 0.0)
+            vec3 vel = vec3(6.0, 0.0, 0.0)
+            prediction.Record((uint32)t, cmd, pos, vel, (uint16)0, (uint64)0)
+        }
+
+        // Exact match produces no dump and 0 corrections.
+        QuaxelNetMoveState okState
+        okState.Position = vec3(0.6, 0.0, 0.0)
+        okState.Velocity = vec3(6.0, 0.0, 0.0)
+        okState.Yaw = QuaxelPlayerCommand.QuantizeYaw(0.5)
+        string path = ".duck/client-desync-test.json"
+        T.IsFalse(dbg.CheckAndDump((uint32)6, okState, prediction, stats, path))
+        T.AreEqual(stats.Corrections, 0)
+        T.AreEqual(dbg.DumpsWritten, 0)
+
+        // Forced divergence on posX and velZ writes structured JSON listing exact diffFields and commands.
+        QuaxelNetMoveState badState = okState
+        badState.Position = vec3(0.95, 0.0, 0.0)
+        badState.Velocity = vec3(6.0, 0.0, -2.0)
+        T.IsTrue(dbg.CheckAndDump((uint32)6, badState, prediction, stats, path))
+        T.AreEqual(stats.Corrections, 1)
+        T.IsTrue(Math.Abs(stats.MaxCorrectionMeters - 0.35) < 0.002)
+        T.AreEqual(dbg.DumpsWritten, 1)
+
+        uint8 [] bytes
+        T.IsTrue(QuaxelFiles.ReadBytes(path, bytes))
+        QuaxelJson json
+        T.IsTrue(json.Parse(bytes))
+        T.AreEqual(json.Int(0, "tick", -1), 6)
+        int diffs = json.Find(0, "diffFields")
+        T.IsTrue(json.Count(diffs) >= 2)
+        int cmds = json.Find(0, "commands")
+        T.AreEqual(json.Count(cmds), 10)
+        T.IsTrue(QuaxelFiles.Remove(path))
+    }
+}

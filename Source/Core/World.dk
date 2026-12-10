@@ -1503,6 +1503,31 @@ QuaxelGameInstance
     // Runs once per fixed simulation step.
     FixedStep(QuaxelWorld& world, QuaxelInputState& input, float deltaSeconds) {}
 
+    // Execution role for this instance (Offline, Client, or Server).
+    // Server role skips presentation-only AdvanceEffects, audio mixing and UI updates.
+    QuaxelNetRole NetRole() { return QuaxelNetRole.Offline }
+
+    // Return true to receive NetStep(world, tick) instead of FixedStep(world, input, dt).
+    bool UseNetStep() { return false }
+
+    // Client clock dilation multiplier applied in net clock mode (clamped to 0.95..1.05).
+    float NetTimeDilation() { return 1.0 }
+
+    // Runs once per frame before stepping, to pump incoming packets and handle clock resyncs.
+    PumpNetwork(QuaxelWorld& world, bool needsResync) {}
+
+    // Client/offline hook called before NetStep to turn raw input into a PlayerCommand.
+    // Never called when NetRole() == QuaxelNetRole.Server.
+    BuildCommand(QuaxelWorld& world, QuaxelInputState& input, uint32 tick) {}
+
+    // Networked simulation step (Multiplayer.md section 3). Simulation reads commands,
+    // never raw input or camera state, and respects tick.IsReplay for silent replays.
+    NetStep(QuaxelWorld& world, QuaxelTickContext& tick) {}
+
+    // Called before rendering with the leftover fraction [0, 1) of a fixed step
+    // so presentation can interpolate local entities smoothly.
+    RenderAlpha(float alpha) {}
+
     // Runs when a node's clip reaches a frame with a `call` line, or a call
     // added with world.AddAnimationCall, before FixedStep of the same step.
     // Switch on call.Name to run the game's own code.

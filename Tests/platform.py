@@ -92,6 +92,24 @@ class PlatformTests(unittest.TestCase):
                                 "Main() {}", ["quaxel_platform"], success=False)
         self.assertIn("duplicate module", result.stderr)
 
+    def test_server_manifest_excludes_client_net(self):
+        self.run_build([ROOT / "Quaxel.Server.dkp"], """Main() {
+            QuaxelNetServer server
+            Print(server.ConnectedCount())
+        }""", ["quaxel_core", "quaxel_net_shared", "quaxel_net_server"])
+        self.assertFalse((self.root / ".duck/build/debug/quaxel_net_client.o").exists())
+        self.run_build([ROOT / "Quaxel.Server.dkp"], "Main() {}", ["quaxel_net_client"], success=False)
+
+    def test_windows_manifest_excludes_server_net(self):
+        if os.name != "nt":
+            return
+        self.run_build([ROOT / "Quaxel.Windows.dkp"], """Main() {
+            QuaxelNetClient client
+            Print(client.LocalTick)
+        }""", ["quaxel_core", "quaxel_net_shared", "quaxel_net_client"])
+        self.assertFalse((self.root / ".duck/build/debug/quaxel_net_server.o").exists())
+        self.run_build([ROOT / "Quaxel.Windows.dkp"], "Main() {}", ["quaxel_net_server"], success=False)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[__file__, *rest])

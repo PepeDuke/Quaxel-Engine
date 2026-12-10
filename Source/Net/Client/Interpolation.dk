@@ -1,0 +1,123 @@
+// Client-only remote entity interpolation and bounded extrapolation (Multiplayer.md section 8).
+// Remote players and co-op enemies render ~100 ms behind server time to hide jitter.
+
+QuaxelRemoteSample
+{
+    bool Valid
+    uint32 Tick
+    double ServerTimeSeconds
+    vec3 Position
+    vec3 Velocity
+    float YawRadians
+}
+
+QuaxelRemotePose
+{
+    bool Valid
+    bool Extrapolated
+    vec3 Position
+    vec3 Velocity
+    float YawRadians
+}
+
+// Per-entity snapshot ring buffer for smooth client-side interpolation.
+QuaxelRemoteInterpolator
+{
+    -QuaxelRemoteSample [16] Samples
+    -int Count
+    // Adaptive interpolation delay bounds (Multiplayer.md section 8: 50-200 ms, default 100 ms).
+    float DelaySeconds = 0.1
+    float MinDelaySeconds = 0.05
+    float MaxDelaySeconds = 0.2
+    // Maximum extrapolation window when snapshots arrive late (150 ms).
+    float MaxExtrapolationSeconds = 0.15
+
+    Reset()
+    {
+        for i : 0; i < Samples.Len; i++ { Samples[i].Valid = false }
+        Count = 0
+    }
+
+    SetAdaptiveDelay(float jitterMs, float snapshotIntervalMs)
+    {
+        float target = (snapshotIntervalMs * 2.0 + jitterMs * 2.0) * 0.001
+        DelaySeconds = Math.Clamp(target, MinDelaySeconds, MaxDelaySeconds)
+    }
+
+    // Inserts a sample in ascending server time order, discarding out-of-order stale samples.
+    Push(uint32 tick, double serverTimeSeconds, vec3 position, vec3 velocity, float yawRadians)
+    {
+        if Count > 0 && serverTimeSeconds <= Samples[Count - 1].ServerTimeSeconds { return }
+        if Count >= Samples.Len {
+            for i : 1; i < Samples.Len; i++ { Samples[i - 1] = Samples[i] }
+            Count = (int)Samples.Len - 1
+        }
+        Samples[Count].Valid = true
+        Samples[Count].Tick = tick
+        Samples[Count].ServerTimeSeconds = serverTimeSeconds
+        Samples[Count].Position = position
+        Samples[Count].Velocity = velocity
+        Samples[Count].YawRadians = yawRadians
+        Count++
+    }
+
+    // Evaluates interpolated pose at (currentServerTime - DelaySeconds).
+    QuaxelRemotePose Evaluate(double currentServerTimeSeconds)
+    {
+        QuaxelRemotePose result
+        if Count <= 0 { return result }
+        double renderTime = currentServerTimeSeconds - (double)DelaySeconds
+        result.Valid = true
+
+        if renderTime <= Samples[0].ServerTimeSeconds {
+            result.Position = Samples[0].Position
+            result.Velocity = Samples[0].Velocity
+            result.YawRadians = Samples[0].YawRadians
+            return result
+        }
+
+        for i : 1; i < Count; i++ {
+            if renderTime <= Samples[i].ServerTimeSeconds {
+                QuaxelRemoteSample a = Samples[i - 1]
+                QuaxelRemoteSample b = Samples[i]
+                double span = b.ServerTimeSeconds - a.ServerTimeSeconds
+                float t = span > 0.000001 ? (float)((renderTime - a.ServerTimeSeconds) / span) | 1.0
+                t = Math.Clamp(t, 0.0, 1.0)
+                result.Position = a.Position.Lerp(b.Position, t)
+                result.Velocity = a.Velocity.Lerp(b.Velocity, t)
+                result.YawRadians = a.YawRadians + (b.YawRadians - a.YawRadians) * t
+                return result
+            }
+        }
+
+        // Past the newest snapshot: extrapolate linearly up to MaxExtrapolationSeconds, then hold.
+        QuaxelRemoteSample latest = Samples[Count - 1]
+        float extra = (float)(renderTime - latest.ServerTimeSeconds)
+        if extra > MaxExtrapolationSeconds { extra = MaxExtrapolationSeconds }
+        if extra < 0.0 { extra = 0.0 }
+        result.Extrapolated = extra > 0.0
+        result.Position = latest.Position + latest.Velocity * extra
+        result.Velocity = extra < MaxExtrapolationSeconds ? latest.Velocity | vec3(0.0, 0.0, 0.0)
+        result.YawRadians = latest.YawRadians
+        return result
+    }
+}
+T{
+    InterpolatesMidpointAndCapsExtrapolation()
+    {
+        QuaxelRemoteInterpolator interp
+        interp.DelaySeconds = 0.1
+        interp.Push((uint32)1, 1.0, vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), 0.0)
+        interp.Push((uint32)4, 1.1, vec3(1.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), 1.0)
+
+        QuaxelRemotePose mid = interp.Evaluate(1.15)
+        T.IsTrue(mid.Valid)
+        T.IsFalse(mid.Extrapolated)
+        T.IsTrue(Math.Abs(mid.Position.X - 0.5) < 0.001)
+
+        // Render time 1.50 is 0.40 s past latest (1.1), clamped to 0.15 s -> 1.0 + 10 * 0.15 = 2.5.
+        QuaxelRemotePose extrap = interp.Evaluate(1.60)
+        T.IsTrue(extrap.Extrapolated)
+        T.IsTrue(Math.Abs(extrap.Position.X - 2.5) < 0.001)
+    }
+}

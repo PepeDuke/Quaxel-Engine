@@ -1,0 +1,124 @@
+// Shared gameplay physics body replication types, compact bit-packed state codec
+// and 10 cm quantized witness hash (Multiplayer.md section 10.4).
+
+QuaxelBodyOwnerKind : uint8
+#@{
+    None,
+    Client,
+    Server
+}
+
+// Replicated state of a Gameplay = true rigid body (crate, boulder, collapsing bridge).
+QuaxelBodyNetState
+{
+    uint32 NetId
+    uint32 Tick
+    vec3 Position
+    quat Orientation
+    vec3 LinearVelocity
+    vec3 AngularVelocity
+    bool Sleeping
+}
+
+// Sent by the server whenever ownership of a gameplay body moves to a new client or server fallback.
+QuaxelBodyOwnerChange
+{
+    bool Changed
+    uint32 NetId
+    QuaxelBodyOwnerKind OwnerKind = QuaxelBodyOwnerKind.None
+    uint32 OwnerClientId
+    uint32 FromTick
+    QuaxelBodyNetState State
+}
+
+// Periodic (~1 s) non-owner witness evidence hash quantized to 10 cm cells (section 10.4).
+// Witnesses never move the body; repeated unanimous disagreement flags the owner.
+QuaxelBodyWitnessReport
+{
+    uint32 WitnessClientId
+    uint32 NetId
+    uint32 Tick
+    uint64 PositionHash10Cm
+}
+
+QuaxelBodyNetCodec
+#{
+    // 10 cm spatial cell hash used for non-owner witness checks (section 10.4).
+    uint64 ComputeWitnessHash(vec3 position)
+    {
+        int gx = (int)Math.Round(position.X * 10.0)
+        int gy = (int)Math.Round(position.Y * 10.0)
+        int gz = (int)Math.Round(position.Z * 10.0)
+        uint64 h = (uint64)14695981039346656037
+        h = (h ^ (uint64)(uint32)gx) * (uint64)1099511628211
+        h = (h ^ (uint64)(uint32)gy) * (uint64)1099511628211
+        h = (h ^ (uint64)(uint32)gz) * (uint64)1099511628211
+        return h == (uint64)0 ? (uint64)1 | h
+    }
+
+    // Packs body state: NetId + Tick + 1 mm Position + 32-bit smallest-three Quat +
+    // 1 cm/s Linear/Angular Velocity + Sleeping bit.
+    WriteState(QuaxelNetBitWriter& w, vec3 origin, QuaxelBodyNetState state)
+    {
+        w.WriteVarU32(state.NetId)
+        w.WriteVarU32(state.Tick)
+        w.WriteBool(state.Sleeping)
+        w.WritePositionMm(state.Position, origin)
+        w.WriteSmallestThreeQuat(state.Orientation)
+        if !state.Sleeping {
+            w.WriteVelocityCm(state.LinearVelocity)
+            w.WriteVelocityCm(state.AngularVelocity)
+        }
+    }
+
+    QuaxelBodyNetState ReadState(QuaxelNetBitReader& r, uint8 [1200]& data, vec3 origin)
+    {
+        QuaxelBodyNetState state
+        state.NetId = r.ReadVarU32(data)
+        state.Tick = r.ReadVarU32(data)
+        state.Sleeping = r.ReadBool(data)
+        state.Position = r.ReadPositionMm(data, origin)
+        state.Orientation = r.ReadSmallestThreeQuat(data)
+        if !state.Sleeping {
+            state.LinearVelocity = r.ReadVelocityCm(data)
+            state.AngularVelocity = r.ReadVelocityCm(data)
+        }
+        return state
+    }
+}
+T{
+    GameplayBodyStateCodecAndWitnessHashRoundTrip()
+    {
+        vec3 origin = vec3(0.0, 0.0, 0.0)
+        QuaxelBodyNetState src
+        src.NetId = (uint32)55
+        src.Tick = (uint32)300
+        src.Position = vec3(4.125, 0.5, -2.375)
+        src.Orientation = quat.FromEuler(0.1, 0.9, -0.2)
+        src.LinearVelocity = vec3(2.5, 0.0, -1.25)
+        src.AngularVelocity = vec3(0.0, 3.1, 0.0)
+        src.Sleeping = false
+
+        QuaxelNetBitWriter w
+        QuaxelBodyNetCodec.WriteState(w, origin, src)
+        w.Flush()
+        T.IsFalse(w.Overflow)
+
+        QuaxelNetBitReader r
+        r.Begin(w.ByteLength)
+        QuaxelBodyNetState dst = QuaxelBodyNetCodec.ReadState(r, w.Data, origin)
+        T.IsFalse(r.Failed)
+        T.AreEqual(dst.NetId, (uint32)55)
+        T.AreEqual(dst.Tick, (uint32)300)
+        T.IsFalse(dst.Sleeping)
+        T.IsTrue((dst.Position - src.Position).Length() < 0.002)
+        T.IsTrue((dst.LinearVelocity - src.LinearVelocity).Length() < 0.02)
+
+        // Two positions within 2 cm in the same 10 cm cell produce identical witness hashes.
+        uint64 h1 = QuaxelBodyNetCodec.ComputeWitnessHash(vec3(4.11, 0.50, -2.41))
+        uint64 h2 = QuaxelBodyNetCodec.ComputeWitnessHash(vec3(4.12, 0.50, -2.39))
+        uint64 hFar = QuaxelBodyNetCodec.ComputeWitnessHash(vec3(5.50, 0.50, -2.40))
+        T.AreEqual(h1, h2)
+        T.AreNotEqual(h1, hFar)
+    }
+}

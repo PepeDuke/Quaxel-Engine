@@ -1,0 +1,671 @@
+// The server's accounts (Multiplayer.md section 23): who may play online, and
+// which character is theirs. Only the server reads or writes them.
+//
+// - Passwords are never stored or logged: each account keeps a random 16-byte
+//   salt and the Argon2id hash (RFC 9106), with the cost settings it was
+//   hashed with, so they can be raised later. What's hashed is not the
+//   password itself but HMAC-SHA512 of it under the server's pepper, a secret
+//   from its .env file (QuaxelServerSecrets), so the accounts file alone
+//   can't be cracked. Without a pepper nothing registers or logs in.
+// - User names and emails are unique ignoring case.
+// - One registration per network address per 24 hours (an IPv6 address counts
+//   by its /64, which one subscriber usually holds whole). The record of
+//   who registered when is saved with the accounts, so a restart doesn't
+//   reset it.
+// - 5 wrong passwords lock an account for 15 minutes; 10 failed logins from
+//   one address in 15 minutes refuse that address for the rest of the window.
+//   Both are checked before any hashing, so they also cap the work a flood of
+//   attempts can cause.
+// - Accounts are kept in memory and saved, after each registration, as a
+//   whole file written in turn to two copies (accounts.a.bin, accounts.b.bin),
+//   so a crash during a write keeps the last good copy. Every field read back
+//   is bounds-checked, like a message from a client.
+
+QuaxelAccount
+{
+    uint64 Id
+    QuaxelAccountField UserName
+    QuaxelAccountField Email
+    uint8 [16] Salt
+    uint8 [32] Hash
+    int MemoryKiB
+    int Passes
+    long CreatedSeconds
+    // Not saved: wrong passwords since the last good one, and until when it's locked.
+    int WrongPasswords
+    long LockedUntil
+}
+
+QuaxelAccountAddressMark
+{
+    // The address as the limits see it: IPv4 whole, IPv6 by its /64.
+    uint8 [16] Key
+    long Seconds
+}
+
+QuaxelAccountService
+{
+    QuaxelAccount [] Accounts
+    // When each address last registered an account.
+    QuaxelAccountAddressMark [] Registrations
+    // When each failed login happened, by address. Not saved.
+    QuaxelAccountAddressMark [] FailedLogins
+    // When each login that reached the password hash happened, by address,
+    // failed or not: hashing is the costly part. Not saved.
+    QuaxelAccountAddressMark [] HashedLogins
+    uint64 NextId = (uint64)1
+    uint64 Generation
+    // Where the accounts are saved; empty keeps them in memory only (tests).
+    string Folder = ""
+    // Registrations one address may make per day. Raise only for tests on one machine.
+    int RegistrationsPerDay = 1
+    // Argon2id cost: OWASP's minimum for Argon2id (19 MiB, 2 passes).
+    int MemoryKiB = 19456
+    int Passes = 2
+    // The server's pepper, from its secrets; set with UsePepper.
+    -uint8 [32] Pepper
+    -bool HasPepper
+    int Registered
+    int LoggedIn
+    int Refused
+
+    // Registers an account from address, or says why not. On Ok, outId is
+    // the new account's id. The password fields are wiped either way.
+    QuaxelAccountResultCode Register(QuaxelNetEndpoint from, long now, QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool acceptedTerms, uint64& outId)
+    {
+        outId = (uint64)0
+        QuaxelAccountResultCode code = RegisterChecked(from, now, email, userName, password, confirm, acceptedTerms, outId)
+        password.Wipe()
+        confirm.Wipe()
+        if code == QuaxelAccountResultCode.Ok { Registered++ }
+        else { Refused++ }
+        return code
+    }
+
+    -QuaxelAccountResultCode RegisterChecked(QuaxelNetEndpoint from, long now, QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool acceptedTerms, uint64& outId)
+    {
+        QuaxelAccountResultCode check = QuaxelAccountRules.CheckRegistration(email, userName, password, confirm, acceptedTerms)
+        if check != QuaxelAccountResultCode.Ok { return check }
+        if !HasPepper { return QuaxelAccountResultCode.ServerError }
+        uint8 [16] key
+        AddressKey(from, key)
+        if RegistrationsSince(key, now - QuaxelAccountService.Day) >= RegistrationsPerDay { return QuaxelAccountResultCode.TooManyRegistrations }
+        if FindByUserName(userName) >= 0 { return QuaxelAccountResultCode.UserNameTaken }
+        if FindByEmail(email) >= 0 { return QuaxelAccountResultCode.EmailTaken }
+        if Accounts.Len >= QuaxelAccountService.MaxAccounts { return QuaxelAccountResultCode.ServerError }
+        QuaxelAccount made
+        made.Id = NextId
+        made.UserName = userName
+        made.Email = email
+        // Emails are kept lower case; user names keep the case she chose.
+        for i : 0; i < made.Email.Length; i++ { made.Email.Bytes[i] = (uint8)QuaxelAccountRules.Lower((int)made.Email.Bytes[i]) }
+        made.MemoryKiB = MemoryKiB
+        made.Passes = Passes
+        made.CreatedSeconds = now
+        if !Crypto.Random((byte*)&made.Salt[0], 16) { return QuaxelAccountResultCode.ServerError }
+        if !HashPassword(password, made.Salt, made.MemoryKiB, made.Passes, made.Hash) { return QuaxelAccountResultCode.ServerError }
+        NextId = NextId + (uint64)1
+        Accounts += made
+        QuaxelAccountAddressMark mark
+        mark.Key = key
+        mark.Seconds = now
+        Registrations += mark
+        if !Save() {
+            // Not kept on disk: not kept at all, so nothing is promised that a restart forgets.
+            Accounts -= [Accounts.Len - 1]
+            Registrations -= [Registrations.Len - 1]
+            NextId = NextId - (uint64)1
+            return QuaxelAccountResultCode.ServerError
+        }
+        outId = made.Id
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // Logs in by user name or email. On Ok, outId and outUserName say whose
+    // account it is. The password field is wiped either way.
+    QuaxelAccountResultCode Login(QuaxelNetEndpoint from, long now, QuaxelAccountField& loginName, QuaxelAccountField& password, uint64& outId, QuaxelAccountField& outUserName)
+    {
+        outId = (uint64)0
+        outUserName.Wipe()
+        QuaxelAccountResultCode code = LoginChecked(from, now, loginName, password, outId, outUserName)
+        password.Wipe()
+        if code == QuaxelAccountResultCode.Ok { LoggedIn++ }
+        else { Refused++ }
+        return code
+    }
+
+    -QuaxelAccountResultCode LoginChecked(QuaxelNetEndpoint from, long now, QuaxelAccountField& loginName, QuaxelAccountField& password, uint64& outId, QuaxelAccountField& outUserName)
+    {
+        if !HasPepper { return QuaxelAccountResultCode.ServerError }
+        uint8 [16] key
+        AddressKey(from, key)
+        if FailuresSince(key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressFailures { return QuaxelAccountResultCode.TooManyAttempts }
+        if HashedSince(key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressLogins { return QuaxelAccountResultCode.TooManyAttempts }
+        if QuaxelAccountRules.ValidPassword(password) { NoteHashed(key, now) }
+        int i = -1
+        if QuaxelAccountRules.ValidEmail(loginName) { i = FindByEmail(loginName) }
+        else if QuaxelAccountRules.ValidUserName(loginName) { i = FindByUserName(loginName) }
+        if !QuaxelAccountRules.ValidPassword(password) || i < 0 {
+            // The same answer, and about the same time, as a wrong password,
+            // so a login can't tell whether an account exists.
+            if QuaxelAccountRules.ValidPassword(password) { BurnHash(password) }
+            NoteFailure(key, now)
+            return QuaxelAccountResultCode.WrongLogin
+        }
+        if Accounts[i].LockedUntil > now { return QuaxelAccountResultCode.Locked }
+        uint8 [16] salt = Accounts[i].Salt
+        uint8 [32] hash = Accounts[i].Hash
+        if !CheckPassword(password, salt, Accounts[i].MemoryKiB, Accounts[i].Passes, hash) {
+            NoteFailure(key, now)
+            Accounts[i].WrongPasswords = Accounts[i].WrongPasswords + 1
+            if Accounts[i].WrongPasswords >= QuaxelAccountService.LockAfter {
+                Accounts[i].WrongPasswords = 0
+                Accounts[i].LockedUntil = now + QuaxelAccountService.LockSeconds
+                return QuaxelAccountResultCode.Locked
+            }
+            return QuaxelAccountResultCode.WrongLogin
+        }
+        Accounts[i].WrongPasswords = 0
+        outId = Accounts[i].Id
+        outUserName = Accounts[i].UserName
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // Answers one Account message from a peer: decodes it with every length
+    // checked, and registers or logs in. Secrets need an encrypted connection,
+    // and a peer that is already in asks nothing more. On Ok, outId and
+    // outUserName say which account the peer now plays.
+    QuaxelAccountResultCode Answer(uint8 [256]& data, int length, QuaxelNetEndpoint from, bool encrypted, bool alreadyIn, long now, uint64& outId, QuaxelAccountField& outUserName)
+    {
+        outId = (uint64)0
+        outUserName.Wipe()
+        if length < 1 || length > 256 { return QuaxelAccountResultCode.Malformed }
+        if alreadyIn { return QuaxelAccountResultCode.AlreadyPlaying }
+        if !encrypted { return QuaxelAccountResultCode.NotEncrypted }
+        if data[0] == QuaxelAccountCodec.Register {
+            QuaxelAccountField email
+            QuaxelAccountField userName
+            QuaxelAccountField password
+            QuaxelAccountField confirm
+            bool terms = false
+            if !QuaxelAccountCodec.DecodeRegister(data, length, email, userName, password, confirm, terms) {
+                password.Wipe()
+                confirm.Wipe()
+                Refused++
+                return QuaxelAccountResultCode.Malformed
+            }
+            QuaxelAccountResultCode code = Register(from, now, email, userName, password, confirm, terms, outId)
+            if code == QuaxelAccountResultCode.Ok { outUserName = userName }
+            return code
+        }
+        if data[0] == QuaxelAccountCodec.Login {
+            QuaxelAccountField loginName
+            QuaxelAccountField password
+            if !QuaxelAccountCodec.DecodeLogin(data, length, loginName, password) {
+                password.Wipe()
+                Refused++
+                return QuaxelAccountResultCode.Malformed
+            }
+            return Login(from, now, loginName, password, outId, outUserName)
+        }
+        Refused++
+        return QuaxelAccountResultCode.Malformed
+    }
+
+    int FindByUserName(QuaxelAccountField& userName)
+    {
+        for i : 0; i < Accounts.Len; i++ {
+            QuaxelAccountField stored = Accounts[i].UserName
+            if stored.SameAs(userName) { return i }
+        }
+        return -1
+    }
+
+    int FindByEmail(QuaxelAccountField& email)
+    {
+        for i : 0; i < Accounts.Len; i++ {
+            QuaxelAccountField stored = Accounts[i].Email
+            if stored.SameAs(email) { return i }
+        }
+        return -1
+    }
+
+    UsePepper(uint8 [32]& pepper)
+    {
+        for i : 0; i < 32; i++ { Pepper[i] = pepper[i] }
+        HasPepper = true
+    }
+
+    // HMAC-SHA512 of the password under the pepper: what Argon2id hashes.
+    -bool Peppered(QuaxelAccountField& password, uint8 [64]& outMac)
+    {
+        if !HasPepper { return false }
+        uint8 [32] pepper = Pepper
+        bool ok = Crypto.HmacSha512((byte*)&outMac[0], (byte*)&pepper[0], 32, (byte*)&password.Bytes[0], password.Length)
+        QuaxelNetSecurity.Wipe32(pepper)
+        return ok
+    }
+
+    -bool HashPassword(QuaxelAccountField& password, uint8 [16]& salt, int memoryKiB, int passes, uint8 [32]& outHash)
+    {
+        uint8 [64] mac
+        if !Peppered(password, mac) { return false }
+        bool ok = Crypto.PasswordHash((byte*)&outHash[0], 32, (byte*)&mac[0], 64, (byte*)&salt[0], 16, memoryKiB, passes)
+        Crypto.Wipe((byte*)&mac[0], 64)
+        return ok
+    }
+
+    -bool CheckPassword(QuaxelAccountField& password, uint8 [16]& salt, int memoryKiB, int passes, uint8 [32]& hash)
+    {
+        uint8 [64] mac
+        if !Peppered(password, mac) { return false }
+        bool ok = Crypto.PasswordCheck((byte*)&hash[0], 32, (byte*)&mac[0], 64, (byte*)&salt[0], 16, memoryKiB, passes)
+        Crypto.Wipe((byte*)&mac[0], 64)
+        return ok
+    }
+
+    -BurnHash(QuaxelAccountField& password)
+    {
+        uint8 [16] salt
+        uint8 [32] hash
+        HashPassword(password, salt, MemoryKiB, Passes, hash)
+    }
+
+    -NoteFailure(uint8 [16]& key, long now)
+    {
+        // Forget failures past the window first, so the list stays small.
+        for -f : FailedLogins {
+            if f.Seconds < now - QuaxelAccountService.AddressWindow { FailedLogins -= f }
+        }
+        QuaxelAccountAddressMark mark
+        mark.Key = key
+        mark.Seconds = now
+        FailedLogins += mark
+    }
+
+    -NoteHashed(uint8 [16]& key, long now)
+    {
+        for -h : HashedLogins {
+            if h.Seconds < now - QuaxelAccountService.AddressWindow { HashedLogins -= h }
+        }
+        QuaxelAccountAddressMark mark
+        mark.Key = key
+        mark.Seconds = now
+        HashedLogins += mark
+    }
+
+    -int HashedSince(uint8 [16]& key, long since)
+    {
+        int n = 0
+        for h : HashedLogins {
+            uint8 [16] other = h.Key
+            if h.Seconds > since && SameKey(other, key) { n++ }
+        }
+        return n
+    }
+
+    -int FailuresSince(uint8 [16]& key, long since)
+    {
+        int n = 0
+        for f : FailedLogins {
+            uint8 [16] other = f.Key
+            if f.Seconds > since && SameKey(other, key) { n++ }
+        }
+        return n
+    }
+
+    -int RegistrationsSince(uint8 [16]& key, long since)
+    {
+        int n = 0
+        for r : Registrations {
+            uint8 [16] other = r.Key
+            if r.Seconds > since && SameKey(other, key) { n++ }
+        }
+        return n
+    }
+
+    -bool SameKey(uint8 [16]& a, uint8 [16]& b)
+    {
+        for i : 0; i < 16; i++ {
+            if a[i] != b[i] { return false }
+        }
+        return true
+    }
+
+    // IPv4 whole; IPv6 by its first 64 bits.
+    AddressKey(QuaxelNetEndpoint from, uint8 [16]& outKey)
+    {
+        for i : 0; i < 16; i++ { outKey[i] = (uint8)0 }
+        if from.Family == (uint8)4 {
+            outKey[0] = (uint8)4
+            for i : 0; i < 4; i++ { outKey[1 + i] = from.Address[i] }
+        } else {
+            outKey[0] = (uint8)6
+            for i : 0; i < 8; i++ { outKey[1 + i] = from.Address[i] }
+        }
+    }
+
+    // -- Saving --------------------------------------------------------------
+
+    string FilePath(int which) { return Folder + (which == 0 ? "/accounts.a.bin" | "/accounts.b.bin") }
+
+    bool Save()
+    {
+        if Length(Folder) == 0 { return true }
+        Generation = Generation + (uint64)1
+        uint8 [] bytes
+        QuaxelLedgerRecordFormat.PutU32(bytes, QuaxelAccountStore.Magic)
+        QuaxelLedgerRecordFormat.PutU32(bytes, QuaxelAccountStore.FormatVersion)
+        QuaxelLedgerRecordFormat.PutU64(bytes, Generation)
+        QuaxelLedgerRecordFormat.PutU64(bytes, NextId)
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Accounts.Len)
+        for a : Accounts {
+            QuaxelLedgerRecordFormat.PutU64(bytes, a.Id)
+            QuaxelAccountStore.PutField(bytes, a.UserName)
+            QuaxelAccountStore.PutField(bytes, a.Email)
+            for i : 0; i < 16; i++ { bytes += a.Salt[i] }
+            for i : 0; i < 32; i++ { bytes += a.Hash[i] }
+            QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)a.MemoryKiB)
+            QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)a.Passes)
+            QuaxelLedgerRecordFormat.PutU64(bytes, (uint64)a.CreatedSeconds)
+        }
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Registrations.Len)
+        for r : Registrations {
+            for i : 0; i < 16; i++ { bytes += r.Key[i] }
+            QuaxelLedgerRecordFormat.PutU64(bytes, (uint64)r.Seconds)
+        }
+        QuaxelFiles.MakeFolders(Folder)
+        // Write over the older copy, so the newer one survives a crash mid-write.
+        int newest = NewestFile()
+        int target = newest == 0 ? 1 | 0
+        return QuaxelFiles.WriteBytes(FilePath(target), bytes)
+    }
+
+    // Loads the newest good copy. True when there was none (a new server) or it loaded.
+    bool Load()
+    {
+        if Length(Folder) == 0 { return true }
+        int which = NewestFile()
+        if which < 0 { return true }
+        uint8 [] bytes
+        if !QuaxelFiles.ReadBytes(FilePath(which), bytes) { return false }
+        return Restore(bytes)
+    }
+
+    -int NewestFile()
+    {
+        int best = -1
+        uint64 bestGeneration = (uint64)0
+        for which : 0; which < 2; which++ {
+            uint8 [] bytes
+            if !QuaxelFiles.ReadBytes(FilePath(which), bytes) { continue }
+            uint64 generation = (uint64)0
+            if !QuaxelAccountStore.Header(bytes, generation) { continue }
+            // Only a copy that reads back whole counts.
+            QuaxelAccountService probe
+            if !probe.Restore(bytes) { continue }
+            if best < 0 || generation > bestGeneration {
+                best = which
+                bestGeneration = generation
+            }
+        }
+        return best
+    }
+
+    // Reads a saved file, checking every length against what's left.
+    bool Restore(uint8 []& bytes)
+    {
+        uint64 generation = (uint64)0
+        if !QuaxelAccountStore.Header(bytes, generation) { return false }
+        int at = 8
+        long len = bytes.Len
+        if !QuaxelAccountStore.Has(len, at, 8 + 8 + 4) { return false }
+        generation = QuaxelLedgerRecordFormat.GetU64(bytes, at)
+        uint64 nextId = QuaxelLedgerRecordFormat.GetU64(bytes, at)
+        uint32 count = QuaxelLedgerRecordFormat.GetU32(bytes, at)
+        if count > (uint32)QuaxelAccountService.MaxAccounts { return false }
+        QuaxelAccount [] loaded
+        for n : 0; n < (int)count; n++ {
+            QuaxelAccount a
+            if !QuaxelAccountStore.Has(len, at, 8) { return false }
+            a.Id = QuaxelLedgerRecordFormat.GetU64(bytes, at)
+            if !QuaxelAccountStore.GetField(bytes, at, a.UserName, QuaxelAccountRules.MaxUserName) { return false }
+            if !QuaxelAccountStore.GetField(bytes, at, a.Email, QuaxelAccountRules.MaxEmail) { return false }
+            if !QuaxelAccountRules.ValidUserName(a.UserName) || !QuaxelAccountRules.ValidEmail(a.Email) { return false }
+            if !QuaxelAccountStore.Has(len, at, 16 + 32 + 4 + 4 + 8) { return false }
+            for i : 0; i < 16; i++ {
+                a.Salt[i] = bytes[at]
+                at++
+            }
+            for i : 0; i < 32; i++ {
+                a.Hash[i] = bytes[at]
+                at++
+            }
+            a.MemoryKiB = (int)QuaxelLedgerRecordFormat.GetU32(bytes, at)
+            a.Passes = (int)QuaxelLedgerRecordFormat.GetU32(bytes, at)
+            a.CreatedSeconds = (long)QuaxelLedgerRecordFormat.GetU64(bytes, at)
+            if a.Id == (uint64)0 || a.Id >= nextId || a.MemoryKiB < 8 || a.Passes < 1 || a.Passes > 1000 { return false }
+            loaded += a
+        }
+        if !QuaxelAccountStore.Has(len, at, 4) { return false }
+        uint32 marks = QuaxelLedgerRecordFormat.GetU32(bytes, at)
+        if marks > (uint32)QuaxelAccountService.MaxAccounts { return false }
+        QuaxelAccountAddressMark [] loadedMarks
+        for n : 0; n < (int)marks; n++ {
+            if !QuaxelAccountStore.Has(len, at, 16 + 8) { return false }
+            QuaxelAccountAddressMark m
+            for i : 0; i < 16; i++ {
+                m.Key[i] = bytes[at]
+                at++
+            }
+            m.Seconds = (long)QuaxelLedgerRecordFormat.GetU64(bytes, at)
+            loadedMarks += m
+        }
+        if (long)at != len { return false }
+        Accounts.Clear()
+        for a : loaded { Accounts += a }
+        Registrations.Clear()
+        for m : loadedMarks { Registrations += m }
+        NextId = nextId
+        Generation = generation
+        return true
+    }
+}
+#{
+    #long Day = 86400
+    #long LockSeconds = 900
+    #int LockAfter = 5
+    #long AddressWindow = 900
+    #int AddressFailures = 10
+    // Logins one address may have hashed in the window, right or wrong.
+    #int AddressLogins = 30
+    #int MaxAccounts = 1000000
+}
+
+QuaxelAccountStore
+#{
+    // "QXAC"
+    #uint32 Magic = 0x43415851
+    // 2: hashes are of the peppered password.
+    #uint32 FormatVersion = 2
+
+    bool Has(long length, int at, int need) { return at >= 0 && need >= 0 && (long)at + (long)need <= length }
+
+    bool Header(uint8 []& bytes, uint64& outGeneration)
+    {
+        if bytes.Len < 16 { return false }
+        int at = 0
+        if QuaxelLedgerRecordFormat.GetU32(bytes, at) != QuaxelAccountStore.Magic { return false }
+        if QuaxelLedgerRecordFormat.GetU32(bytes, at) != QuaxelAccountStore.FormatVersion { return false }
+        outGeneration = QuaxelLedgerRecordFormat.GetU64(bytes, at)
+        return true
+    }
+
+    PutField(uint8 []& bytes, QuaxelAccountField f)
+    {
+        bytes += (uint8)f.Length
+        for i : 0; i < f.Length; i++ { bytes += f.Bytes[i] }
+    }
+
+    bool GetField(uint8 []& bytes, int& at, QuaxelAccountField& f, int max)
+    {
+        f.Wipe()
+        if !QuaxelAccountStore.Has(bytes.Len, at, 1) { return false }
+        int n = (int)bytes[at]
+        at++
+        if n > max || n > QuaxelAccountRules.MaxField || !QuaxelAccountStore.Has(bytes.Len, at, n) { return false }
+        for i : 0; i < n; i++ {
+            f.Bytes[i] = bytes[at]
+            at++
+        }
+        f.Length = n
+        return true
+    }
+}
+
+// Helpers for the account tests below.
+QuaxelAccountTesting
+#{
+    Pepper(QuaxelAccountService& accounts, int seed)
+    {
+        uint8 [32] pepper
+        for i : 0; i < 32; i++ { pepper[i] = (uint8)(i * seed + 1) }
+        accounts.UsePepper(pepper)
+    }
+
+    QuaxelNetEndpoint Address(int last)
+    {
+        QuaxelNetEndpoint e
+        e.Family = (uint8)4
+        e.Address[0] = (uint8)203
+        e.Address[1] = (uint8)0
+        e.Address[2] = (uint8)113
+        e.Address[3] = (uint8)last
+        return e
+    }
+
+    QuaxelAccountResultCode TryRegister(QuaxelAccountService& accounts, int address, long now, string mail, string user, string pass)
+    {
+        QuaxelAccountField email
+        QuaxelAccountField userName
+        QuaxelAccountField password
+        QuaxelAccountField confirm
+        email.Set(mail)
+        userName.Set(user)
+        password.Set(pass)
+        confirm.Set(pass)
+        uint64 id = (uint64)0
+        return accounts.Register(QuaxelAccountTesting.Address(address), now, email, userName, password, confirm, true, id)
+    }
+
+    QuaxelAccountResultCode TryLogin(QuaxelAccountService& accounts, int address, long now, string who, string pass)
+    {
+        QuaxelAccountField loginName
+        QuaxelAccountField password
+        loginName.Set(who)
+        password.Set(pass)
+        uint64 id = (uint64)0
+        QuaxelAccountField userName
+        return accounts.Login(QuaxelAccountTesting.Address(address), now, loginName, password, id, userName)
+    }
+}
+T{
+    OneRegistrationPerAddressPerDay()
+    {
+        QuaxelAccountService accounts
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 1)
+        long t = (long)1000000
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t + (long)60, "moth@example.com", "Moth", "feathers and ash"), QuaxelAccountResultCode.TooManyRegistrations)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t + (long)86399, "moth@example.com", "Moth", "feathers and ash"), QuaxelAccountResultCode.TooManyRegistrations)
+        // Another address the same day, and the first again a day later.
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 2, t + (long)60, "moth@example.com", "Moth", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t + (long)86400, "edda@example.com", "Edda", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // Taken names and emails, ignoring case; refusals don't use up the day.
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 3, t, "x@example.com", "RAVEN", "feathers and ash"), QuaxelAccountResultCode.UserNameTaken)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 3, t, "Raven@Example.COM", "Crow", "feathers and ash"), QuaxelAccountResultCode.EmailTaken)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 3, t, "crow@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(accounts.Accounts.Len, (long)4)
+    }
+
+    LoginsCheckTheHashAndLockAfterWrongPasswords()
+    {
+        QuaxelAccountService accounts
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 1)
+        long t = (long)5000
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // Nothing stored is the password itself.
+        bool plain = true
+        QuaxelAccountField typed
+        typed.Set("feathers and ash")
+        for i : 0; i < 16; i++ {
+            if accounts.Accounts[0].Hash[i] != typed.Bytes[i] { plain = false }
+        }
+        T.IsFalse(plain)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 1, t, "raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 1, t, "RAVEN@example.com", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // Unknown names and wrong passwords get the same answer.
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 2, t, "nobody", "feathers and ash"), QuaxelAccountResultCode.WrongLogin)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 2, t, "' OR '1'='1", "' OR '1'='1"), QuaxelAccountResultCode.WrongLogin)
+        // Five wrong passwords lock the account, even for the right one, for 15 minutes.
+        for k : 0; k < 4; k++ { T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 3 + k, t, "raven", "wrong password"), QuaxelAccountResultCode.WrongLogin) }
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 8, t, "raven", "wrong password"), QuaxelAccountResultCode.Locked)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 1, t + (long)899, "raven", "feathers and ash"), QuaxelAccountResultCode.Locked)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 1, t + (long)900, "raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // Ten failures from one address refuse it, before any hashing, for 15 minutes.
+        for k : 0; k < 10; k++ { QuaxelAccountTesting.TryLogin(accounts, 9, t + (long)1000, "ghost" + (string)char(97 + k), "wrong password") }
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 9, t + (long)1000, "raven", "feathers and ash"), QuaxelAccountResultCode.TooManyAttempts)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 9, t + (long)1901, "raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // Even right passwords: at most 30 hashed logins per address in 15 minutes.
+        for k : 0; k < 29; k++ { T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 10, t + (long)5000, "raven", "feathers and ash"), QuaxelAccountResultCode.Ok) }
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 10, t + (long)5000, "raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 10, t + (long)5000, "raven", "feathers and ash"), QuaxelAccountResultCode.TooManyAttempts)
+    }
+
+    AccountsSurviveARestartAndBadFilesAreRefused()
+    {
+        string folder = "AccountServiceTest"
+        file.Remove(folder + "/accounts.a.bin")
+        file.Remove(folder + "/accounts.b.bin")
+        QuaxelAccountService first
+        first.Folder = folder
+        first.MemoryKiB = 64
+        first.Passes = 1
+        QuaxelAccountTesting.Pepper(first, 1)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(first, 1, (long)100, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(first, 2, (long)100, "moth@example.com", "Moth", "moth and flame"), QuaxelAccountResultCode.Ok)
+        QuaxelAccountService second
+        second.Folder = folder
+        QuaxelAccountTesting.Pepper(second, 1)
+        T.IsTrue(second.Load())
+        T.AreEqual(second.Accounts.Len, (long)2)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(second, 5, (long)200, "moth", "moth and flame"), QuaxelAccountResultCode.Ok)
+        // The day's registration from address 1 is remembered across the restart.
+        T.AreEqual(QuaxelAccountTesting.TryRegister(second, 1, (long)200, "edda@example.com", "Edda", "feathers and ash"), QuaxelAccountResultCode.TooManyRegistrations)
+        // The same file under another pepper: no password works, and without one nothing does.
+        QuaxelAccountService stolen
+        stolen.Folder = folder
+        QuaxelAccountTesting.Pepper(stolen, 2)
+        T.IsTrue(stolen.Load())
+        T.AreEqual(QuaxelAccountTesting.TryLogin(stolen, 6, (long)200, "moth", "moth and flame"), QuaxelAccountResultCode.WrongLogin)
+        QuaxelAccountService unpeppered
+        T.AreEqual(QuaxelAccountTesting.TryLogin(unpeppered, 6, (long)200, "moth", "moth and flame"), QuaxelAccountResultCode.ServerError)
+        // A cut or tampered file is refused whole, never half read.
+        uint8 [] bytes
+        T.IsTrue(QuaxelFiles.ReadBytes(second.FilePath(0), bytes))
+        QuaxelAccountService probe
+        T.IsTrue(probe.Restore(bytes))
+        bytes -= [bytes.Len - 1]
+        T.IsFalse(probe.Restore(bytes))
+        T.IsTrue(QuaxelFiles.ReadBytes(second.FilePath(0), bytes))
+        // A user name length byte past the file's end.
+        bytes[8 + 8 + 8 + 4 + 8] = (uint8)255
+        T.IsFalse(probe.Restore(bytes))
+        file.Remove(folder + "/accounts.a.bin")
+        file.Remove(folder + "/accounts.b.bin")
+    }
+}

@@ -1,0 +1,16 @@
+// Thread helpers for the engine's own threads, on Linux.
+QuaxelThreadNative
+#{
+    -extern "C" int gettid()
+    -extern "C" int setpriority(int which, int who, int priority)
+
+    // Runs the calling thread above normal priority (nice -5), so a busy main
+    // thread does not starve it. Linux sets niceness per thread. Raising it
+    // needs CAP_SYS_NICE or an RLIMIT_NICE allowance (systemd's Nice= or
+    // LimitNICE=), and without either the thread stays at normal priority
+    // and this gives false.
+    bool RaisePriority()
+    {
+        return setpriority(0, gettid(), -5) == 0
+    }
+}

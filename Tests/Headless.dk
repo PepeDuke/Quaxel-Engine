@@ -48,4 +48,84 @@ T{
         T.IsFalse(QuaxelPlatform.ReadClock(ticks))
         T.AreEqual(ticks, 0)
     }
+
+    UdpSocketSendsAndReceivesLocalDatagramWithTimestamp()
+    {
+        T.IsTrue(QuaxelNet.SupportsNetworking())
+        T.IsTrue(QuaxelNet.OpenHost("127.0.0.1", (uint16)0))
+        T.IsTrue(QuaxelNet.IsOpen())
+        uint16 port = QuaxelNet.LocalPort()
+        T.IsTrue(port > (uint16)0)
+        T.IsTrue(QuaxelNet.ClockFrequency() > (long)0)
+
+        long before = QuaxelNet.NowTicks()
+        QuaxelNetAddress target
+        T.IsTrue(QuaxelNet.ResolveAddress("127.0.0.1", port, target))
+        uint8 [4] outData
+        outData[0] = (uint8)7
+        outData[1] = (uint8)13
+        outData[2] = (uint8)42
+        outData[3] = (uint8)99
+        T.AreEqual(QuaxelNet.Send(target, &outData[0], 4), 4)
+
+        QuaxelNetAddress sender
+        uint8 [64] inData
+        long arrival = (long)0
+        int got = 0
+        for wait : 0; wait < 200000; wait++ {
+            got = QuaxelNet.Receive(sender, &inData[0], 64, arrival)
+            if got > 0 { break }
+        }
+        T.AreEqual(got, 4)
+        T.AreEqual((int)inData[0], 7)
+        T.AreEqual((int)inData[1], 13)
+        T.AreEqual((int)inData[2], 42)
+        T.AreEqual((int)inData[3], 99)
+        T.AreEqual((int)sender.Family, 4)
+        T.AreEqual((int)sender.Port, (int)port)
+        T.IsTrue(arrival >= before)
+        T.AreEqual(QuaxelNet.DroppedPackets(), (long)0)
+
+        QuaxelNet.Close()
+        T.IsFalse(QuaxelNet.IsOpen())
+    }
+
+    UdpBatchQueuesAndSendsMultipleDatagrams()
+    {
+        T.IsTrue(QuaxelNet.OpenHost("127.0.0.1", (uint16)0))
+        uint16 port = QuaxelNet.LocalPort()
+        QuaxelNetAddress target
+        T.IsTrue(QuaxelNet.ResolveAddress("127.0.0.1", port, target))
+
+        for i : 0; i < 8; i++ {
+            uint8 [4] outData
+            outData[0] = (uint8)100
+            outData[1] = (uint8)i
+            outData[2] = (uint8)(i * 3)
+            outData[3] = (uint8)255
+            T.IsTrue(QuaxelNet.QueueSend(target, &outData[0], 4))
+        }
+        T.AreEqual(QuaxelNet.QueuedSendCount(), 8)
+        T.AreEqual(QuaxelNet.FlushSendBatch(), 8)
+        T.AreEqual(QuaxelNet.QueuedSendCount(), 0)
+        T.AreEqual(QuaxelNet.FailedBatchSends(), (long)0)
+
+        QuaxelNetAddress sender
+        uint8 [64] inData
+        long arrival = (long)0
+        int received = 0
+        int sumSeq = 0
+        for wait : 0; wait < 400000 && received < 8; wait++ {
+            int got = QuaxelNet.Receive(sender, &inData[0], 64, arrival)
+            if got == 4 {
+                T.AreEqual((int)inData[0], 100)
+                T.AreEqual((int)inData[3], 255)
+                sumSeq += (int)inData[1]
+                received++
+            }
+        }
+        T.AreEqual(received, 8)
+        T.AreEqual(sumSeq, 28)
+        QuaxelNet.Close()
+    }
 }

@@ -1,0 +1,147 @@
+// Client-only prediction ring buffer and visual correction smoothing
+// (Multiplayer.md sections 7.1, 7.3, 7.4).
+
+QuaxelPredictedTick
+{
+    bool Valid
+    uint32 Tick
+    QuaxelPlayerCommand Command
+    vec3 Position
+    vec3 Velocity
+    uint16 TeleportCounter
+    uint64 StateHash
+}
+
+// 256-entry ring buffer (~4.2 s at 60 Hz) of predicted local-player ticks.
+QuaxelPredictionBuffer
+{
+    -QuaxelPredictedTick [256] Slots
+    // Visual render offset decayed exponentially after a reconciliation correction.
+    vec3 RenderOffset
+    // Position mismatches below 1 mm are treated as identical (section 7.3).
+    float PositionEpsilonMeters = 0.001
+    // Corrections above 3 m snap instead of smoothing (section 7.3).
+    float SnapThresholdMeters = 3.0
+    // Exponential smoothing half-life / decay window (~150 ms).
+    float SmoothDurationSeconds = 0.15
+
+    Reset()
+    {
+        for i : 0; i < Slots.Len; i++ { Slots[i].Valid = false }
+        RenderOffset = vec3(0.0, 0.0, 0.0)
+    }
+
+    Record(uint32 tick, QuaxelPlayerCommand command, vec3 position, vec3 velocity, uint16 teleportCounter, uint64 stateHash)
+    {
+        int slot = (int)(tick & (uint32)255)
+        Slots[slot].Valid = true
+        Slots[slot].Tick = tick
+        Slots[slot].Command = command
+        Slots[slot].Position = position
+        Slots[slot].Velocity = velocity
+        Slots[slot].TeleportCounter = teleportCounter
+        Slots[slot].StateHash = stateHash
+    }
+
+    bool TryGet(uint32 tick, QuaxelPredictedTick& outEntry)
+    {
+        int slot = (int)(tick & (uint32)255)
+        if !Slots[slot].Valid || Slots[slot].Tick != tick { return false }
+        outEntry = Slots[slot]
+        return true
+    }
+
+    // Returns true when authoritative state differs enough to require replay from `tick`.
+    bool NeedsCorrection(uint32 tick, vec3 authPosition, uint16 authTeleportCounter)
+    {
+        QuaxelPredictedTick entry
+        if !TryGet(tick, entry) { return true }
+        if entry.TeleportCounter != authTeleportCounter { return true }
+        vec3 diff = authPosition - entry.Position
+        return diff.Length() >= PositionEpsilonMeters
+    }
+
+    // Adds a correction delta to the visual render offset, or snaps on teleport / large delta.
+    ApplyVisualCorrection(vec3 oldPredictedPos, vec3 newPredictedPos, bool teleported)
+    {
+        vec3 delta = oldPredictedPos - newPredictedPos
+        if teleported || delta.Length() > SnapThresholdMeters {
+            RenderOffset = vec3(0.0, 0.0, 0.0)
+            return
+        }
+        RenderOffset = RenderOffset + delta
+    }
+
+    // Exponentially decays the visual smoothing offset each render frame.
+    DecayRenderOffset(float deltaSeconds)
+    {
+        if deltaSeconds <= 0.0 || SmoothDurationSeconds <= 0.0 { return }
+        float factor = Math.Exp(-deltaSeconds / (SmoothDurationSeconds * 0.35))
+        RenderOffset = RenderOffset * factor
+        if RenderOffset.Length() < 0.0005 { RenderOffset = vec3(0.0, 0.0, 0.0) }
+    }
+}
+
+QuaxelPredictedBreakEntry
+{
+    bool Valid
+    uint32 Tick
+    uint8 ActionSeq
+}
+
+// Tracks locally predicted breaks by (Tick, ActionSeq) so server BreakEvent echoes
+// do not apply the same break twice (Multiplayer.md section 10.2).
+QuaxelPredictedBreakLog
+{
+    -QuaxelPredictedBreakEntry [64] Entries
+    -int Cursor
+
+    Reset()
+    {
+        for i : 0; i < Entries.Len; i++ { Entries[i].Valid = false }
+        Cursor = 0
+    }
+
+    Record(uint32 tick, uint8 actionSeq)
+    {
+        Entries[Cursor].Valid = true
+        Entries[Cursor].Tick = tick
+        Entries[Cursor].ActionSeq = actionSeq
+        Cursor = (Cursor + 1) & 63
+    }
+
+    // Returns true and clears the entry when the client already predicted (tick, actionSeq).
+    bool Consume(uint32 tick, uint8 actionSeq)
+    {
+        for i : 0; i < Entries.Len; i++ {
+            if Entries[i].Valid && Entries[i].Tick == tick && Entries[i].ActionSeq == actionSeq {
+                Entries[i].Valid = false
+                return true
+            }
+        }
+        return false
+    }
+}
+T{
+    PredictionRingStoresAndChecksMismatch()
+    {
+        QuaxelPredictionBuffer buffer
+        QuaxelPlayerCommand cmd
+        cmd.Tick = (uint32)10
+        buffer.Record((uint32)10, cmd, vec3(1.0, 0.0, 2.0), vec3(0.0, 0.0, 0.0), (uint16)0, (uint64)123)
+
+        T.IsFalse(buffer.NeedsCorrection((uint32)10, vec3(1.0002, 0.0, 2.0), (uint16)0))
+        T.IsTrue(buffer.NeedsCorrection((uint32)10, vec3(1.05, 0.0, 2.0), (uint16)0))
+        T.IsTrue(buffer.NeedsCorrection((uint32)10, vec3(1.0, 0.0, 2.0), (uint16)1))
+
+        buffer.ApplyVisualCorrection(vec3(1.0, 0.0, 2.0), vec3(1.5, 0.0, 2.0), false)
+        T.IsTrue(Math.Abs(buffer.RenderOffset.X + 0.5) < 0.001)
+        buffer.ApplyVisualCorrection(vec3(1.0, 0.0, 2.0), vec3(10.0, 0.0, 2.0), false)
+        T.AreEqual(buffer.RenderOffset.Length(), 0.0)
+
+        QuaxelPredictedBreakLog breakLog
+        breakLog.Record((uint32)15, (uint8)3)
+        T.IsTrue(breakLog.Consume((uint32)15, (uint8)3))
+        T.IsFalse(breakLog.Consume((uint32)15, (uint8)3))
+    }
+}

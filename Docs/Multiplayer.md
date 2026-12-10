@@ -1,0 +1,1926 @@
+# Multiplayer master plan
+
+Status: **in progress.** Movement, breaks, prediction, the UDP server and
+encryption work (phases 1 to 5); rewards go through the authority as facts
+(section 13). Still to do: the login and ledger services, the hub, co-op in
+Hellfeather's server and the WebTransport gateway. This document records the
+design decisions and how each one fits the engine (Quaxel) and the first game
+on it (Hellfeather). Every section names the existing code it touches.
+
+The two hard requirements:
+
+1. **No visible lag or rubber-banding** for the local player, at realistic
+   internet latency (up to ~150 ms round trip, 2% packet loss, jitter).
+2. **Full integration** with the existing systems: the fixed step, the world
+   and its nodes, terrain, destruction, rigid-body physics, effects,
+   animation, audio, UI, the shot director, input recording, and the Windows,
+   web and headless platforms.
+
+---
+
+## 1. Decisions so far
+
+| Topic | Decision |
+| --- | --- |
+| Character types | **Online** (default) and **Offline**. An offline character is for playing without internet. Nothing moves from offline to online, ever. |
+| Online solo play | The client simulates and the **server owns the outcomes**: loot, XP, inventory, quests and trades. |
+| Hub (city/overworld) | Fully multiplayer and **no PvP**, a physical lobby. You can see other players there. Leave through waypoints or a "join" menu. |
+| Party forming | **Group circles** in the hub, plus the same lobby through a menu group finder. |
+| Co-op play | **Server-authoritative** instance servers. |
+| Joining | Anyone can join a party in any act. |
+| Quest credit | A quest step counts for a member **only if that quest is available to them** (its prerequisites are done). There is no skipping and no auto-complete. An act 1 player who kills the act 2 boss with an act 2 party gets no story credit. |
+| Cheating policy | Plausibility checks **flag** suspicious activity, and bans happen later in waves. Item provenance allows rollback. |
+| Item transfers | **Database transactions** in an append-only journal. Each item exists once, every move is version-checked, and trades go through escrow. The server can unwind any transaction and everything that followed from it (section 13). |
+
+Dedicated servers (hub, instances, ledger) run on **Linux**.
+
+Open questions are listed in [section 21](#21-open-questions). What Duck
+itself needs is in [section 20](#20-duck-and-toolchain-requirements).
+
+---
+
+## 2. Architecture overview
+
+```text
+                         ┌──────────────────────────┐
+                         │  Login / session service │  issues connect tokens
+                         └────────────┬─────────────┘
+                                      │
+┌──────────┐   UDP / WebTransport     │        ┌───────────────────────────┐
+│  Client  │◄────────────────────────►├───────►│  Ledger (authority) svc   │
+│ Windows  │                          │        │  characters, items, XP,   │
+│   Web    │                          │        │  quests, trades, provenance│
+└────┬─────┘                          │        └───────────▲───────────────┘
+     │                                │                    │
+     │      ┌─────────────────────────┴───┐                │
+     ├─────►│ Hub server (headless Quaxel)│────────────────┤
+     │      │ one hub layer per process   │                │
+     │      └─────────────────────────────┘                │
+     │      ┌─────────────────────────────┐                │
+     └─────►│ Instance server (headless)  │────────────────┘
+            │ one co-op instance/process  │
+            └─────────────────────────────┘
+     Party service + chat: small, stateless-ish, beside the login service.
+```
+
+* **Solo online play** has no game server at all. The client talks to the
+  ledger only (section 13).
+* **Hub and co-op** run the real game simulation on a **headless Quaxel
+  build** (`Quaxel.Headless.dkp`), using the same Duck code as the client.
+* **The ledger** is the only place character state is written. Hub and
+  instance servers send it requests, as the solo client does.
+
+### Who simulates what
+
+| Space | Player movement | Enemies | Destruction | Debris physics | Loot / XP / quests |
+| --- | --- | --- | --- | --- | --- |
+| Offline | Client | Client | Client | Client | Client (`LocalAuthority`) |
+| Online solo | Client | Client | Client | Client | **Ledger** |
+| Hub | Client predicts, **server** decides | none | **Server** (if any) | Each client, cosmetic | **Ledger** |
+| Co-op instance | Client predicts, **server** decides | **Server** | **Server** | Each client, cosmetic (section 10) | **Ledger** |
+
+Gameplay physics bodies (traps, crates) in the hub and co-op are simulated
+by **one owner client** at a time, and the server relays and validates them
+(section 10.4).
+
+---
+
+## 3. Split simulation from presentation
+
+This is the largest integration task and it comes first. A dedicated server
+has to run the game's rules without a camera, a renderer, audio or UI. Today
+`HellfeatherGame.FixedStep` (Hellfeather/Source/Game/HellfeatherGame.dk) does
+everything in one place: it reads keys, resolves movement from the camera,
+moves the player, starts effects, plays sounds and applies breaks.
+
+### Target shape
+
+```text
+QuaxelGameInstance (unchanged entry point)
+└── Game
+    ├── Simulation        pure rules; runs on client, server, tests
+    │   ├── Step(world, commands[], tick)
+    │   ├── MoveStep(...)            shared movement (section 6)
+    │   └── emits SimEvents          "break at", "hit", "enemy died", ...
+    ├── Presentation      client only
+    │   ├── reads SimEvents → effects, audio, camera shake, UI
+    │   └── interpolates remote entities (section 8)
+    └── CommandBuilder    client only: keys + camera + mouse → PlayerCommand
+```
+
+Rules:
+
+* **The simulation never reads `QuaxelInputState`, the camera, the mouse
+  or UI state.** It reads `PlayerCommand`s only (section 5).
+* **The simulation never calls effects or audio directly.** It emits
+  events, and presentation plays them. A server simply drops them. This also
+  fixes double effects during reconciliation replays (section 7.4).
+* **The simulation's randomness comes from its own seeded stream**
+  (section 15). Presentation randomness, such as `SoundRandom` in
+  Core/Audio.dk, stays separate.
+* Offline play runs the same Simulation with a single local command source.
+  **Offline and online are one code path.**
+
+### Engine-side changes
+
+* `QuaxelGameInstance.FixedStep(world, input, dt)` stays for compatibility.
+  A networked game overrides a new hook instead:
+  `NetStep(QuaxelWorld& world, QuaxelTickContext& tick)`, where the context
+  carries the tick number, the commands for that tick, and whether the
+  step is a **replay** (section 7.4).
+* `world.AdvanceAnimations`, `AdvanceEffects` and `UpdateSockets` keep their
+  order in `QuaxelEngine.Step`. Animation is **simulation**, not
+  presentation, because gameplay reads animation frames (Hellfeather's
+  `StepWeaponBreak` uses the upper-body animator frame). The headless server
+  must therefore load clips and advance animators.
+  `AdvanceEffects` is presentation and is skipped on servers.
+
+---
+
+## 4. Ticks and clocks
+
+The fixed step is already the shared language:
+`Quaxel.FixedDeltaSeconds()` is 1/60 s (Core/Runtime.dk).
+
+| Rate | Value | Why |
+| --- | --- | --- |
+| Simulation tick | **60 Hz**, everywhere | Unchanged; matches the existing fixed step. |
+| Client → server commands | 60 Hz of commands, sent as **30 packets/s** (2 new commands each, plus redundancy) | Halves the packet count without adding delay to any command. |
+| Server → client snapshots | Hub **20 Hz**, co-op **30 Hz** | Interpolation hides the gap (section 8). |
+
+### Tick numbers
+
+Every simulation step has a 32-bit `Tick`. Commands, snapshots, events and
+scheduled effects all refer to ticks, never to wall-clock time.
+
+### Net clock mode for `QuaxelFixedStepper`
+
+Today the stepper **drops** time beyond `MaxStepsPerFrame()` (5) after a
+hitch (Core/FixedStep.dk, Engine.dk `MaxStepsPerFrame`). That is right for
+single-player. Online it would make the client fall behind the server's tick
+without noticing. Add a net mode:
+
+* **Catch up** instead of dropping, up to a larger limit (for example 30
+  steps), spread over several frames. Rendering keeps going.
+* Past that limit, **resync** explicitly: the client asks the server for the
+  current tick, jumps there and reconciles. It never drifts silently.
+* **Time dilation:** the client step length is scaled by ±0–5% from the
+  server's feedback (section 7.2), so the client tick slides smoothly
+  instead of jumping.
+* `ConsumeWindowStall()` (window drag) and minimize, which today call
+  `stepper.Reset`, go through the same catch-up/resync path in net mode.
+
+### Render interpolation for the local player
+
+The renderer currently shows the state of the last completed step. In net
+mode the stepper also exposes `Alpha` (the leftover fraction of a step), and
+presentation draws the local player between the previous and current
+predicted states. This removes 60 Hz stepping judder on high refresh-rate
+screens. It's worth having offline too.
+
+---
+
+## 5. Commands replace raw input
+
+`QuaxelInputState` (256 key bits, Core/Input.dk) stays as the device layer. The
+client's **CommandBuilder** turns keys, camera and mouse into one
+`PlayerCommand` per tick. That is all the simulation and the network ever see.
+
+```text
+PlayerCommand                    wire size ≈ 10–14 bytes before compression
+  uint   Tick
+  short  MoveX, MoveZ   world-space XZ move direction, length ≤ 1, quantized 1/32767
+  short  AimYaw         world-space aim direction (0..65535 ↔ 0..2π)
+  short  AimDistance    cm, for ground-targeted abilities; 0 = none
+  ushort Buttons        bitfield: dash, primary, secondary, ability 1..N, interact
+  byte   ActionSeq      increments on each new press (see below)
+```
+
+* **World space, not camera space.** Hellfeather resolves movement with
+  `HellfeatherMovement.Direction(camera, input)` and the dash with
+  `ResolvePlayerAim(...)` from the cursor. Both move into the CommandBuilder,
+  so the server never needs the camera or cursor.
+* **Presses are edges, not levels.** A tap that starts and ends between two
+  packets must not be lost. `ActionSeq` and per-action press counters make
+  "pressed once" survive any packet loss.
+* **Click-to-move** and pathing are resolved on the client into per-tick
+  directions.
+* **Input recording:** `QuaxelInputRecorder` (Engine/InputLog.dk, `.qrec` v1)
+  gets a v2 format that stores `PlayerCommand`s. The same file then serves
+  shots and capture (as today), bug reports, desync debugging (section 17)
+  and replay audits (section 13).
+* **Shot director:** `shot.Step` injects into `QuaxelInputState` today. It
+  keeps doing that, and the CommandBuilder turns the result into commands, so
+  scripted shots also work in networked sessions.
+
+---
+
+## 6. Shared movement
+
+One pure function, compiled into both the client and the server:
+
+```text
+MoveState MoveStep(MoveState s, PlayerCommand c, MoveContext ctx)
+```
+
+* `MoveState` holds **everything that affects next tick's position**. For
+  Hellfeather today that is: `Position`, the smoothed `Velocity`
+  (`controller.Anim.StepVelocity` feeds into movement, so it is gameplay
+  state, not animation), `DashSeconds`, `DashDirection`, the thrust state
+  (`StepThrustMovement`), the current speed multipliers (move speed stat,
+  `PlayerAfflictions.Slow`, `HinderedPace`, `Hobbled`), `talking`, and a
+  `MoveMode` plus `TeleportCounter` for movement the server starts (section 9).
+* `MoveContext` gives read-only access to the world it collides with:
+  terrain (`Terrain.MoveCircle`, `GroundY`, `IsBlockedColumn`) and the static
+  collision the server also has.
+* **No hidden inputs:** no frame time, no globals, no camera, no RNG. Every
+  value comes from `MoveState`, `PlayerCommand` or `MoveContext`.
+* **Players do not collide with each other** anywhere (hub, co-op).
+  Predicting against another player's uncertain position is the classic
+  source of rubber-banding, and this removes it completely.
+* **Players do not collide with debris.** That's already true:
+  `Terrain.MoveCircle` tests terrain columns only, not `PhysicsBodies`. Keep
+  it that way as a hard rule (section 10).
+
+A unit test runs `MoveStep` over recorded command streams and checks the
+result against a stored hash on every platform build (Windows, web, headless).
+That turns "the client and server move differently" into a failing test
+instead of in-game rubber-banding.
+
+---
+
+## 7. Local player: prediction and reconciliation
+
+### 7.1 Client
+
+1. Each tick: build a command, run `MoveStep` **immediately**, and store
+   `(tick, command, MoveState)` in a 256-entry ring buffer (~4 s).
+2. Send the newest commands plus the last **5** (redundancy) in every
+   packet. One lost packet then costs nothing, and even three in a row cost
+   nothing.
+
+### 7.2 Server
+
+* A **jitter buffer** of commands per player. Each server tick consumes
+  exactly one command per player.
+* Late or missing command: **repeat the last command** for up to 6 ticks
+  (with button edges cleared), then use an empty command. The server records
+  which ticks were guessed.
+* Command for a tick already simulated: dropped.
+* **More commands than ticks:** the buffer has a hard cap, and the server
+  never runs two commands for one player in one tick. Speed hacks cannot
+  work.
+* Each snapshot carries, for that player: `LastProcessedTick`, the
+  authoritative `MoveState` at that tick, and the **buffer depth**. The client
+  uses the depth for time dilation, aiming for 1–2 commands of buffer. That's
+  just enough to absorb jitter without adding delay.
+
+### 7.3 Reconciliation
+
+When a snapshot arrives for tick T:
+
+1. Compare the server `MoveState` with the stored prediction for T.
+2. If they're equal within epsilon (position < 1 mm, timers exact): **do
+   nothing.** This should be the case more than 99.9% of the time.
+3. Otherwise: set the state at T to the server's, then **replay** stored
+   commands T+1 … now through `MoveStep`.
+4. The **visual** position does not jump. The difference between the old and
+   new predicted position becomes a render offset that decays over ~150 ms
+   (exponential, as `QuaxelAngle.Damp` does). Above 3 m, or after a teleport,
+   it snaps.
+
+### 7.4 Replays are silent
+
+Replayed ticks run with `tick.IsReplay = true`. The simulation emits events as
+usual, but presentation ignores replay events it has already shown (each
+event has a stable id: tick + source + sequence). No double footstep sounds,
+dust puffs or break effects.
+
+---
+
+## 8. Remote entities: interpolation
+
+Other players, and in co-op enemies and projectiles:
+
+* Rendered **~100 ms in the past** (2 snapshots at 20 Hz, 3 at 30 Hz),
+  interpolating between the two snapshots around render time. The delay
+  adapts to measured jitter, within 50–200 ms.
+* Snapshots late: **extrapolate** from the last velocity for at most 150 ms,
+  then hold position. Never extrapolate through terrain: clamp with
+  `MoveCircle`.
+* **Animation follows interpolated velocity.** `QuaxelBlendSpace2D`
+  (Core/Locomotion.dk) already takes a 2D velocity and picks clips with
+  hysteresis, so remote characters get correct walk, run and strafe with no
+  extra data. Discrete actions (swing, dash, cast) arrive as events with a
+  start tick, and the animator is moved on by the time already passed with
+  `world.SkipAnimation(node, seconds)`, which already exists and doesn't
+  report the skipped clip calls.
+* Entities enter and leave by **interest management** (section 12) with a
+  short fade, never a pop.
+
+---
+
+## 9. Movement the server starts
+
+Teleports (waypoints), knockback, stuns, roots, slows, cutscenes and
+dialogue.
+
+### Scheduled effects: the main anti-rubber-band tool
+
+The client runs **ahead** of the server. When the server decides at tick T
+that a player is slowed, the client has already predicted past T without the
+slow, so a correction is unavoidable. Instead, **the server schedules the
+effect for a future tick**:
+
+```text
+StatusEffect { Kind = Slow, Amount = 30, StartTick = T + Lead, EndTick = ... }
+Lead = the player's current command lead + 2 ticks of margin
+```
+
+The event reaches the client **before** the client simulates `StartTick`.
+Prediction includes it from the start, so there is **no correction at all**.
+The cost is that the effect lands about half a round trip later. Players
+can't notice that for slows, stuns and roots. Use it for **every** status
+effect that affects movement.
+
+### Unavoidable ones
+
+* **Knockback from an enemy hit in co-op:** also scheduled (Lead ticks), and
+  the hit animation and sound play at once on the client, so it still feels
+  immediate.
+* **Teleport:** state changes `TeleportCounter`. Reconciliation sees a
+  changed counter and **snaps** with a short fade or effect, which hides it.
+  This is a deliberate snap, not rubber-banding.
+* **Dialogue (`talking`):** it is part of `MoveState`. It starts from an
+  interact button the client predicts itself, so there's no delay.
+
+---
+
+## 10. Physics bodies and destruction
+
+The engine has two very different kinds of "physics":
+
+1. **Destruction:** `QuaxelTerrain.ApplyBreak(world, QuaxelBreakRequest)`
+   (Core/Physics/Destruction.dk) carves terrain columns, placements and
+   destructible nodes. It changes **what players walk on and through**
+   (`IsBlockedColumn`, `GroundY`), and it is **gameplay**.
+2. **Debris rigid bodies:** clumps spawned by destruction and simulated by
+   `QuaxelTerrain.StepPhysics` (Core/Physics/PhysicsWorld.dk, Solver.dk,
+   Collision.dk), 6-iteration sequential impulse, pooled volumes, chunk-based
+   sleep. Today they collide with terrain, placements and each other, **not
+   with players**, and they don't deal damage. They're **visual**.
+
+Each gets the strategy that fits it.
+
+### 10.1 Destruction: replicate the request, not the voxels
+
+A break is fully described by its `QuaxelBreakRequest` (shape, origin,
+direction, radius, power, flags, impulse, `CarveNoise`, clump settings):
+about **60–80 bytes**. The carve itself is a deterministic function of the
+voxel state and the request. Its "noise" comes from `DestructCellHash(x, y,
+z)`, a positional hash, not a random generator.
+
+**Server:**
+
+1. Applies the break at tick T in its own simulation.
+2. Broadcasts `BreakEvent { Id, Tick, Request, ChunkHashesAfter[] }` on the
+   **reliable ordered** channel to every client whose interest area contains
+   it.
+
+**Client:**
+
+1. Applies the same request to its own terrain at once (or at the predicted
+   tick, see 10.2).
+2. Hashes the affected chunks and compares them with `ChunkHashesAfter`. The
+   chunks already track `ChangeRevision`. The hash covers voxel contents.
+3. **Mismatch** (float differences between CPUs or compilers, a missed
+   event): the client asks for those chunks' **authoritative voxel data**,
+   delta-compressed and gzipped (Core/Data/Gzip.dk already exists), and
+   replaces them. This is the safety net that makes destruction **never
+   permanently desync**, even if determinism fails.
+
+**Determinism work** that makes mismatches rare rather than routine:
+
+* All voxel-index iteration in the carve and flood-fill stays in a fixed
+  order (it already is: it's array and loop based).
+* `PointInBreakRequest` and the shape tests are float. Compute them in a
+  **fixed-point or integer cell space** relative to the chunk, or at least
+  avoid fused multiply-add and fast-math differences between the Windows,
+  web (wasm) and headless builds. A hash-check test (section 17) proves it.
+* The Voronoi clump split in the carve and `jx/jy/jz` jitter already use
+  `DestructCellHash`. Keep **every** random-looking choice in destruction on
+  positional hashes, never on a running generator, so applying events in a
+  different order still gives the same result.
+
+### 10.2 Predicting your own breaks
+
+Hellfeather's dash calls `ApplyWorldBreak` **every tick** of the dash
+(`MakeDash`), and attacks carve with `MakeCleaveArc`. If the client waited
+for the server, a dash through a fence would be blocked for one round trip
+and then slip through: that's rubber-banding.
+
+So **breaks from the local player's own commands are predicted:**
+
+* The client applies them in its simulation at the predicted tick, tagged
+  `PredictedBreakId = (tick, action seq)`.
+* The server makes the same break from the same command and echoes the same
+  id. When the echo arrives the client **does nothing**, because it was
+  already applied. The chunk hash is still checked.
+* **If the server rejects it** (rare: for example the fence had already been
+  broken by someone else, so the voxels differ), the chunk hash differs, and
+  the client resyncs the chunk with authoritative data. The movement
+  reconciliation, which uses the corrected terrain, fixes the position.
+
+**Reconciliation and terrain:** replaying `MoveStep` uses the current
+terrain, not the terrain as it was at each past tick. Rewinding terrain
+would cost too much. The error this causes is limited to the few ticks
+between a remote break's server tick and its arrival, and only when the
+player is touching exactly those voxels. The smoothing in 7.3 hides it.
+This is an accepted, measured exception (section 17 metric
+`TerrainReplayCorrections`).
+
+### 10.3 Debris rigid bodies: simulated locally, never replicated
+
+* Each client spawns debris from the **break events** it applies, using
+  the request's impulse fields, and runs `StepPhysics` locally as it does
+  today. **The server does not simulate debris at all.** That saves the most
+  expensive part of physics on the server. `CarveToDebris = false` is not
+  enough, because it only covers directly carved voxels, and detached
+  islands still become clumps. A new terrain flag, `SpawnDebris = false`,
+  makes `ApplyBreak` remove those islands with no bodies or volumes spawned.
+* Different clients may see a clump land a few centimetres apart. That's
+  fine, by the rule below.
+
+**Hard rule: debris never affects gameplay.** It does not block players or
+enemies, deals no damage and triggers nothing. This already holds for
+players (`MoveCircle` ignores bodies). The plan makes it an explicit engine
+flag, `QuaxelRigidBody.Gameplay = false`, and the simulation asserts it
+never reads a cosmetic body.
+
+Effects of existing physics behaviour per client:
+
+* **Pool eviction** (`EvictOnePhysicsBody`, `MaxPhysicsBodies`, focus
+  `PhysicsFocusPosition`) and **chunk eviction** (`DrainEvictedChunks`) depend
+  on each client's camera, so they differ per client. That's fine for
+  cosmetic debris.
+* A later break that hits debris (`ApplyBreak` also hits "dynamic rigid-body
+  debris") only affects the **cosmetic** copy on each client. The server's
+  break doesn't include debris, so chunk hashes cover terrain and placements
+  only.
+* GPU voxel particles (`MinClumpVoxels` overflow, `QuaxelEffectStyle`) are
+  presentation, as today.
+
+### 10.4 Physics objects that do affect gameplay: client ownership
+
+A rolling boulder trap, a pushable crate, a collapsing bridge that people
+stand on: none exist yet, but the design is ready for them. The goal is to
+keep their simulation **off the server**, without letting clients decide
+outcomes.
+
+**Rule: a client may decide where a thing is, never what it is worth.**
+
+#### Why not average client reports
+
+Averaging what several clients report was considered and rejected:
+
+* One modified client can pull the average wherever it wants. In a party
+  of 2–4 that's 25–50% of the vote.
+* The average of two valid states is often invalid. Body left of a pillar
+  plus body right of the pillar averages to inside the pillar.
+* Reports come from different ticks because each client has different
+  latency.
+* Settling disagreements still needs the server to run physics.
+
+#### Ownership
+
+Every body flagged `Gameplay = true` has a `NetId` and **exactly one owner
+at a time**. The owner is one client, or the server as a fallback.
+
+* **The server assigns the owner:**
+  1. The player who interacts with the body (pushes it, triggers it,
+     stands on it): the owner changes on first contact.
+  2. Otherwise, the nearest player within the body's interest radius.
+  3. Otherwise, nobody: the body is put to sleep (it usually already is).
+  4. **The server owns it** only when needed: the owner disconnects in the
+     middle of an important motion, two players fight over it every few
+     ticks (see hysteresis below), or the owner is under investigation.
+* **Hysteresis:** ownership only moves when the new candidate has had
+  contact for at least 10 ticks, or the old owner has had none for 30.
+  This stops ownership flipping back and forth between two players pushing
+  the same crate.
+* **Handover:** the server sends `OwnerChange { NetId, NewOwner, FromTick,
+  State }`. The new owner starts from the last validated state, and nobody
+  ever simulates "from nothing".
+
+#### What each machine does
+
+| Machine | Does |
+| --- | --- |
+| **Owner client** | Runs `StepPhysics` on the body as part of its predicted simulation, so the body reacts to its own character **with no delay**. Sends the body's state at the snapshot rate while awake, and nothing while asleep. |
+| **Other clients** | Also simulate the body locally (so it moves smoothly between updates), and are pulled toward the owner's state with a soft correction: position error spread over ~200 ms, velocity matched at once. Snap above 2 m. |
+| **Server** | **Relays** the owner's state to the other clients and **validates** it. It does **not** run physics for the body. |
+
+The state message is the same as any physics snapshot: position (quantized
+to mm), orientation (smallest-three, 3×10 bits), linear and angular velocity,
+and the `Sleeping` bit. The engine already tracks sleep with `Sleeping` and
+`ChunkRevisionChecksum`, so resting bodies cost nothing.
+
+#### Server validation (cheap checks, no physics step)
+
+Per update from an owner:
+
+* **Speed:** linear speed ≤ the engine cap (`StepPhysics` already clamps it
+  to 28 m/s) and angular speed ≤ 18 rad/s. The change since the last update
+  must fit `gravity × dt` plus a bounded contact impulse.
+* **Continuity:** the new position must be reachable from the last one at
+  that speed. No teleporting.
+* **World:** the body's centre must not be inside solid terrain
+  (`IsBlockedColumn` and the height map, which the server has).
+* **Wake rules:** a sleeping body may only wake from contact with the
+  owner's character, a break event, or another awake body nearby.
+
+A failed check **rejects that update**. The server sends the last valid
+state as a correction, and records a **strike** against the owner. Several
+strikes move ownership to the server and **flag** the player (section 13
+policy: flag now, act later).
+
+#### Witnesses: catching cheats without voting
+
+Non-owner clients already simulate the body locally. Every ~1 s each sends
+a small hash of the body's position (quantized to 10 cm) at a given tick.
+When an owner's reports keep disagreeing with **all** witnesses, the owner
+is flagged. Witnesses never change the body; they only produce evidence.
+The server can additionally re-simulate a **small random sample** of a
+body's steps (about 1%) on a low-priority thread to check the owner.
+
+#### Outcomes stay on the server
+
+A body can be client-owned, but **what it does** is never trusted:
+
+* **Damage, kills and breaks caused by a body** are decided by the server
+  from the **validated** state: "was the boulder within 1 m of the enemy at
+  that tick, moving at least X m/s?" That's one distance check, not a
+  simulation.
+* Pressure plates, doors and other triggers that a body sets off are
+  checked the same way.
+* Loot, XP and quests never depend on a client-owned value.
+
+#### Limits
+
+* At most **32 awake gameplay bodies** per instance. More than that is a
+  level design problem.
+* Players stand on client-owned bodies (a bridge) only when the same client
+  owns both the body and itself. A body that other players stand on is
+  owned by the server, because predicting your character on someone else's
+  body is a rubber-banding source.
+
+#### What this means for the server
+
+| Kind of physics | Server cost |
+| --- | --- |
+| Debris (10.3) | **None.** Not simulated, not sent. |
+| Gameplay bodies, client-owned | **Relay + a few comparisons** per update. |
+| Gameplay bodies, server fallback | Normal `StepPhysics`, but only for the few bodies in fallback. |
+
+### 10.5 Joining a world that already has damage
+
+A player entering a hub layer or co-op instance late needs the current
+terrain. The server keeps, per chunk, either the **list of break events**
+applied since the seed (when short) or the **current voxel data**,
+delta-encoded against the seed-generated chunk and gzipped. It sends
+whichever is smaller, chunk by chunk, nearest first. Debris is **not** sent:
+the late joiner sees settled rubble from the replayed events, or none,
+which is fine because it's cosmetic.
+
+---
+
+## 11. Enemies and combat (co-op instances)
+
+* **Enemies run on the server only.** AI, pathing and attacks (today in
+  Hellfeather/Source/Enemies and the enemy loop in HellfeatherGame) move
+  into the Simulation, and clients interpolate them (section 8).
+* **Enemies are the main server cost, so they're budgeted:**
+  - AI **decisions** (target choice, which attack, new path) run at
+    10–20 Hz, staggered across enemies. **Movement and attacks** still step
+    at 60 Hz, so nothing looks slower.
+  - Enemies with no player within their wake radius are **fully asleep**:
+    no AI, no movement, no snapshots.
+  - Paths are cached per area and shared between enemies with the same
+    goal.
+* **Local attacks feel instant:** pressing attack starts the swing
+  animation, sound and the local break (10.2) at once. The **hit** (damage,
+  death) is decided by the server.
+* **Lag compensation:** the server keeps ~1 s of enemy position history. It
+  checks the player's attack against enemies **as that player saw them**
+  (their render time = their tick − interpolation delay). Limit: rewind at
+  most 200 ms, so players with high ping can't hit things far in the past.
+* **Hit confirmation:** the client may show a predicted hit flash and number
+  (style decision: show it greyed until confirmed, or only on confirm).
+  Deaths and loot only appear when the server confirms.
+* **Animation-driven gameplay** (`AnimationCall`, frame checks in
+  `StepWeaponBreak`): runs in the server's simulation. The headless build
+  loads the voxel clips (without GPU upload) so frames and calls match.
+* **Enemy attacks on players:** server-decided, and the damage and knockback
+  use **scheduled effects** (section 9), so they don't snap the player.
+* **Projectiles:** the owner's client predicts its own arrow (spawned at
+  once, simulated with the same code). The server spawns the authoritative
+  one, and the predicted one blends into it when it arrives, matched by
+  `(owner, tick, action seq)`. Enemy projectiles are simulated on clients
+  from a spawn event (origin, direction, speed, start tick), forwarded to the
+  current time, with no per-tick snapshots.
+
+---
+
+## 12. Hub specifics
+
+* **Layers:** one headless process per hub layer, 50–100 players. Friends
+  and party members are put in the same layer, and players can join a
+  friend's layer.
+* **Interest management:** each client only receives entities within a
+  radius (for example 60 m). Updates are prioritized: nearby players every
+  snapshot, distant ones every 2nd–4th, chosen by a per-entity priority
+  accumulator so nobody starves.
+* **No combat, no enemies.** The hub server is cheap: movement, emotes, chat
+  and interaction. Vendors, stash, trade and crafting are ledger calls.
+* **Group circles:** a trigger volume in the hub. Standing in one joins the
+  party lobby in the party service. The circle shows `2/4 · Act 2 – <quest>`
+  and each member's quest status ("Counts" / "Help only"). The leader starts
+  it, the party service asks for an instance server, and everyone is
+  teleported (section 9) and handed a connect token for the instance.
+* **Offline characters** load the same hub scene with no other players and
+  `LocalAuthority`.
+
+---
+
+## 13. Online solo play and the ledger
+
+### Authority interface
+
+Everything the server owns sits behind one interface. The client and
+simulation call it the same way in every mode:
+
+```text
+Authority
+  EnterArea(areaId)               -> AreaSeed, InstanceId
+  ReportKill(instanceId, monsterId, tick)
+  RollLoot(...)                   (server-side only in online mode)
+  Pickup / Equip / Sell / Stash / Craft / Trade
+  AwardXp(...)
+  QuestStepCompleted(questId, step)
+```
+
+* `LocalAuthority`: offline characters. Same code, in-process, writes
+  Hellfeather/Source/Game/Saves.dk saves.
+* `RemoteAuthority`: online characters. The ledger service runs the same Duck
+  rules code.
+
+### Rewards are reported as facts (**done** in Hellfeather, 2026-12-09)
+
+The game never says what it earned. It reports what happened, and the
+authority decides the grant with the rules both sides run
+(Hellfeather/Source/Game/Grants.dk):
+
+* A fact (`HellfeatherGrantFact`): a reply chosen, a quest moment
+  (`HellfeatherQuestEvent`: a quest fight won, the archive saved or burnt, a
+  frame cut), an enemy slain or freed (by kind; experience from the enemy
+  table).
+* The rules (`HellfeatherGrantRules.Decide`): every amount of experience,
+  gold, items given and rewards offered. Quest code calls `EarnReply` or
+  `EarnEvent` where it used to add them itself; a kill calls `EarnEnemy`, and
+  the grant says whether loot drops.
+* `HellfeatherLocalAuthority.Submit` records the fact (`ReportKill` or
+  `QuestStepCompleted`) and returns the grant, which `ApplyGrant` applies in
+  a fixed order: gold, items, offer, experience, loot. A `RemoteAuthority`
+  will send the fact and apply the grant the ledger returns.
+
+Trades are facts too (2026-12-10): shop and hoard buys and sells, a hoard
+reroll, ground pickups (gold, feathers, items), buying a home, the gold a
+thief's strike takes and carving a blank rune. The fact names the item and
+its mods; the rules price it from `HellfeatherShop` (a shop asks four times
+what it pays), so the game no longer changes gold or feathers anywhere
+outside `ApplyPurse`. These go through `Settle`, which needs no world, and
+`LocalAuthority` counts them in `TradesReported`: online each becomes a
+ledger transaction. A grant can now also spend items (the blank rune, Edda's
+twelve feathers) and pay or take feathers.
+
+The authority makes the rolls (2026-12-10). `HellfeatherLocalAuthority`
+owns a random stream (`SeedRolls`, from the run seed when pinned, and
+reseeded by a movie script's `reseed`), and the rules take it
+(`DecideWith(fact, rolls)`): what a thief's strike takes, which rune a blank
+one carves into, and a hoard find's rarity and mods, which come back in the
+grant (`ItemMods`). Facts carry no rolls. Every merchant's shelves are
+stocked from seeds the authority issues (`IssueStockSeed`, at the start and
+on each level-up's restock), and a hoard reroll's grant carries the seed for
+the new finds, so the server can rebuild any shelf from its own seeds.
+
+Still decided on the client: which bag slot or shelf an item lands on. That
+needs the authority to hold the bag and stash, with every item move (drag,
+equip, belt, quiver, stash, drop) reported as a fact: the item-moves ledger,
+the next step.
+
+Loot is rolled from the authority's stream (**done**, 2026-12-10). A slain
+enemy's drops are a rule on the shared enemy table
+(Hellfeather/Source/Enemies/LootRules.dk): `EnemyTable.RollKillLoot(request,
+rolls)` gives its gear and mods, quest items, coins, potions and arrows, and
+`RollKillFeathers` its black feathers. The request holds what the drops
+depend on: the kind, the area level and table, a movie script's promised
+drop, and the quest items she already has. Offline the game borrows the
+authority's stream (`LendRolls`, then `KeepRolls`), because the table lives
+with the game; online the server runs the same rule with its own stream and
+sends the drops. The game only lays them around the corpse. Where a
+Featherfall feather settles is the authority's roll too.
+`Spawner.LootRandom` now only turns wandering enemies.
+
+Costs are facts too (2026-12-10): a skill or potion that uses an item
+(`UseAction`: a potion, or a skill's black feathers), each arrow a shot takes
+(`Shoot`) and each raven portal opened (`UsePortal`). The grant says what is
+used up (`Uses`/`UseCount`, `Arrow`, `Portals`) and `ApplyPurse` takes it;
+nothing else in the game uses up an item. Mana and cooldowns stay in the
+simulation. Only actions that use an item are reported, not every swing.
+
+Identifying is the authority's (2026-12-10). An unidentified find reaches
+the game with only its rarity and a ticket (`HellfeatherItemMods.Sealed`);
+the authority keeps its mods in a vault (`Seal`). Holding the right button
+over it reports an `Identify` fact with the ticket, and the grant brings the
+mods (`Unseal`, once); if the authority will not reveal them it stays
+unidentified. A client therefore cannot read a rare's mods before it is
+identified. Offline the vault is saved with the character (`authority` in
+the save); finds from older saves carry their mods and identify as before.
+The vault keeps a sold or destroyed find's mods until it is identified,
+which it then never is: online the ledger drops them with the item.
+
+Cheats and shortcuts work only offline (2026-12-10). `PlaysOnline()` is true
+when the game is a client (connected or connecting) or its authority is
+online. Then the console refuses `give` and `testmode` and switches test
+mode off; the command-line shortcuts `--hoard`, `--elements`,
+`--featherfall` and `--start` are dropped as the game starts; movie scripts
+are refused by the game's hooks, and their god mode is ignored.
+
+### Item transactions: no duplication possible
+
+Every change to items, gold or stash is a **database transaction** in the
+ledger, recorded in an append-only **journal** that the server can unwind.
+Duplication is prevented by the data model, not by catching dupers after
+the fact.
+
+#### Data model
+
+```text
+Item         ItemId (128-bit, ledger-issued, never reused)
+             Template, Rolls (affixes, quality), CreatedBy (TxId)
+             Owner (CharacterId | Account stash | Escrow TxId | Ground InstanceId)
+             Location (bag slot, stash tab/slot, equip slot)
+             Version (incremented by every change)
+             Status (Live | Consumed | Destroyed | Quarantined)
+
+Balance      (CharacterId or Account, Currency) → Amount, Version
+
+Tx           TxId, Kind, Actor, RequestId, Created, State (Pending | Committed | Reverted)
+             Entries: [ItemMoved(ItemId, from, to, version) |
+                       ItemCreated(ItemId, source) |
+                       ItemDestroyed(ItemId, reason) |
+                       BalanceChanged(owner, currency, delta)]
+             RevertedBy (TxId) / Reverts (TxId)
+```
+
+#### Invariants (enforced by the database, not by game code)
+
+1. **An item exists exactly once.** `ItemId` is the primary key, and an item
+   has **one owner and one location**. Duplicating an item would mean two
+   rows with the same key, which the database refuses.
+2. **Items are only created by the ledger**, inside a transaction with a
+   recorded source (`ItemCreated`: loot roll, crafting, vendor, quest
+   reward). Clients and game servers can never create one.
+3. **Every move checks the version:** `UPDATE Item SET Owner = B, Version =
+   v + 1 WHERE ItemId = X AND Owner = A AND Version = v`. If anything moved
+   the item in between, zero rows change and the **whole transaction
+   aborts**. Two simultaneous requests for one item can't both succeed.
+4. **Balances never go below zero** (a database check constraint), and
+   changes use the same version check.
+5. **All entries of one transaction commit together or not at all.**
+   There's never "removed from A but not yet added to B" (the classic
+   crash-dupe) and never "added to B and still on A".
+6. **The journal is append-only.** Rows are never edited or deleted.
+   Current item and balance rows are a cache of the journal, and can always
+   be rebuilt from it and checked against it.
+
+#### Exactly once: idempotent requests
+
+Network retries are the most common dupe source. Every request carries a
+client-generated **`RequestId`**, unique per character. The ledger stores it
+with the transaction:
+
+* The same `RequestId` arriving again returns the **original result**
+  without running the transaction again.
+* A client that timed out simply resends. It can never "sell twice" or
+  "pick up twice".
+
+#### One writer per character
+
+All requests for one character are processed **in order by one ledger
+worker** (requests are partitioned by `CharacterId`). Version checks
+(invariant 3) are still the real guarantee. Serializing per character
+just means conflicts are rare and the errors a player sees make sense.
+
+#### Trades: escrow in two steps
+
+A trade between characters A and B:
+
+1. **Lock (Tx 1):** each offered item and amount moves from its owner into
+   `Escrow(TradeId)`, with version checks. From now on neither player can
+   use, sell, drop or stash them, because they no longer own them.
+2. Both players see the final offer. Either one changing anything
+   **cancels and restarts** the trade (back to step 1 with new versions).
+3. **Both confirm, then commit (Tx 2):** escrow items go to their new
+   owners, in one transaction.
+4. **Cancel, timeout (60 s) or disconnect:** a transaction returns the
+   escrow to the original owners.
+
+Escrow is never left behind: a background job returns any escrow older
+than the timeout. A crash at any point leaves each item in exactly one
+place: the original owner, escrow, or the new owner.
+
+#### Items on the ground
+
+A drop in an instance is a ledger item with `Owner = Ground(InstanceId)`,
+and the loot roll itself is the transaction that created it (section
+"Solo flow" below). Pickup is a move from `Ground` to the character. When
+the instance closes, unclaimed ground items are **destroyed** in a
+transaction, so they can't be picked up later from a stale instance.
+Dropping an item for a party member is two moves: character → ground →
+other character.
+
+#### Game servers and clients
+
+* Hub and instance servers, and solo clients, **request** transactions;
+  they never write item state. Their copies of inventories are a view that
+  the ledger can correct at any time.
+* The client shows a requested move at once (predicted, as everything
+  else), marks it pending, and confirms or rolls it back when the ledger
+  answers. A rejected move puts the item back with a short message.
+* **Offline characters never touch the ledger.** Their items are in local
+  saves and can never become online items (section 1).
+
+#### Unwinding: reverting transactions
+
+A committed transaction is never edited. It is undone by a new
+**compensating transaction** that applies the opposite entries and links
+both ways (`Reverts` / `RevertedBy`).
+
+* **Revert one transaction:** move each item back, undo each balance
+  change, and destroy created items. Each step uses the normal version
+  checks.
+* **Unwind a cheater (cascade):** start from the bad transactions (for
+  example loot from a session found to be faked) and follow the journal
+  **forward**: every later transaction that used one of those items or that
+  currency is found from its entries.
+  - **Items** are taken back from whoever holds them now, wherever they
+    traded to, and destroyed or quarantined.
+  - **Innocent buyers** are not punished: what they paid for a tainted
+    item is returned to them from the cheater's side, or by a GM-issued
+    compensation transaction if the cheater's side is empty.
+  - **Gold (fungible)** can't be followed coin by coin. The cascade
+    reverts the tainted amount from the cheater, and from trade partners
+    up to what each received from the cheater. A balance that would go
+    below zero becomes a recorded **debt** that is settled first from
+    future income.
+* **Dry run first:** an unwind runs as a preview that lists every affected
+  character, item and amount. A GM approves it, and it commits as one
+  batch.
+* **Quarantine instead of destroy** when unsure: the item stays visible but
+  unusable and untradeable until the investigation ends.
+
+#### Audits that find bugs before players do
+
+Scheduled jobs check the invariants against the journal:
+
+* Rebuild item owners and balances from the journal, and compare them with
+  the current rows. Any difference is a ledger bug, and an alert.
+* Currency created (loot, vendors, quests) minus currency destroyed
+  (vendors, repairs, crafting) must equal the total of all balances.
+* No item has been in escrow past the timeout, or on the ground of a
+  closed instance.
+* Items whose `CreatedBy` source doesn't match their template (for example
+  an act 4 unique from an act 1 drop) are flagged.
+
+### Solo flow
+
+1. `EnterArea` → the ledger returns the area seed and instance id. The ledger
+   now knows every monster the area contains.
+   The request names only the area. The ledger's own area rules
+   (`DefineArea`: monster count, quickest believable clear, unlock quest)
+   decide the rest, and it refuses an area that doesn't exist or that the
+   character hasn't unlocked. A character holds one open instance at a time:
+   entering another closes the last, and its unclaimed ground loot is
+   destroyed, so instances can't be stockpiled.
+2. **Online characters: the server runs the area** (2026-12-10), solo exactly
+   like co-op, as a `QuaxelCoopInstanceServer` with one member
+   (`Open` → `EnterArea`). The client sends commands and listens; it reports
+   no kills, and its own grants for kills, freed enemies, replies and quest
+   moments are switched off (`HellfeatherGrantRules.ServerWitnesses`).
+3. When the server's hit validation kills an enemy, it calls `RecordKill`
+   (formerly `ReportKill`): the ledger checks the monster exists and isn't
+   already dead, **rolls the loot itself** onto the instance's ground, and
+   flags implausibly fast clears. It also calls `OnKill` for quests.
+4. **Disconnects:** past the 5-minute window the instance is **voided**: no
+   XP or loot.
+
+**Offline characters are unchanged:** they never touch the ledger; the game
+runs the area and `HellfeatherLocalAuthority` decides as before.
+
+### Plausibility checks (flags, not blocks)
+
+Minimum clear time per area from path length and max move speed; damage
+needed against the equipped gear (which the ledger issued); deaths vs. area
+level; XP/hour and drops/hour against population percentiles. All checks use
+**item provenance**: every item has a ledger id, drop source (instance,
+area, act, party members) and owner history, so a carried low-level friend
+with act 4 gear is explained by the record, not flagged.
+
+### Replay audits (later)
+
+Solo clients upload their `.qrec` v2 command log per area. Flagged sessions,
+plus a 1–5% random sample, are replayed on headless batch workers to confirm
+the kills. This needs bit-exact determinism in the simulation, which section
+17's hash tests are already building towards.
+
+### Quest credit (from section 1)
+
+Quests run entirely on the server (2026-12-10, `Ledger/LedgerQuests.dk`).
+The ledger holds the quest rules and, per character and quest, the record of
+which steps are done (`QuaxelQuestProgress.StepsDone`, a bit per step, with
+kill counts toward steps not done yet).
+
+**Rules.** A quest (`DefineQuest`, optionally opened by another) is a set of
+steps (`AddQuestStep`). A step is one of: a talk with a person or thing,
+choosing one of the replies it accepts (`StepChoice`); kills of a kind,
+optionally at a place, a number of times (`StepPlace`, `SetStepCount`);
+entering an area; or an event the server's simulation raised, such as a quest
+fight won. A step can need other steps of its quest first (`StepNeeds`), one
+of several (`StepNeedsAny`), a step or the whole of another quest
+(`StepAfter`), and can shut out alternatives (`StepsExclude`). A quest
+completes when its last step is done, or the steps named with
+`QuestCompletesWith`.
+
+**Only witnessed, valid steps.** Progress comes only from events the server
+witnessed: `OnTalk` (the instance checked the member is in reach of that
+person, `RequestTalk`), `OnKill` (its own hit validation killed the enemy, told
+for each member present), `OnEnter` and `OnEvent`. The ledger moves a step only
+if it is valid for that character at that moment: the quest open and not
+completed, the step not done, what it needs done, nothing shutting it out,
+and the event, subject, reply and place it waits for. Validity is decided for
+all quests before anything moves, so one event never finishes a step and also
+counts for what that step opens. No message names a quest, a step or
+completion; the server authority refuses `QuestStepCompleted`. Every change is
+queued as a `QuaxelQuestUpdate` (`PopQuestUpdate`) for the server to send to
+that character's client, which only listens. Solo online areas run on the
+server too, so their kills count the same way.
+
+**Hellfeather's quests** are written as these rules in
+`Hellfeather/Net/Server/HellfeatherQuestBook.dk`: all twelve, each game stage a
+step (quest id = log index + 1). The server's game records what it witnesses
+(`HellfeatherQuestSignal`: replies at a person or thing, kills by kind and
+zone, plus "feathered" kills, arrivals, quest fights won), and
+`HellfeatherQuestBook.Feed` hands each to the ledger. Offline nothing records
+them. The test `TheStoryWalkedThroughIsValidUnderTheQuestBook` plays the whole
+story with the game's own quest code (the quest-graph walk), feeds what it
+witnessed to the ledger, and checks all twelve quests complete there from
+valid steps only; `TheQuestBookRefusesStepsOutOfOrder` checks skipping is
+refused.
+
+**Connected in the server program** (2026-12-10). `HellfeatherServer` keeps a
+ledger with the quest book (`HellfeatherQuestService`, `Net/Server`). Each
+peer's character is the one its signed connect token names
+(`QuaxelServerPeer.CharacterId`; without a token, one made from the client
+id). Two reliable messages carry quests (`Net/Shared/Quests.dk`):
+
+- `QuestTalk` (client → server): a reply chosen talking with someone, sent
+  by the online client for every reply (`QuestTalksToSend`). The server
+  accepts it only if someone or something with that subject stands shown in
+  its level within reach of where **the server** has that player, then hands
+  it to the ledger, which decides whether it is a valid step.
+- `QuestUpdate` (server → client): each step the ledger moved, sent to that
+  character's client, which keeps the ledger's record (`LedgerSteps`,
+  `LedgerDone`) and shows a banner when a quest completes.
+
+The live 3-process test (`Hellfeather/Tests/multiplayer_udp.py`) sends one
+talk over encrypted UDP and checks the server received and checked it.
+
+**Server-run areas** (2026-12-10). `HellfeatherServer` keeps its own copy
+of the game for each online player (`HellfeatherAreaRuns`, `Net/Server`) and
+steps it from that player's commands (`StepPuppet`,
+`Source/Game/ServerPuppet.dk`):
+
+- Movement stays with the server's shared move step: each step puts her
+  where it has her, the command steers her and its aim is her mouse. A new
+  action seq starts the action its buttons ask for.
+- The copy runs her area's enemies, combat and story; cutscenes and menus
+  never hold it. Everything it witnesses (kills, quest fights won, levels
+  entered) goes to the ledger through the quest book. Talks are checked in
+  her own copy, against where the server has her.
+- Copies can't live in a growing array or on the heap and still be passed to
+  the game by reference, so there are four named slots (`Capacity`). A copy
+  is a whole game, so that is also about what one process should hold.
+- Preparing a copy takes seconds (about 4 s in a debug build), so all slots
+  are prepared and their ground streamed in before the server listens
+  (`Warm`); a player only claims a ready slot. A slot a player left is
+  prepared again only while nobody is connected (`Refill`), so no one's
+  ticks stall. A newcomer without a ready slot plays in the shared level,
+  where talks are still checked but nothing else reaches the ledger.
+
+**Character records: the ledger as cloud save** (2026-12-10). An online
+character's save lives in the ledger, not on the player's machine
+(`Net/Server/Ledger/LedgerRecords.dk`):
+
+- A record is the game's own save of her (packed JSON, about 1 KB: quests,
+  bag, equipment, runes, level, passives, gold) plus the ledger's quest
+  progress for her. Only server code writes one (`WriteRecord`); no client
+  message reaches it. Each write names the version it replaces, so a stale
+  copy can't overwrite a newer one, and one character can't play in two
+  areas at once.
+- On disk (`--records`, default `Records`) each record is two snapshots,
+  `<id>.a.rec` and `<id>.b.rec`; a write replaces the older, so a crash
+  mid-write keeps the last good one. A restarted server reads them back.
+- When she claims her area, her record is loaded into it (`LoadRecord`):
+  data only, nothing is rebuilt. Without a record the server makes one from
+  a fresh level-1 character: character creation happens on the server.
+- Her record goes to her client as a fragmented transfer
+  (`HellfeatherSaves.RecordTransferId`), and the client plays from it. An
+  online game never writes a local save slot.
+- The server writes her record back when she leaves, every two minutes, and
+  when it stops. What she earns in her area (XP, gold, quest rewards) is in
+  it.
+
+**Item moves** (2026-12-10). Everything she does to her own items is an
+item action (`Hellfeather/Source/Game/ItemActions.dk`): bag lifts and drops,
+worn slots, belt and quiver pockets, putting the held item away, her chest
+(lift, place, store, to bag, Shift-store), the rune board (place, lift, open
+a socket), and what an action uses up (potions and feather skills, arrows,
+portals).
+
+- Offline nothing changes. Online her client does the action at once and
+  logs it, numbered; the log goes to the server as `ItemAction` messages.
+- The server's copy of her does each action again through the same code
+  (`DoItemAction`), so the server decides what happened: out-of-range
+  cells, slots and pockets do nothing, and her chest works only where the
+  server has her standing at it.
+- After her actions the server sends her items as it has them: her record,
+  in a transfer whose id carries the number of the last action it did. Her
+  client takes the items from it (`LoadItems`: bag, worn, belt, quiver,
+  gold, portals, chest, vault, runes) only when no action of hers is still
+  on its way, so a refused move snaps back and nothing flickers. The first
+  record, as she joins, is loaded whole.
+
+Not yet:
+- **Items from outside her own** don't go through the server yet: shop
+  buys, sells and rerolls, ground pickups and drops, quest rewards, rune
+  carving and identifying still change only her client, and the next
+  correction takes them back. Each needs the server to send what it has
+  first: shop stock (her client stocks from its own seeds), the ground
+  (loot from the server's enemies lands only in its copy) and reward
+  offers.
+- **Her quest stage and level** on her client still come from her own
+  game after she joins: corrections carry her items only. The server's copy
+  doesn't play her talks through the story, so the game's quest stage in
+  her record doesn't move online; the ledger's quest progress does.
+- **What she sees.** The copy's enemies aren't sent to the client, which
+  still runs its own; the two can disagree about what was hit.
+- **Level travel.** The client doesn't ask the server to travel, so the copy
+  stays in the overworld and level arrivals don't happen online yet.
+- **Rewards.** Kills in a copy reach the quest ledger, but loot, XP and gold
+  aren't recorded or sent to the client yet.
+- The online client still runs its own quest code for dialogue and the log;
+  the ledger's record should drive both.
+
+---
+
+## 14. World identity: NetIds
+
+`QuaxelWorld` node ids are local: they start at 1, are never reused, and each
+machine creates different extra nodes (effects, debris, UI previews). **Never
+send node ids over the network.**
+
+* Replicated entities get a server-issued `NetId` (32-bit). Each client keeps
+  a `NetId → local node` map.
+* Spawn messages carry an **archetype id** plus initial state. The client
+  builds the node tree (visual rig, sockets, upper body on the `waist` socket,
+  as `PlayerController` does) itself.
+* Despawn is reliable and has a reason (died, left interest, logged out), so
+  presentation can play the right thing.
+* Level travel: `ClearDebris` / `ClearPhysicsBodies` and the CoW volume reset
+  on level travel already exist and run as today on both sides. The NetId map
+  is cleared at the same point.
+
+---
+
+## 15. Randomness
+
+Three separate streams, never mixed:
+
+| Stream | Seeded by | Used for | Where |
+| --- | --- | --- | --- |
+| **Ledger** | Ledger only | Loot, item rolls | Ledger service |
+| **Simulation** | Area seed + tick + entity | Enemy AI choices, crits, gameplay | Server (co-op), client (solo, offline) |
+| **Presentation** | Anything local | Sound picks (`SoundRandom`), effect jitter, debris particles | Each client |
+
+Destruction and terrain generation use **positional hashes**
+(`DestructCellHash`, the layout seed in Core/Terrain/Layout.dk), so they need
+no stream. Simulation randomness that is predicted on the client (for
+example a crit on your own predicted hit) is derived from
+`(tick, entity, action seq)` with a hash, so the server rolls the same value.
+
+---
+
+## 16. Transport and protocol
+
+### Platform API
+
+There is no networking in the engine yet. Add `Source/Platform/Api/Net.dk`,
+using the same build-time binding as everything else (Docs/Platform.md):
+
+```text
+QuaxelNet
+  bool Open(QuaxelNetAddress local)
+  int  Send(QuaxelNetAddress to, byte* data, int length)
+  int  Receive(QuaxelNetAddress& from, byte* data, int capacity)   // non-blocking
+  Close()
+```
+
+| Backend | Implementation |
+| --- | --- |
+| Windows | Winsock UDP (linked like User32/Kernel32 are today) |
+| Headless (server) | **Linux** (done, section 20): Duck's `Net` on POSIX sockets, `poll` + `recvmmsg`. The same headless build also runs on Windows. |
+| Web | **WebTransport** datagrams + one stream, through `browser.js`. Browsers cannot open UDP. Servers listen for both. |
+
+Receiving runs on a **network thread** that timestamps packets on arrival and
+queues them, so a slow render frame doesn't delay acknowledgements or skew
+round-trip measurement (Platform/Native already has a thread pattern for
+audio).
+
+### Protocol layers
+
+1. **Connection:** connect tokens from the login service (netcode.io-style:
+   signed, short-lived, include the server address and client id). There are
+   no passwords on game servers.
+2. **Encryption:** every packet is authenticated and encrypted
+   (X25519 key exchange, ChaCha20-Poly1305). Do this from day one.
+3. **Channels:** *unreliable sequenced* (commands, snapshots), *reliable
+   ordered* (break events, spawns and despawns, status effects, chat, ledger
+   results), *reliable unordered* (large chunk data, split into fragments).
+4. **Acks:** each packet has a sequence number plus a 32-bit ack bitfield,
+   giving round-trip time and loss measurement for free. Reliable messages
+   are resent until acked.
+
+### Snapshot encoding
+
+* Positions quantized relative to the area origin (1 mm units in a known
+  range), yaw 16-bit, orientations smallest-three, velocities 16-bit.
+* **Delta against the last snapshot the client acknowledged**, per entity,
+  with a bitmask of changed fields. A standing player costs almost nothing.
+* Budget: about **8–16 KB/s downstream** per hub player, and **2–4 KB/s
+  upstream**.
+
+---
+
+## 17. Testing, tools and metrics
+
+All of these exist **before** real networking is exposed to players.
+
+* **Loopback mode:** client and server in one process, connected through a
+  **network simulator** with configurable latency, jitter, loss, duplication
+  and reordering. Tests run it headless, like Tests/HeadlessEngine.dk and
+  MockClock tests do today.
+* **Movement hash test:** `MoveStep` over recorded command streams on every
+  backend, compared against a stored hash (section 6).
+* **Destruction hash test:** apply a recorded list of break requests on
+  every backend and compare chunk hashes (section 10.1).
+* **Desync debugger:** in debug builds the server includes a full
+  `MoveState` hash per tick. When a correction happens, both sides dump the
+  `MoveState` and command around it to a file, which shows the exact field
+  that differs.
+* **Bots:** headless clients replaying `.qrec` v2 logs or simple wander AI,
+  for load-testing a hub layer to 100 players.
+* **Metrics** (shown in a debug overlay, recorded through the existing
+  `QuaxelPerfRecorder` / Tools/PerfInspector traces):
+  - corrections per minute, and the largest correction distance
+  - `TerrainReplayCorrections` (section 10.2)
+  - ownership changes per minute, rejected owner updates, witness
+    disagreements (section 10.4)
+  - command buffer depth on the server, client lead in ticks, time dilation
+  - interpolation delay, extrapolation time used
+  - round-trip time, loss, bandwidth up and down
+  - server tick time (must stay well under 16.7 ms)
+
+**Target, measured with the simulator at 150 ms RTT, 20 ms jitter, 2% loss:**
+less than **1 visible correction per 10 minutes** of normal play for the
+local player, and no extrapolation snaps for remote players.
+
+---
+
+## 18. Integration checklist
+
+| Existing system | File(s) | Change |
+| --- | --- | --- |
+| Fixed stepper | Core/FixedStep.dk | Net mode: catch up, resync, time dilation, render `Alpha` |
+| Engine loop | Engine/Engine.dk | `NetStep` hook with tick context; skip `AdvanceEffects` and audio on servers; network pump each frame |
+| Game instance | Core/World.dk (`QuaxelGameInstance`) | New hooks: `NetStep`, `IsReplay`; `FixedStep` stays for single-player |
+| Input | Core/Input.dk | Unchanged device layer; new `PlayerCommand` and CommandBuilder |
+| Input recording | Engine/InputLog.dk | `.qrec` v2 with commands; used for desyncs, bots, audits |
+| Shot director | Engine/ShotDirector.dk | Unchanged; its injected keys go through the CommandBuilder |
+| World / nodes | Core/World.dk | `NetId → node` map; node ids never sent |
+| Animation | Core/Animation.dk | Simulation-side; the headless server loads clips |
+| Locomotion | Core/Locomotion.dk | Remote players feed the blend space from interpolated velocity |
+| Terrain | Core/Terrain/Terrain.dk | Chunk content hash; chunk delta export and import; server interest residency |
+| Destruction | Core/Physics/Destruction.dk | Replicated `BreakEvent`; server flag to skip debris spawning; fixed-point shape tests |
+| Rigid bodies | Core/Physics/RigidBody.dk, PhysicsWorld.dk, Solver.dk | `Gameplay` flag; cosmetic bodies stay local; gameplay bodies get `NetId`, owner, soft correction for non-owners, and server validation (section 10.4) |
+| Effects, audio, music | Core/Effects.dk, Core/Audio.dk | Presentation only, driven by sim events; dedupe replays |
+| UI | Core/Ui | Net overlay, connection state, layer/party UI |
+| Data | Core/Data/Gzip.dk, Json.dk | Chunk deltas (gzip); configs |
+| Platform | Platform/Api + backends | New `QuaxelNet`; Winsock, WebTransport; Linux headless (done) |
+| Hellfeather game | HellfeatherGame.dk, Movement.dk, Breakables.dk, Enemies, Saves.dk | Split into Simulation / Presentation / CommandBuilder; `MoveStep`; Authority interface; LocalAuthority over saves |
+
+**Statics audit:** a server may later host several worlds per process. Any
+`#` (static) state that belongs to a world or game must move into instances
+first. For example, `QuaxelEngine` keeps render state in statics, which is
+fine (servers don't render). Constant tables such as `HellfeatherRunes` are
+fine too. Anything that holds per-player or per-world state in a static is
+not.
+
+---
+
+## 19. Build phases
+
+Each phase ends with something testable. No phase needs a later one.
+
+1. **Simulation split (offline still works).** Hellfeather Simulation /
+   Presentation / CommandBuilder, `PlayerCommand`, `MoveStep`, sim events,
+   `LocalAuthority`. *Done when* single-player plays exactly as today, and
+   the `.qrec` v2 replay of a session reproduces the same final state hash.
+2. **Ticks and loopback.** Net clock mode, tick context, a loopback
+   transport with the network simulator, client and server in one process.
+   *Done when* movement in loopback at 150 ms / 2% loss shows no corrections.
+3. **Reconciliation and interpolation.** Prediction buffer, replay with
+   silent events, visual smoothing, remote interpolation, the desync
+   debugger. *Done when* the correction target in section 17 is met in
+   loopback with two players.
+4. **Destruction replication.** `BreakEvent`, predicted own breaks, chunk
+   hashes and resync, cosmetic debris per client, the destruction hash test.
+   *Done when* two loopback clients dash through the same fences with no
+   permanent terrain difference.
+5. **Real transport.** `QuaxelNet` Winsock, connection, encryption, channels,
+   acks, snapshot delta encoding, network thread. Dedicated headless server
+   **built for Linux** (section 20: Linux target, `Standard/Net` fixes,
+   crypto). *Done when* two Windows clients play the hub over the internet
+   on a Linux server.
+6. **Hub.** Layers, interest management, emotes and chat, group circles,
+   party service, bots load test to 100.
+7. **Ledger and online solo.** Ledger service with the item transaction
+   model (journal, version checks, idempotent requests, escrow trades,
+   compensating reverts, invariant audits), `RemoteAuthority`, kill events,
+   server loot, provenance, plausibility flags. *Done when* a stress test
+   with retries, duplicate requests, killed connections, simultaneous trades
+   of the same item and a ledger crash mid-trade ends with the invariant
+   audits clean, and a cascade unwind of a test "cheater" previews and
+   commits correctly.
+8. **Co-op instances.** Server enemies, lag compensation, scheduled
+   effects for enemy hits, predicted projectiles, quest credit per member.
+9. **Web.** WebTransport backend.
+10. **Later.** Gameplay physics bodies with client ownership, validation and
+    witnesses (10.4); replay audits (13); multiple worlds per server
+    process. *Done when* (for 10.4) two loopback clients push the same crate,
+    ownership moves without visible snaps, and a test client that sends
+    impossible states is rejected and flagged.
+
+---
+
+## 20. Duck and toolchain requirements
+
+What the plan needs from Duck (language, runtime, `Standard/`) and the
+toolchain, checked against the Duck repository on 2026-12-08.
+
+### Already there
+
+| Need | Where |
+| --- | --- |
+| UDP and TCP sockets | `Standard/Net/Net.dk` + `Windows.cpp` (`Net.BindUdp`, `UdpSocket`, `UdpEndpoint` with IPv6) |
+| Web client transport | `Standard/Net/WebTransport.dk` (`Net.ConnectWebTransport`, streams **and datagrams**) |
+| Threads and locks | Worker tasks (`P{ }`, `Stop`/`Join`, `P.Stopping`), `${ }` ordered blocks |
+| 128-bit ids | `u16` / `i16` (byte-width integers) for `ItemId` |
+| Compression, JSON | Quaxel `Core/Data/Gzip.dk`, `Core/Data/Json.dk` |
+| No float contraction | Codegen emits plain `fmul`/`fadd` with no fast-math flags, so LLVM doesn't fuse them into FMA. That's good for determinism; keep it that way. |
+
+### Required: Linux server target (the server runs on Linux)
+
+**Done (2026-12-09).** What landed, and where it differs from the list below:
+
+* duckc `--target linux`, and `duck build --target linux|linux-arm64` with
+  `--sysroot` (or `toolchain.linux_sysroot`, or `DUCK_LINUX_SYSROOT`) from
+  Windows. `Tools/linux-sysroot.sh` packs a sysroot. Configuring Duck with
+  `DUCK_LINUX_SYSROOTS` builds `linux-<cpu>/libduck_net.a` beside duckc for
+  programs that use `Net`. On Linux itself, `native` builds Linux programs.
+  Hellfeather's headless build cross-compiles from Windows and runs on Linux.
+* Every runtime has its Linux form: pthread tasks and locks, UTF-8 files,
+  `Print`/`PrintErr`, `P.Stopping` on SIGTERM/SIGINT/SIGHUP, `Sleep`,
+  `UtcNow`. The Linux output is x86-64 and AArch64 from the same IR.
+* `Standard/Net/Linux.cpp`: one worker per subscribed socket waits in `poll`
+  on the socket and an eventfd. With a single socket per worker, `poll`
+  costs what `epoll` would. UDP workers read 16 datagrams per `recvmmsg`.
+  `UdpBatch` + `UdpSocket.SendBatch` send a tick's queued datagrams with one
+  `sendmmsg` per 64 (a `sendto` loop on Windows). Quaxel's server does not
+  use it yet: Platform/Headless/Net.dk sends each packet with its own call.
+* Quaxel: `Source/Platform/Native/{Windows,Linux}/` hold `Process.dk` and
+  `Thread.dk`. `{system}` in a source pattern picks the build's own, so
+  **`Quaxel.Headless.dkp` and `Quaxel.Server.dkp` serve both systems** and no
+  separate `Quaxel.Linux.Headless.dkp` exists. **The headless clock stays
+  absent on both systems** (Tests/Headless.dk checks this), so headless runs
+  match. Server time comes from `QuaxelNet.NowTicks()`, which is
+  `CLOCK_MONOTONIC` on Linux.
+* CI: Duck's `.github/workflows/linux.yml` runs every Duck test on x86-64
+  and AArch64 Linux. Quaxel's runs the server, headless, loopback and mock
+  tests there. `Tests/Determinism.dk` checks destruction (every break shape,
+  chunk hashes) and rigid-body physics against hashes recorded on Windows,
+  and Linux reproduces them. Movement has its own recorded hash in
+  Hellfeather (`MoveStepMatchesRecordedHash` in
+  Source/Game/NetPhase1Tests.dk), since `MoveStep` is Hellfeather's.
+
+The original list:
+
+Before this work, the compiler and its runtimes were Windows-only outside wasm64:
+worker tasks call `CreateThread` (Compiler/Private/TaskRuntime.cpp), the file
+runtime uses `_wfopen` and friends (FileRuntime.cpp), `Standard/Net` is
+Winsock (Windows.cpp), and Quaxel's native helpers use Win32
+(`Platform/Native/Process.dk`: `_wsystem`, `GetModuleFileNameW`;
+`AudioThread.dk`: `Sleep`, `SetThreadPriority`). Needed:
+
+1. **Target `x86_64-linux-gnu`** in duckc and the build tool (`--target
+   linux`), cross-compiled from Windows with clang and a Linux sysroot, so
+   the whole team keeps building on Windows.
+2. **Runtimes for Linux:** tasks on pthreads, the file runtime on UTF-8
+   `fopen`/`opendir` (the wasm64 path already does this conversion), and
+   `${ }` locks on pthread mutexes.
+3. **`Standard/Net/Linux.cpp`** with the same C ABI as Windows.cpp, using
+   `epoll` and `recvmmsg`/`sendmmsg` (many datagrams per system call).
+4. **Quaxel:** a `Platform/Native` split (Windows / Linux) for process and
+   thread helpers, `clock_gettime` for the headless clock, and a
+   `Quaxel.Linux.Headless.dkp` that the dedicated server builds from.
+5. **CI:** build and run the headless tests on Linux, including the
+   movement and destruction hash tests (section 17) against Windows
+   results.
+
+### Required: `Standard/Net` fixes before game traffic
+
+**Done on Windows (2026-12-08)**, covered by a new case in Duck's
+`Tests/net.py`: the reset bug, the event-driven wait, arrival timestamps
+(`Net.Ticks()`, `packet.Ticks`), no-copy calls (`SendRaw`, `ReceiveRaw`,
+`OnPacket`) and `SetBufferSizes`. **Linux (2026-12-09)** has all of these,
+with batch receive (`recvmmsg`). The original findings:
+
+* **Server-breaking bug:** on Windows, after sending to a client whose port
+  has closed, `recvfrom` fails with `WSAECONNRESET`. `udpResult` turns that
+  into `-1`, and the receive loop then marks the handler **finished**: the
+  socket stops receiving for everyone. Disable it with `SIO_UDP_CONNRESET`
+  on bind, and treat per-peer errors as non-fatal. (Linux doesn't report
+  this on unconnected sockets, but the client and test servers run on
+  Windows.)
+* **Latency:** the receive loop polls a non-blocking socket and sleeps
+  `sleepMs` (default **5 ms**) when empty, which adds up to 5 ms to every
+  packet. Use a blocking wait (`WSAPoll`/event on Windows, `epoll` on
+  Linux) that wakes as soon as data arrives.
+* **Copies and allocations:** `SendTo`/`ReceiveFrom` copy through 64 KB
+  stack buffers byte by byte, and callback dispatch builds a new `byte []`
+  one byte at a time per packet. Add pointer-and-length calls into
+  caller-owned, reused buffers.
+* **Arrival timestamps:** each received datagram carries a high-resolution
+  timestamp taken on the network thread, for round-trip time and the clock
+  sync (section 4).
+* **Socket options:** receive and send buffer sizes, and batch receive.
+
+### Required: cryptography
+
+**Done (2026-12-09)** on Windows and Linux: Duck's `Crypto` namespace
+(`Standard/Crypto`), built into duckc like `Net`, on vendored Monocypher
+4.0.3. `Random` (`BCryptGenRandom` / `getrandom`), X25519 (`PublicKey`,
+`SharedKey`), XChaCha20-Poly1305 in place (`Seal`, `Open`), Ed25519
+(`SigningKeys`, `Sign`, `Verify`), BLAKE2b (`Hash`, `KeyedHash`, and
+`CryptoHash` for data in pieces), SHA-512, HMAC-SHA-512, constant-time
+`Equal` and `Wipe`. Also session keys per direction
+(`ClientSessionKeys`/`ServerSessionKeys`, libsodium's `crypto_kx`), HKDF
+(`DeriveKey`), Argon2id (`PasswordHash`/`PasswordCheck`) and random numbers
+(`RandomLong`, unbiased `RandomBelow`). Tested against RFC 7748, RFC 8032
+and Monocypher's reference vectors and hashlib, the same on both systems
+(Duck `Tests/crypto.py`). **Differences from the list below:** no SHA-256 (BLAKE2b
+or HMAC-SHA-512 cover MACs and hashing; add SHA-256 only if an outside
+service requires it), and no web build yet (`crypto.getRandomValues` and a
+wasm64 Monocypher), which WebTransport's own TLS makes less urgent.
+
+The original requirement:
+
+Connect tokens and packet encryption (section 16) need X25519,
+ChaCha20-Poly1305, a signature or MAC for tokens (Ed25519 or HMAC-SHA-256),
+SHA-256 and a secure random source (`BCryptGenRandom`, `getrandom`,
+`crypto.getRandomValues` on web). **Don't write these in Duck.** Bind a
+vetted C library through `extern "C"`: **Monocypher** (two C files, no
+dependencies, builds for wasm64 too) or libsodium. A thin
+`Standard/Crypto` module with buffer-based calls is enough.
+
+### Required for the ledger and services
+
+* **Database client** (**done**, 2026-12-09, Windows and Linux): Duck's
+  `DB` namespace (`Standard/DB`), built into duckc like `Crypto`. The
+  connection string picks the database (`sqlite:path` or `postgres://...`),
+  and every query is MySQL syntax that the runtime translates for it, so the
+  ledger can run on SQLite in development and Postgres in production. SQLite
+  3.55.0 is built in; libpq is loaded when a program first connects to
+  Postgres, so programs that do not use it need no Postgres files. It has
+  `?` parameters on prepared statements, `db.Transaction(...)` (commit,
+  rollback, savepoints, and automatic retry on `DbError.Retry`, which covers
+  serialization failures and deadlocks), `DbError` kinds that mean the same
+  on both (`Duplicate`, `ForeignKey`, `NotNull`, `Check`, ...) plus the raw
+  SQLSTATE, and numbered `.sql` migrations (`db.Migrate`). A query that
+  cannot run the same way on both databases is refused with its line and
+  column. Tested on SQLite and on Postgres 16 (Duck `Tests/db.py`,
+  `Tests/db_sql.cases`). Queries written as `SQL"..."` literals are checked
+  by duckc at compile time, on every database. Not done: `UPDATE`/`DELETE`
+  with `LIMIT` (refused, since Postgres has no
+  form of them). On Windows, Postgres needs `libpq.dll` from a Postgres
+  installation.
+* **HTTPS client** (**done** on Windows and Linux, 2026-12-09): servers call
+  the login service and the ledger; clients log in over HTTPS. Duck's `Http`
+  namespace (`Standard/Http`): WinHTTP on Windows, libcurl loaded at run time
+  on Linux. Requests run on worker threads and are polled with `Done()`, or
+  blocked on with `Wait()`. `Trust(file)` pins a private certificate
+  authority for development and internal services. The web build (**done**,
+  2026-12-09) runs the same requests over the browser's `fetch`
+  (`Standard/Http/HttpFetch.js`): poll `Done()` each frame; `Wait()` blocks
+  only under JSPI, which the Quaxel web build uses. The browser decides trust
+  and CORS, so the login service must allow the game's origin. The login
+  service and the ledger are Duck programs, so they also need JSON and an
+  HTTP server.
+* **JSON** (**done**, 2026-12-09, Windows and Linux): Duck's `Json` namespace
+  (`Standard/Json`). `Json.Parse(text)` with `doc["player"]["gold"].Long()`,
+  through Duck's new `[]` declarations on containers, and `JsonWriter` to
+  build replies. The web build (**done**, 2026-12-09) runs the same parser,
+  compiled by emcc when the page links.
+* **HTTP server** (**done**, 2026-12-09, Windows and Linux): `Http.Serve` and
+  `Http.ServeHttps` in Duck (`Standard/Http/Server.cpp`, `ServerTls.cpp`,
+  `Hpack.cpp`) for the login service and the ledger: HTTP/1.1 and HTTP/2,
+  HTTPS through SChannel on Windows and OpenSSL on Linux, with certificate
+  reload for renewals. Requests are taken with `Next` and answered with
+  `Reply`, now or later. Not done: HTTP/3 (QUIC; Caddy in front gives it), and
+  getting certificates (ACME) inside Duck. Next: the login service.
+* **Wall-clock UTC time** (**done**, 2026-12-08): `UtcNow()` returns the
+  current UTC `datetime` (C11 `timespec_get`; 100 ns resolution on Windows),
+  for transaction times, escrow timeouts and token expiry.
+* **Number-to-text formatting** (**done**, 2026-12-08): `(string)n` and
+  `(name)n` for integers and floats; floats give the shortest text that
+  reads back exactly, identical on every platform (Duck README, casts).
+  Server logs, metrics, SQL and HTTP all need numbers in text. Padding and
+  fixed decimals (for example `12.50`) are still to come, as a `Standard`
+  helper.
+* **Process basics for a service:** environment variables, a SIGTERM
+  handler for graceful shutdown (finish the tick, flush the ledger queue),
+  and log lines to stdout. **Logging done (2026-12-08):** `Print` writes
+  whole lines under threads and flushes each one when stdout is a pipe or
+  file (systemd, Docker); `PrintErr` writes to stderr. No logging library:
+  the service manager timestamps lines. **Stop request done on Windows
+  (2026-12-08):** `P.Stopping` is true in Main and in every task once the
+  process is asked to stop (Ctrl+C/Break, console close, logoff, shutdown);
+  a second request ends it. The handler installs on the first read, so
+  programs that never check keep the default Ctrl+C. **On Linux (2026-12-09)**
+  SIGTERM, SIGINT and SIGHUP set it too. **Environment
+  variables done (2026-12-09):** `Environment(name)` returns one as a
+  `string`, `""` when it is not set.
+
+### Required for determinism
+
+* **Deterministic math in the compiler** (**done**, 2026-12-08): float
+  `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Atan2`, `Sinh`, `Cosh`,
+  `Tanh`, `Exp`, `Exp2`, `Log`, `Log2`, `Log10`, `Pow`, `Cbrt` and `Hypot`
+  no longer go to LLVM intrinsics or the C library. duckc emits its own
+  code for them (Compiler/Private/DeterministicMath.cpp): plain IEEE
+  `+ - * /` and `sqrt` in double, no FMA, rounded to float once. The
+  compile-time evaluator runs the same kernels, so `#Math.Sin(x)` equals
+  `Math.Sin(x)` at runtime, and LLVM cannot fold them with the host library
+  because they are ordinary IR.
+  - Not correctly rounded (that is what CORE-MATH does, and it is heavier),
+    but at most **1 ulp** off against CORE-MATH over about a million inputs
+    per function. Being correctly rounded isn't needed: every machine
+    runs the same instructions, so every machine gets the same bits. Tested
+    bit-identical across `-O0`, `-O2` and compile time
+    (Tests/deterministic_math.py).
+  - Built-in `vec`, `quat`, `rot` and `mat` methods (`FromEuler`,
+    `FromAxisAngle`, `Rotate`, `Slerp`, `ToEuler`, `Normalize`, `Inverse`,
+    …) are covered too: their trig goes through the same kernels and the
+    rest is IEEE arithmetic in a fixed order. The test compiles every
+    method and fails if the IR calls a platform math function or has a
+    fast-math flag.
+  - Sin/Cos/Tan are accurate for |x| < 2^20, deterministic up to 2^30, and
+    give NaN beyond that.
+  - Speed is close to the C library: sin/cos about 8 ns against 7 for
+    MSVC's, exp and log within about 1 ns, atan2 faster (11 against 14),
+    and pow slower (23 against 15).
+  - `double` Math still uses the platform library; the simulation uses
+    float. Quaxel's only double trig is audio (MusicVoice) and the JSON
+    number parser (`Math.Pow(10, n)` in Json.dk). The parser matters if
+    the ledger or the protocol ever parses JSON numbers on both sides. The
+    test runs on Linux too (Duck's CI, x86-64 and AArch64), and on wasm64
+    (**done**, 2026-12-09): duckc's wasm64 code, built by emcc at `-O0`
+    and `-O2` and run in Node, gives the same bits as native for every
+    function. The vector, quaternion, rotation and matrix methods are
+    checked bit for bit too: every method over 600 inputs, 75,000 results,
+    identical at `-O0` and `-O2`, on wasm64, and between Windows and Linux.
+    So browser clients and the server agree.
+
+  The movement and destruction code (sections 6 and 10, `QuaxelAngle`,
+  `QuatMath.Integrate`, `Locomotion`) needs no changes.
+  `Sqrt`, `Floor`, `Ceil`, `Round`, `Trunc`, `Abs` and `Mod` (`fmod`) are
+  exact.
+* **Float bit casts** (**done**, 2026-12-08): `Bits(f)` gives a float's
+  bits as `uint32` (a double's as `uint64`), and `FloatFromBits(u)` /
+  `DoubleFromBits(u)` turn them back, at runtime and compile time. Use them
+  for state hashes and snapshot packing.
+* **No fast-math ever** (**done**, 2026-12-09): the profiles use only `-O0`
+  and `-O2`, and project files cannot pass compiler options. `duck build`
+  and `duck test` refuse to run when `CCC_OVERRIDE_OPTIONS` (clang) or, for
+  wasm64, `EMCC_CFLAGS` would add an option that reorders, fuses,
+  approximates or flushes float math (`-ffast-math`, `-Ofast`,
+  `-ffp-contract=fast`, `-fassociative-math`, denormal flushing, and their
+  `-mllvm` forms). Duck's `Tests/build_tool.py` covers it. duckc's own IR
+  has no fast-math flags; `Tests/deterministic_math.py` checks that.
+
+### Required for the network thread
+
+**Done (2026-12-08):** `NetChannel` in `Standard/Net` (portable ring in
+`Channel.cpp`, so Linux reuses it). `socket.DeliverTo(channel)` stores
+datagrams from the receive worker with no Duck code on that thread;
+`while channel.Next(packet)` drains them on the game thread, with
+`packet.Ticks` arrival times. Full or oversized datagrams are dropped and
+counted. Tested with 5 million datagrams across two threads. The original
+requirement:
+
+Socket callbacks run on the native receive thread, where Duck's static
+checks can't see (accesses through native code aren't checked). Add a
+**`Channel`** to `Standard`: a bounded single-producer single-consumer
+ring of fixed-size packet slots with timestamps. The network thread pushes,
+and the game thread pops at the start of each frame. It needs no locks
+held across frames. (Duck queues can only hold numbers and similar values,
+not byte buffers.)
+
+### Nice to have
+
+* A bit-level `BitWriter`/`BitReader` with quantization and varints (plain
+  Duck library code in Quaxel, no language change).
+* A fast non-crypto hash (xxHash-style) in Duck for state and chunk hashes.
+* Server-side WebTransport (HTTP/3) for web clients: no Duck work is needed
+  if a separate **gateway** process (for example built on quiche or msquic)
+  terminates WebTransport and forwards datagrams to the game server over UDP.
+
+---
+
+## 21. Open questions
+
+* **Level gap in co-op:** an act 1 character can join an act 2 party. Scale
+  monsters per player, protect low-level members, or leave it? An XP-per-kill
+  cap for low-level members is needed in any case.
+* **Web build online:** needed at launch, or Windows first? This decides
+  whether phase 9 is a launch requirement.
+* **Ledger technology:** run the ledger as a Duck headless service (reuses
+  the rules code, recommended) or something else. Either way it needs a
+  database with real transactions, constraints and conditional updates
+  (for example PostgreSQL), not a key-value store.
+* **"Take a copy offline":** allow cloning an online character into a new
+  offline one?
+* **Helper rewards** for "help only" party members.
+* **Server hosting:** which provider, and whether hub and instance servers
+  are packed several per machine. Servers run on Linux (decided).
+
+---
+
+## 22. Known gaps (as of 2026-12-10)
+
+Everything known to be missing or unsafe in online play, in one place.
+Sections above describe what is done; this is what isn't.
+
+### Items and rewards online
+
+- **Shops.** Her client stocks shelves from its own seeds, which differ from
+  the server's, and buys, sells, rerolls and Shift-sells change only her
+  client. The next item correction takes them back. The server must send
+  the stock and do the trade.
+- **The ground.** Picking up and dropping items changes only her client.
+  Loot from the server's enemies lands only in the server's copy of her
+  area; it is not sent to her client, so she can't see or take it.
+- **Quest rewards.** Reward offers and taking from the reward window are
+  client-only.
+- **Rune carving and identifying** are not item actions yet. Online the
+  vault that holds sealed mods is her client's, which a modified client can
+  read.
+- **XP, gold and loot from the server's kills** reach her record but not
+  her client until she joins again: after joining, corrections carry her
+  items only, and a record is sent only at join and after her item
+  actions, not after autosaves.
+- **Two item models.** The ledger's item rows (minted loot, trades, escrow,
+  provenance, cascade unwinds) and the character record (her save, holding
+  her items as the game sees them) are separate. Trading between players
+  needs one model, or a defined bridge, first.
+- **Health and potions.** The server's copy uses up a potion but nothing
+  heals on the server: health is not authoritative online.
+
+### Quests online
+
+- The server's copy never plays her talks through the story, so the game's
+  quest stage in her record doesn't move online; only the ledger's quest
+  progress does.
+- Her client still runs its own quest code for dialogue and the quest log.
+  The ledger's record should drive both.
+- The server checks that the person she talks to is in reach and the
+  ledger checks step order, but not whether that reply was offered in the
+  conversation she was having.
+- Quest rewards for a step still come from the game's grant rules, not
+  from the ledger completing the step.
+
+### The server's areas
+
+- **Enemies aren't sent to clients.** Each client runs its own enemies;
+  the server's copy runs its own. They can disagree about what was hit, and
+  kills on the client count for nothing online.
+- **Level travel.** The client doesn't ask the server to travel, so the
+  copy stays outdoors and level arrivals don't happen online.
+- **Four areas per process** (`HellfeatherAreaRuns.Capacity`). A slot a
+  player left is prepared again only while nobody is connected; until then
+  a newcomer plays in the shared level, where only talks are checked.
+- **Startup.** Each area takes about 4 s to prepare in a debug build (all
+  are prepared before listening); release is unmeasured. Preparing on a
+  background thread would remove the wait.
+- **Terrain breaks** are applied to the shared game's terrain only, not to
+  the area copies.
+- **Movement** comes from the shared move step, starting at the world
+  origin, not the game's own spawn point.
+- **Party launches** don't set the instance owner, so party kills roll no
+  loot; and they check only the leader's area unlock.
+
+### Ledger and storage
+
+- Only character records (with her ledger quest progress) are kept on
+  disk. The journal, item rows, balances, instances and flags are in
+  memory and lost on restart. Section 21 asks for a real transactional
+  database.
+- Records are plain files, one pair per character, written by one server.
+  Several servers sharing records need one ledger service in front of them.
+- Sealed mods of finds sold or destroyed before identifying stay in the
+  offline vault for good.
+
+### Protocol
+
+- Item action numbers are 16-bit and wrap; a record transfer whose number
+  wraps while another transfer is under way may be ignored.
+- One fragmented transfer per peer at a time: a record waits for a chunk
+  resync and the other way round.
+- The first record, as she joins, replaces any item moves she made before it
+  arrived; the server does them again and corrects her after.
+
+### Accounts
+
+- **Password hashing runs on the server's main thread.** Each registration
+  or login that reaches the hash (Argon2id, 19 MiB, 2 passes) stalls every
+  player on that server for its duration. Per-address limits cap it, but
+  many addresses together are not capped. It belongs on a worker thread
+  with a global budget, or in a separate login service.
+- **No email confirmation, password reset or password change.** An email
+  is checked for form only, and nothing is sent to it.
+- **Accounts live with one game server.** Several servers need one login
+  service in front of them, which gives out signed connect tokens
+  (`QuaxelConnectToken` already exists).
+- **Characters are listed per account** (up to 8, section 24). A record
+  made before the roster existed is adopted under the account's own id.
+- **The release server's address and key are never in the source.** They
+  live in `client.env` (gitignored; `client.env.example` shows the form).
+  `build.ps1` runs `Tools/online_config.py`, which checks each value against
+  a strict pattern and writes `Source/Generated/OnlineConfig.dk` (also
+  gitignored), so they end up only in the built client. Without `client.env`,
+  Online Play says no server is set. Rotating the key or moving the server
+  needs a new client build; there's no list of keys or servers.
+- **The pepper can't be rotated** without every player logging in again
+  under a re-hash scheme that doesn't exist yet.
+- **The Terms of Service address** is a placeholder
+  (`HellfeatherAccountKeys.TermsUrl`); there is no page yet, and acceptance
+  isn't stored with a version or date beyond the account's creation time.
+- **Typing follows a US keyboard layout** (virtual-key codes, not the
+  system's text input), so other layouts type the wrong symbols. Pasting
+  isn't supported.
+- **Before login** a peer is still connected and shown to others, standing
+  where it joined.
+- **`--insecure` servers** can't be logged into at all (accounts need an
+  encrypted connection).
+- **Accounts are kept as one file** rewritten whole on each registration,
+  which won't scale past many thousands; a database replaces it.
+- **The game doesn't remember her user name** between runs.
+
+### Builds and tests
+
+- The web build fails in `Source/Platform/Web/Backend/Net.dk:21`
+  (`WebTransportSession*` return type).
+- The movement hash is recorded on Windows only; not yet run on Linux or in
+  the web build.
+- Three Quaxel tests fail when the suite runs from the Hellfeather folder
+  (`NativeFilesRead`, `EngineAdvancesLoadedAnimationsOnEachStep`,
+  `LoadsAVoxelModelFromDisk`): they look for `Tests/Fixtures` relative to
+  the working folder.
+- The live test runs two clients on one machine over loopback; nothing has
+  run across a real network or on a Linux server yet.
+
+---
+
+## 23. Accounts: registration and login (2026-12-10)
+
+Online play now needs an account. Offline play never asks.
+
+**In the game.** Connecting (`--connect`) shows the account screen
+(`Hellfeather/Source/UI/Menus/AccountScreen.dk`) until the server lets her
+in. **Log in** takes a user name or email and a password. **Register** takes
+an email, a user name, a password, the password again, and a box to accept
+the Terms of Service, which are a link that opens in her browser. Fields
+take only their allowed characters, up to their maximum length, as they're
+typed; passwords show as stars. The same rules are checked before sending,
+to say what's wrong at once, and the typed passwords are wiped from memory
+as soon as they're sent.
+
+**The rules** (`Source/Net/Shared/Accounts.dk`, the same code in game and
+server; only the server's check counts):
+
+| Field | Rule |
+| --- | --- |
+| Email | 6–100 characters, `local@domain`. Local part 1–64 of `A-Z a-z 0-9 . _ % + -`, no dot first, last or doubled. Domain labels 1–63 of `A-Z a-z 0-9 -`, not starting or ending with `-`; the last all letters, 2 or more. Unique, ignoring case. |
+| User name | 3–20 of `A-Z a-z 0-9 _`, starting with a letter. Unique, ignoring case. |
+| Password | 8–64 printable ASCII characters (space to `~`), not the user name. |
+| Password again | Must match exactly. |
+| Terms | Must be accepted. |
+
+**Only over a verified, encrypted session.** The server's long-term X25519
+key comes from its secrets file, and every client is pinned to the matching
+public key (`--server-key`, or `HellfeatherAccountKeys.ServerPublicKey` in
+release builds). The handshake fails against any other key, and a server
+that only shows the right public key, without its secret, can't decrypt
+anything the client sends (test
+`PinnedClientsRefuseOtherServersAndImpostorsCannotRead`). The client sends a
+login or registration only when its session is encrypted to that pinned key,
+and otherwise wipes it unsent and says the server can't be verified. The
+server, for its part, reads account messages only from encrypted peers.
+
+**On the wire.** One `Account` reliable message: a kind byte, then each
+field as a length byte and its bytes. The server checks every length against
+that field's maximum and against what's left of the message before copying
+a byte, refuses anything left over, and stores fields in fixed buffers no
+larger than their maximum; Duck traps any index out of range. Accounts need
+an encrypted connection; a peer that isn't encrypted is told so and nothing
+is read.
+
+**Injection.** No field is ever run, put in a query, used as a path or file
+name, put in a command or printed to the log. Names and emails are limited
+to letters, digits and a few marks, so quotes, semicolons, backslashes,
+angle brackets, control bytes and anything outside ASCII are refused.
+Passwords may hold any printable character because they're only ever
+hashed. Accounts are stored as length-prefixed binary fields, and the file
+is read back with every length bounds-checked, as if it came from a client.
+The only command the game runs is opening the Terms page, whose address is
+a constant checked for plain URL characters.
+
+**The server's secrets** (`Source/Net/Server/Secrets.dk`) live in a `.env`
+file beside it (`--secrets <file>`, default `.env`), never in source and
+listed in `.gitignore`:
+
+```
+SERVER_SECRET_KEY=<64 hex digits>   long-term X25519 key; clients pin its public key
+PASSWORD_PEPPER=<64 hex digits>     mixed into every password hash
+```
+
+`HellfeatherServer --make-secrets <file>` writes a new one from secure
+random bytes, prints the public key to give clients
+(`SERVER_PUBLIC_KEY=...`), and never replaces an existing file. The server
+refuses to start without a usable one (except `--insecure`, where nobody can
+log in). The file is parsed strictly: both names exactly once, exactly 64
+hex digits each, printable ASCII only. Keep it readable by the server's user
+alone (`chmod 600`) and back it up separately from the accounts: **losing
+the pepper makes every password unusable**, and losing the key means
+shipping clients a new public key.
+
+Why a pepper and not a secret salt: each account's salt only has to be
+unique, so it's random and stored beside its hash, which is standard and
+safe even with the source public. The pepper is one server-wide secret, so
+a stolen accounts file (or a stolen database later) can't be cracked
+without the `.env` file too.
+
+**On the server** (`Source/Net/Server/Accounts/AccountService.dk`):
+- What's hashed is HMAC-SHA512(pepper, password), with Argon2id (RFC 9106),
+  a random 16-byte salt per account and the cost it was hashed with
+  (OWASP's minimum: 19 MiB, 2 passes), compared in constant time. Without a
+  pepper nothing registers or logs in.
+- **One registration per address per 24 hours** (an IPv6 address counts by
+  its /64). The record of who registered when is saved with the accounts,
+  so a restart doesn't reset it. `--registrations-per-day N` raises it, for
+  tests on one machine.
+- **5 wrong passwords lock an account for 15 minutes.** A login doesn't say
+  whether an account exists: an unknown name gets the same answer, after a
+  hash of the same cost.
+- **Per address, in 15 minutes:** 10 failed logins, or 30 logins that reach
+  the hash, and that address is refused for the rest of the window. These
+  are checked before hashing.
+- One connection per account: a second login while she plays is refused.
+- Until a peer logs in, the server reads nothing else from it: no moves, no
+  area, no item actions, talks or chunk requests. After login her character
+  is her account's (the account id is the character id), loaded from the
+  ledger as before.
+- Accounts are kept in `--accounts <dir>` (default `Accounts`), as one file
+  written in turn to two copies; a crash during a write keeps the last good
+  copy. A registration that can't be saved is undone.
+
+**Checked by tests.** Field rules against injection strings, quotes,
+control bytes, non-ASCII and over-long fields; messages with every possible
+lying length byte; registration limits by address and day; lockouts and
+address limits; restart and tampered files. The live 3-process test has
+client 1 send a registration with `x';DROP--` as its user name, straight to
+the server past the screen, which is refused, before both clients register
+and play; it also checks no password reached the accounts file.
+
+---
+
+## 24. Characters and nicknames (2026-12-10)
+
+### The start screen
+
+- **Online Play** (large) connects to the release server and asks her to
+  log in or register. **Offline Play** (smaller) lists the characters saved
+  on this PC. Options and Exit Game sit under them.
+- Online, after login she sees her characters **on the server**, with Play,
+  New Character, Delete and Log out. Offline she sees her saves, with Back.
+- Going online or logging out rebuilds the game (`RestartOnline`,
+  `RestartToMenu`): the online world must use the server's seed.
+
+### Nicknames
+
+- Every character has a nickname: 3–20 characters, a letter first, then
+  letters, digits or `_` (`HellfeatherNames.ValidNickname`). She is shown as
+  `Wren "nickname"`.
+- `HeroName()` gives the full name anywhere in code; dialogue text can use
+  `{hero}` (the full name) and `{nick}` (the nickname alone), filled in by
+  `HellfeatherNames.Expand`.
+- Offline, the nickname is saved with the character. Online, the server
+  checks it again and keeps it unique per server, ignoring case.
+
+### The roster on the server
+
+- `HellfeatherRoster` (`Net/Server/HellfeatherRoster.dk`) maps each
+  character id to its account and nickname, kept on disk next to the
+  accounts as two alternating copies (`roster.a.bin`, `roster.b.bin`).
+- The client asks with `Characters` messages (`HellfeatherRosterCodec`):
+  List, Create, Play, Delete. The server answers with one Entry per
+  character and a Done carrying the result. Every field has a length limit
+  and is checked on decode; a nickname is checked against the rules again
+  on the server.
+- **Play** opens her area from her record and only then counts her
+  messages and movement; until then nothing she sends does anything.
+- **Names**: when two players are playing, the server sends each the
+  other's nickname (`Name`), and the client draws `Wren "nickname"` over
+  their heads.
+- Each connection uses a random client id unless `--client-id` is given.
+  Before this, every client used id 1, so a second player took over the
+  first one's slot on the server.
+
+### Gaps
+
+- **One server area** on the release server (`--areas 1`): a second player
+  playing at the same time is refused with "the server is full".
+- **Deleted characters** are only marked deleted in the roster; their
+  records stay on disk.
+- **No rename.** A nickname can't be changed once made.
+- **Name plates** show only for players whose name the server has sent;
+  players who started before the other joined get it when the second one
+  plays.
+
+
+### Online start-up (2026-12-10)
+
+Clicking Online Play used to rebuild the whole game before connecting: about 5.5 s in a debug build before the login form showed. Now the online run's `Prepare` only connects and shows the login form; the world is built a stage a frame behind it (`Hellfeather/Source/Game/StagedBuild.dk`: five terrain stages, then the player, then enemies, camera and ground, then the menu scene). The longest stage is about 1 s in a debug build. While building, the client ignores terrain breaks and chunk syncs (there is no ground yet) and shows no other players. Text fields read the engine's typed-key queue (`QuaxelPlatform.TakeTextEvent`), so keys typed during a long frame are kept, in order, in the keyboard's own layout.
+
+### Level travel online (2026-12-10)
+
+Online, every trip to another level is the server's (`QuaxelPacketKind.Travel`, `Hellfeather/Source/Game/OnlineTravel.dk`). Before this, her client changed level on its own while the server kept moving her on the shared Ravenford ground. The server's corrections then put her back near where she had stood, on a level that has no ground there, so she saw only the dark backdrop (seen at Orra's Crossing).
+
+- **Asking:** the loading screen's trip (`RunPendingTravel`) sends what she used, a waypoint index or a spot index (door, stairs, exit, road, portal), and waits on the screen for the answer (up to a minute).
+- **Checking:** the server starts the same trip in her own area copy (`PuppetTravel`), with the game's checks. A waypoint must be lit, its act open, and she must stand within reach (3 m + 1.5 m slack) of a lit fire on her level. A spot must be in reach and lead to another level. A raven portal is opened in her area when she uses one (`DoItemAction` with `UsePortal`), so going through it can be checked the same way.
+- **Building without stalling:** the new level's ground is built over the server's next ticks (`StepTrip`, `QuaxelTerrain.BeginReconfigure` and a budgeted `Stream`), with nothing built all at once, so other players' ticks don't wait. Meanwhile she stands still on the server. In a debug build a trip to the Crossing takes about 600 ticks (about 10 s), at about 8 ms a tick with a worst tick of about 134 ms.
+- **Answering:** once built, the server puts her where the trip landed (teleport counter + 1) and answers. Her client makes the trip itself and stands where the server says. A refused trip leaves her where she was, with a banner.
+- **Walking afterwards:** on a level apart from the shared one, the server moves her on her area's ground (`HellfeatherAreaRuns.Move`) and makes no shared terrain breaks for her. Her client ignores the shared level's breaks and chunk syncs until she is back on it.
+- **Server ground:** the server's copies wait for ground only 1 chunk around her (`ShowRadius = 1`, `ForceRadius = 0`); the rest streams in as they step.
+
+Still open:
+- Back on the shared level, her client has missed the breaks made while she was away; a hash mismatch triggers a chunk sync for each broken chunk.
+- Players on another level are still sent to everyone; they are simply far away (the Crossing is 14 km east).
+- Cutscene and story travel (`Cast.dk`, `ActTwoCast.dk` starts) is not asked of the server; online play starts on the shared level, so these only run offline.
+
+### Lost connections (2026-12-10)
+
+A trip used to freeze the client for as long as its new ground took to build (about 13 s to the Crossing in a debug build). The server dropped it after 5 s of silence and then ignored its packets, while the client went on showing CONNECTED and sending. Now:
+- **No freeze:** the client builds a trip's ground a piece per tick behind the loading screen (`StepClientTrip`, `TripBudget`), sending idle commands meanwhile.
+- **Server patience:** the server drops a silent player after 15 s (`peerTimeoutSeconds`).
+- **Client notices:** the client counts the connection lost after 8 s with nothing from the server (`HellfeatherOnlineServer.SilenceSeconds`). It disconnects and returns to the start screen, saying "Connection to the server was lost".

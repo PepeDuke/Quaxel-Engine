@@ -1,0 +1,144 @@
+// Debug network telemetry overlay drawn onto QuaxelUi.Overlay (Multiplayer.md section 17).
+// Displays connection status, RTT, packet loss, bandwidth, server buffer depth,
+// client lead, time dilation, interpolation delay and correction counters.
+
+QuaxelNetOverlay
+{
+    bool Visible = true
+
+    -string StateLabel(QuaxelNetConnectionState state)
+    {
+        Switch (state)
+        {
+            case QuaxelNetConnectionState.Connected:
+                return "CONNECTED"
+            case QuaxelNetConnectionState.Connecting:
+                return "CONNECTING"
+            case QuaxelNetConnectionState.Disconnecting:
+                return "DISCONNECTING"
+            default:
+                return "OFFLINE"
+        }
+    }
+
+    -uint HealthColor(QuaxelNetConnectionState state, QuaxelNetStats stats)
+    {
+        if state != QuaxelNetConnectionState.Connected { return 0xFFE06666 }
+        if stats.RoundTripMs >= 160.0 || stats.PacketLossPercent >= 3.0 { return 0xFFE06666 }
+        if stats.RoundTripMs >= 80.0 || stats.PacketLossPercent >= 1.0 { return 0xFFF2C94C }
+        return 0xFF6FCF97
+    }
+
+    -string FormatTenths(float value)
+    {
+        int scaled = (int)Math.Round(value * 10.0)
+        bool neg = scaled < 0
+        if neg { scaled = -scaled }
+        int whole = scaled / 10
+        int frac = scaled % 10
+        return (neg ? "-" | "") + QuaxelUi.FormatInt(whole) + "." + QuaxelUi.FormatInt(frac)
+    }
+
+    // One-line summary suitable for HUD headers or logs.
+    string FormatSummary(QuaxelNetStats stats, QuaxelNetConnectionState state)
+    {
+        int rtt = (int)Math.Round(stats.RoundTripMs)
+        return "NET " + StateLabel(state) + " | RTT " + QuaxelUi.FormatInt(rtt) + "ms | LOSS " + FormatTenths(stats.PacketLossPercent) + "% | CORR " + QuaxelUi.FormatInt(stats.Corrections)
+    }
+
+    // Draws the telemetry panel onto `ui`'s overlay layer at (x, y) in UI pixels.
+    Draw(QuaxelUi& ui, QuaxelNetStats stats, QuaxelNetConnectionState state, int x, int y)
+    {
+        if !Visible { return }
+        int panelW = 244
+        int panelH = 74
+        uint bg = 0xCC10141A
+        uint border = 0xFF2B3442
+        uint titleColor = HealthColor(state, stats)
+        uint textColor = 0xFFDCE4F0
+
+        ui.OverlayRect(x, y, panelW, panelH, bg)
+        ui.OverlayRect(x, y, panelW, 1, border)
+        ui.OverlayRect(x, y + panelH - 1, panelW, 1, border)
+        ui.OverlayRect(x, y, 1, panelH, border)
+        ui.OverlayRect(x + panelW - 1, y, 1, panelH, border)
+
+        int rtt = (int)Math.Round(stats.RoundTripMs)
+        int maxCorrMm = (int)Math.Round(stats.MaxCorrectionMeters * 1000.0)
+        int dilPct = (int)Math.Round(stats.TimeDilation * 100.0)
+        int interpMs = (int)Math.Round(stats.InterpDelayMs)
+        int upKb = stats.BytesSent / 1024
+        int dnKb = stats.BytesReceived / 1024
+
+        int tx = x + 6
+        int ty = y + 5
+        int step = 11
+        ui.OverlayText(tx, ty, "NET: " + StateLabel(state), titleColor)
+        ui.OverlayText(tx, ty + step, "RTT: " + QuaxelUi.FormatInt(rtt) + "ms  LOSS: " + FormatTenths(stats.PacketLossPercent) + "%", textColor)
+        ui.OverlayText(tx, ty + step * 2, "BW: UP " + QuaxelUi.FormatInt(upKb) + "KB  DN " + QuaxelUi.FormatInt(dnKb) + "KB", textColor)
+        ui.OverlayText(tx, ty + step * 3, "BUF: " + QuaxelUi.FormatInt(stats.ServerBufferDepth) + "  LEAD: " + QuaxelUi.FormatInt(stats.ClientLeadTicks) + "t  DIL: " + QuaxelUi.FormatInt(dilPct) + "%", textColor)
+        ui.OverlayText(tx, ty + step * 4, "CORR: " + QuaxelUi.FormatInt(stats.Corrections) + " (MAX " + QuaxelUi.FormatInt(maxCorrMm) + "mm)  TERR: " + QuaxelUi.FormatInt(stats.TerrainReplayCorrections), textColor)
+        ui.OverlayText(tx, ty + step * 5, "INTERP: " + QuaxelUi.FormatInt(interpMs) + "ms  PKTS: " + QuaxelUi.FormatInt(stats.PacketsSent) + "/" + QuaxelUi.FormatInt(stats.PacketsReceived), textColor)
+    }
+}
+T{
+    NetOverlayDrawsAndPerfRecorderEmitsNetCounterEvents()
+    {
+        QuaxelNetStats stats
+        stats.RoundTripMs = 148.5
+        stats.PacketLossPercent = 1.8
+        stats.BytesSent = 4096
+        stats.BytesReceived = 12288
+        stats.PacketsSent = 30
+        stats.PacketsReceived = 20
+        stats.Corrections = 2
+        stats.MaxCorrectionMeters = 0.045
+        stats.TerrainReplayCorrections = 1
+        stats.ServerBufferDepth = 2
+        stats.ClientLeadTicks = 7
+        stats.TimeDilation = 1.03
+        stats.InterpDelayMs = 100.0
+
+        // 1. Verify QuaxelNetOverlay formatting and UI overlay command emission.
+        QuaxelNetOverlay overlay
+        string summary = overlay.FormatSummary(stats, QuaxelNetConnectionState.Connected)
+        T.AreEqual(summary, "NET CONNECTED | RTT 149ms | LOSS 1.8% | CORR 2")
+
+        QuaxelUi ui()
+        ui.ClearOverlay()
+        overlay.Draw(ui, stats, QuaxelNetConnectionState.Connected, 8, 8)
+        ui.Layout(640, 360, 0, 0, false)
+        T.IsTrue(ui.CommandCount > 5)
+
+        // 2. Verify QuaxelPerfRecorder records QuaxelNetStats as Chrome trace "C" counters.
+        QuaxelPerfLabels labels
+        QuaxelPerfRecorder.UseLabels(labels)
+        T.IsTrue(QuaxelPerfRecorder.Start())
+        QuaxelPerfRecorder.Frame()
+        QuaxelPerfRecorder.RecordNetStats(stats)
+        QuaxelPerfRecorder.Stop()
+        string tracePath = ".duck/net-perf-trace-test.json"
+        T.IsTrue(QuaxelPerfRecorder.Write(tracePath))
+        QuaxelPerfRecorder.ForgetLabels()
+
+        uint8 [] traceBytes
+        T.IsTrue(QuaxelFiles.ReadBytes(tracePath, traceBytes))
+        QuaxelJson json
+        T.IsTrue(json.Parse(traceBytes))
+        int events = json.Find(0, "traceEvents")
+        bool foundNetCounter = false
+        for e : json.First(events); e >= 0; e = json.Next(e) {
+            if (string)json.Text(e, "ph") == "C" && (string)json.Text(e, "name") == "Net" {
+                int args = json.Find(e, "args")
+                T.IsTrue(Math.Abs(json.NumberOf(args, "rttMs", 0.0) - 148.5) < 0.05)
+                T.AreEqual(json.Int(args, "corrections", -1), 2)
+                T.AreEqual(json.Int(args, "serverBufferDepth", -1), 2)
+                T.AreEqual(json.Int(args, "clientLeadTicks", -1), 7)
+                T.AreEqual(json.Int(args, "terrainReplayCorrections", -1), 1)
+                foundNetCounter = true
+            }
+        }
+        T.IsTrue(foundNetCounter)
+        T.IsTrue(QuaxelFiles.Remove(tracePath))
+    }
+}

@@ -1,0 +1,149 @@
+// Fixed-tick dedicated server loop coordinator and telemetry tracker
+// (Multiplayer.md sections 3, 17 and 20).
+// Platform-neutral: a dedicated server Main.dk supplies clock readings from
+// QuaxelNet.ClockFrequency() / QuaxelNet.NowTicks(), pumps QuaxelNet.Receive
+// into Server.OnDatagram, steps game simulation on each Tick due, and flushes
+// Outbox via QuaxelNet.QueueSend + QuaxelNet.FlushSendBatch.
+
+QuaxelServerHostStats
+{
+    uint32 TicksSimulated
+    int OverrunTicks
+    int DroppedWakeups
+    double TotalSimSeconds
+    double MaxTickSeconds
+    double LastTickSeconds
+    int PeakConnectedPeers
+    int TotalDatagramsIn
+    int TotalDatagramsOut
+
+    double AverageTickMs()
+    {
+        if TicksSimulated == (uint32)0 { return 0.0 }
+        return (TotalSimSeconds / (double)TicksSimulated) * 1000.0
+    }
+
+    double MaxTickMs() { return MaxTickSeconds * 1000.0 }
+}
+
+QuaxelServerHost
+{
+    QuaxelFixedStepper Stepper
+    QuaxelServerHostStats Stats
+    // When true, ShouldStop() polls Duck's built-in P.Stopping (SIGTERM/SIGINT/Ctrl+C)
+    // for graceful shutdown (finish current tick, flush outbound/ledger queues).
+    bool RespectProcessStop
+    // Optional hard limit on simulated ticks (0 = unlimited).
+    uint32 MaxTicks
+    // Warning/overrun threshold in seconds (default: one 60 Hz tick = 16.67 ms).
+    double TickBudgetSeconds = 0.0166666667
+    // Max fixed ticks executed in one frame burst.
+    int MaxStepsPerFrame = 8
+    -bool StopRequested
+    -bool Started
+    -double StepSeconds = 0.0166666667
+
+    Start(long clockFrequency, long startTicks)
+    {
+        StepSeconds = Quaxel.FixedDeltaSeconds()
+        Stepper.Configure(clockFrequency, StepSeconds)
+        Stepper.NetMode = true
+        Stepper.MaxCatchUpSteps = 30
+        Stepper.Reset(startTicks)
+        QuaxelServerHostStats zero
+        Stats = zero
+        StopRequested = false
+        Started = true
+    }
+
+    RequestStop() { StopRequested = true }
+
+    bool ShouldStop()
+    {
+        if StopRequested { return true }
+        if MaxTicks > (uint32)0 && Stats.TicksSimulated >= MaxTicks { return true }
+        if RespectProcessStop && P.Stopping {
+            StopRequested = true
+            return true
+        }
+        return false
+    }
+
+    // Advances the fixed-step accumulator from `nowTicks` and returns how many
+    // 60 Hz ticks are due right now (clamped to MaxStepsPerFrame).
+    int BeginFrame(long nowTicks)
+    {
+        if !Started { return 0 }
+        int steps = Stepper.Advance(nowTicks, MaxStepsPerFrame)
+        if Stepper.NeedsResync {
+            Stats.DroppedWakeups++
+            Stepper.Resync(nowTicks)
+        }
+        return steps
+    }
+
+    // Records the wall-clock duration and peer count for one completed server tick.
+    RecordTick(double tickDurationSeconds, int connectedPeers)
+    {
+        Stats.TicksSimulated++
+        Stats.LastTickSeconds = tickDurationSeconds
+        Stats.TotalSimSeconds += tickDurationSeconds
+        if tickDurationSeconds > Stats.MaxTickSeconds {
+            Stats.MaxTickSeconds = tickDurationSeconds
+        }
+        if tickDurationSeconds > TickBudgetSeconds {
+            Stats.OverrunTicks++
+        }
+        if connectedPeers > Stats.PeakConnectedPeers {
+            Stats.PeakConnectedPeers = connectedPeers
+        }
+    }
+
+    RecordNetworkTraffic(int datagramsIn, int datagramsOut)
+    {
+        if datagramsIn > 0 { Stats.TotalDatagramsIn += datagramsIn }
+        if datagramsOut > 0 { Stats.TotalDatagramsOut += datagramsOut }
+    }
+
+    // Returns recommended sleep duration in milliseconds until the next 60 Hz tick,
+    // or 0 if another tick is already due or nearly due (< 1.5 ms remaining).
+    int RecommendedSleepMs()
+    {
+        double remaining = StepSeconds * (1.0 - (double)Stepper.Alpha())
+        if remaining <= 0.0015 { return 0 }
+        int ms = (int)((remaining - 0.001) * 1000.0)
+        return ms > 0 ? ms | 0
+    }
+}
+T{
+    ServerHostSchedulesFixedTicksTracksOverrunsAndStopsCleanly()
+    {
+        QuaxelServerHost host
+        host.MaxTicks = (uint32)4
+        // 1,000,000 ticks/sec microsecond clock.
+        host.Start((long)1000000, (long)0)
+        T.IsFalse(host.ShouldStop())
+
+        // 50.5 ms at 60 Hz -> 3 ticks due.
+        int due = host.BeginFrame((long)50500)
+        T.AreEqual(due, 3)
+        for i : 0; i < due; i++ {
+            double cost = i == 1 ? 0.020 | 0.002
+            host.RecordTick(cost, 10 + i)
+        }
+        T.AreEqual(host.Stats.TicksSimulated, (uint32)3)
+        T.AreEqual(host.Stats.OverrunTicks, 1)
+        T.AreEqual(host.Stats.PeakConnectedPeers, 12)
+        T.IsTrue(host.Stats.MaxTickMs() >= 19.9)
+        T.IsFalse(host.ShouldStop())
+
+        // Sleep recommendation should be > 0 right after stepping when leftover alpha is small.
+        T.IsTrue(host.RecommendedSleepMs() > 0)
+
+        // Advance past next 16.67 ms boundary -> 1 more tick hits MaxTicks == 4 -> ShouldStop true.
+        int due2 = host.BeginFrame((long)67500)
+        T.AreEqual(due2, 1)
+        host.RecordTick(0.003, 12)
+        T.IsTrue(host.ShouldStop())
+    }
+}

@@ -1,0 +1,83 @@
+// Server-only enemy position history for lag-compensated hit validation
+// (Multiplayer.md section 11: ~1 s history, hard 200 ms / 12-tick rewind limit).
+
+QuaxelLagCompSample
+{
+    uint32 Tick
+    uint32 EnemyNetId
+    vec3 Position
+    float HitRadius
+    bool Alive
+}
+
+QuaxelLagCompHistory
+{
+    // 64 ticks (~1.06 s at 60 Hz) of retained history.
+    int HistoryWindowTicks = 64
+    // Hard cap: 12 ticks = 200 ms at 60 Hz so high-ping clients cannot hit far in the past.
+    int MaxRewindTicks = 12
+    -QuaxelLagCompSample [] Samples
+
+    Reset()
+    {
+        while Samples.Len > 0 { Samples-- }
+    }
+
+    int SampleCount() { return (int)Samples.Len }
+
+    // Records an enemy's authoritative position at `tick` and evicts expired history.
+    Record(uint32 tick, uint32 enemyNetId, vec3 position, float hitRadius, bool alive)
+    {
+        QuaxelLagCompSample s
+        s.Tick = tick
+        s.EnemyNetId = enemyNetId
+        s.Position = position
+        s.HitRadius = hitRadius
+        s.Alive = alive
+        Samples += s
+    }
+
+    PruneOlderThan(uint32 currentTick)
+    {
+        if currentTick <= (uint32)HistoryWindowTicks { return }
+        uint32 cutoff = currentTick - (uint32)HistoryWindowTicks
+        for i : (int)Samples.Len - 1; i >= 0; i-- {
+            if Samples[i].Tick < cutoff {
+                int last = (int)Samples.Len - 1
+                if i != last { Samples[i] = Samples[last] }
+                Samples--
+            }
+        }
+    }
+
+    // Queries an enemy's position rewound by `requestedRewindTicks` (clamped to [0, MaxRewindTicks]).
+    // Returns false if no alive sample exists at the evaluated tick.
+    bool QueryAtRewind(uint32 enemyNetId, uint32 serverTick, int requestedRewindTicks, vec3& outPosition, float& outRadius, uint32& outEvaluatedTick)
+    {
+        int rewind = Math.Clamp(requestedRewindTicks, 0, MaxRewindTicks)
+        uint32 targetTick = serverTick > (uint32)rewind ? serverTick - (uint32)rewind | (uint32)0
+        outEvaluatedTick = targetTick
+
+        // Prefer exact tick match; fall back to the nearest earlier sample within HistoryWindowTicks.
+        int bestIdx = -1
+        uint32 bestTick = (uint32)0
+        for i : 0; i < Samples.Len; i++ {
+            if Samples[i].EnemyNetId != enemyNetId { continue }
+            if Samples[i].Tick == targetTick {
+                if !Samples[i].Alive { return false }
+                outPosition = Samples[i].Position
+                outRadius = Samples[i].HitRadius
+                return true
+            }
+            if Samples[i].Tick < targetTick && (bestIdx < 0 || Samples[i].Tick > bestTick) {
+                bestIdx = (int)i
+                bestTick = Samples[i].Tick
+            }
+        }
+        if bestIdx < 0 || !Samples[bestIdx].Alive { return false }
+        outPosition = Samples[bestIdx].Position
+        outRadius = Samples[bestIdx].HitRadius
+        outEvaluatedTick = Samples[bestIdx].Tick
+        return true
+    }
+}

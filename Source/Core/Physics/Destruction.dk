@@ -522,7 +522,7 @@ QuaxelTerrain
         for s : 0; s < seedCount; s++ {
             int count = clumpCounts[s]
             if count == 0 { continue }
-            bool canSpawn = spawned < maxToSpawn && count >= mat.MinClumpVoxels
+            bool canSpawn = SpawnDebris && spawned < maxToSpawn && count >= mat.MinClumpVoxels
             int spawnedNode = 0
             if canSpawn {
                 int cMinX = 2147483647
@@ -570,7 +570,7 @@ QuaxelTerrain
                     }
                 }
             }
-            if spawnedNode == 0 && particleBursts < 3 {
+            if SpawnDebris && spawnedNode == 0 && particleBursts < 3 {
                 EmitPulverizedParticles(world, baseOrigin + baseOrientation.Rotate(seeds[s] * voxelSize), vec3(0.0, 1.0, 0.0), vColor[0], count)
                 particleBursts++
             }
@@ -854,7 +854,7 @@ QuaxelTerrain
             handled[best] = true
             int off = islandStart[best]
             int len = islandLen[best]
-            if spawned < maxClumps && len >= mat.MinClumpVoxels {
+            if SpawnDebris && spawned < maxClumps && len >= mat.MinClumpVoxels {
                 int [] ix
                 int [] iy
                 int [] iz
@@ -867,7 +867,7 @@ QuaxelTerrain
                 }
                 spawned += SpawnVoxelClumps(world, req, mat, gridOrigin, worldOrient, vox, ix, iy, iz, ic, maxClumps - spawned, recordMap, clumpMap)
             } else {
-                if overflowParticles < 3 {
+                if SpawnDebris && overflowParticles < 3 {
                     vec3 mid = VoxelCenterWorld(volModel, dims, (float)allX[off] + 0.5, (float)allY[off] + 0.5, (float)allZ[off] + 0.5)
                     EmitPulverizedParticles(world, mid, vec3(0.0, 1.0, 0.0), allC[off], len)
                     overflowParticles++
@@ -942,7 +942,7 @@ QuaxelTerrain
     // own independent dynamic rigid-body clump (for ReparentOrPhysics policy).
     -PromoteChildToPhysicsBody(QuaxelWorld& world, int childNode, QuaxelBreakRequest req, QuaxelDestructibleMaterial mat)
     {
-        if !world.Has(childNode, QuaxelComponents.Voxels) || !world.Has(childNode, QuaxelComponents.Transform) {
+        if !SpawnDebris || !world.Has(childNode, QuaxelComponents.Voxels) || !world.Has(childNode, QuaxelComponents.Transform) {
             world.DestroyNode(childNode)
             return
         }
@@ -1192,7 +1192,7 @@ QuaxelTerrain
         result.ClumpsSpawned += detached
         clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - detached)
 
-        if req.CarveToDebris && clumpBudgetRemaining > 0 {
+        if SpawnDebris && req.CarveToDebris && clumpBudgetRemaining > 0 {
             int carvedClumps = SpawnVoxelClumps(world, req, mat, gridOrigin, worldOrient, vox, carvedX, carvedY, carvedZ, carvedC, Math.Min(4, clumpBudgetRemaining), trackAttachments, clumpMap)
             result.ClumpsSpawned += carvedClumps
             clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - carvedClumps)
@@ -1205,8 +1205,10 @@ QuaxelTerrain
                     clumpMap.DestNode += 0
                 }
             }
-            vec3 mid = hitSum * (1.0 / (float)Math.Max(1, hitSamples))
-            EmitPulverizedParticles(world, mid, vec3(0.0, 1.0, 0.0), carvedC[0], (int)carvedC.Len)
+            if SpawnDebris {
+                vec3 mid = hitSum * (1.0 / (float)Math.Max(1, hitSamples))
+                EmitPulverizedParticles(world, mid, vec3(0.0, 1.0, 0.0), carvedC[0], (int)carvedC.Len)
+            }
         }
 
         if trackAttachments {
@@ -1397,7 +1399,7 @@ QuaxelTerrain
                     }
                 }
             }
-            if tVx.Len > 0 && clumpBudgetRemaining > 0 {
+            if SpawnDebris && tVx.Len > 0 && clumpBudgetRemaining > 0 {
                 int soilSpawned = SpawnConnectedTopsoilClumps(world, req, lastTerrainMat, tVx, tVy, tVz, tVc, Math.Min(5, clumpBudgetRemaining))
                 result.ClumpsSpawned += soilSpawned
                 clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - soilSpawned)
@@ -1405,72 +1407,77 @@ QuaxelTerrain
         }
 
         // 3. Interact with existing dynamic rigid bodies (wake, push, or secondary-shatter
-        // with full ECS attachment reconciliation!).
-        int [] hitBodies
-        CollectBodiesInBox(minW, maxW, hitBodies)
-        for i : 0; i < hitBodies.Len; i++ {
-            int b = hitBodies[i]
-            if !PhysicsBodies[b].Alive { continue }
-            vec3 pos = PhysicsBodies[b].Position
-            if !PointInBreakRequest(req, pos, 0.5) { continue }
-            WakeBody(b)
-            result.BodiesWoken++
-            result.HitAnything = true
-            result.HitMaterialFlags |= PhysicsBodies[b].MaterialFlags
-            hitSum = hitSum + pos
-            hitSamples++
+        // with full ECS attachment reconciliation!). Servers with SpawnDebris = false skip
+        // cosmetic debris entirely (Multiplayer.md section 10.3).
+        if SpawnDebris {
+            int [] hitBodies
+            CollectBodiesInBox(minW, maxW, hitBodies)
+            for i : 0; i < hitBodies.Len; i++ {
+                int b = hitBodies[i]
+                if !PhysicsBodies[b].Alive { continue }
+                vec3 pos = PhysicsBodies[b].Position
+                if !PointInBreakRequest(req, pos, 0.5) { continue }
+                WakeBody(b)
+                result.BodiesWoken++
+                result.HitAnything = true
+                result.HitMaterialFlags |= PhysicsBodies[b].MaterialFlags
+                hitSum = hitSum + pos
+                hitSamples++
 
-            vec3 addLin = vec3(0.0, 0.0, 0.0)
-            vec3 addAng = vec3(0.0, 0.0, 0.0)
-            ComputeBreakImpulse(req, pos, b * 29 + 7, addLin, addAng)
-            if req.BreakPower >= PhysicsBodies[b].Hardness + 6 && PhysicsBodies[b].VoxelCount >= 16 && clumpBudgetRemaining > 0 {
-                int bNode = PhysicsBodies[b].Node
-                int bVol = PhysicsBodies[b].Volume
-                float bVox = PhysicsBodies[b].VoxelSize
-                quat bOrient = PhysicsBodies[b].Orientation
-                ivec3 dims = world.VolumeCells(bVol)
-                int [] sX
-                int [] sY
-                int [] sZ
-                int [] sC
-                for z : 0; z < dims.Z; z++ | y : 0; y < dims.Y; y++ | x : 0; x < dims.X; x++ {
-                    int color = world.GetVoxel(bVol, x, y, z)
-                    if color < 0 { continue }
-                    sX += x
-                    sY += y
-                    sZ += z
-                    sC += color
+                vec3 addLin = vec3(0.0, 0.0, 0.0)
+                vec3 addAng = vec3(0.0, 0.0, 0.0)
+                ComputeBreakImpulse(req, pos, b * 29 + 7, addLin, addAng)
+                if req.BreakPower >= PhysicsBodies[b].Hardness + 6 && PhysicsBodies[b].VoxelCount >= 16 && clumpBudgetRemaining > 0 {
+                    int bNode = PhysicsBodies[b].Node
+                    int bVol = PhysicsBodies[b].Volume
+                    float bVox = PhysicsBodies[b].VoxelSize
+                    quat bOrient = PhysicsBodies[b].Orientation
+                    ivec3 dims = world.VolumeCells(bVol)
+                    int [] sX
+                    int [] sY
+                    int [] sZ
+                    int [] sC
+                    for z : 0; z < dims.Z; z++ | y : 0; y < dims.Y; y++ | x : 0; x < dims.X; x++ {
+                        int color = world.GetVoxel(bVol, x, y, z)
+                        if color < 0 { continue }
+                        sX += x
+                        sY += y
+                        sZ += z
+                        sC += color
+                    }
+                    QuaxelDestructibleMaterial subMat
+                    subMat.MaterialFlags = PhysicsBodies[b].MaterialFlags
+                    subMat.Hardness = PhysicsBodies[b].Hardness
+                    subMat.Restitution = PhysicsBodies[b].Restitution
+                    subMat.Friction = PhysicsBodies[b].Friction
+                    subMat.MinClumpVoxels = 3
+                    subMat.MaxClumpSpan = Math.Max(3, Math.Max(dims.X, Math.Max(dims.Y, dims.Z)) / 2)
+                    vec3 bOrigin = pos - bOrient.Rotate(vec3((float)dims.X * bVox * 0.5, (float)dims.Y * bVox * 0.5, (float)dims.Z * bVox * 0.5))
+                    bool trackAttachments = HasAnyNodeAttachments(world, bNode)
+                    QuaxelDetachedClumpMap subMap
+                    QuaxelBreakRequest subReq = req
+                    subReq.ClumpSize = subMat.MaxClumpSpan
+                    int subSpawned = SpawnVoxelClumps(world, subReq, subMat, bOrigin, bOrient, bVox, sX, sY, sZ, sC, Math.Min(4, clumpBudgetRemaining), trackAttachments, subMap)
+                    result.ClumpsSpawned += subSpawned
+                    clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - subSpawned)
+                    if trackAttachments {
+                        ReconcileNodeAttachments(world, bNode, -1, dims, subReq, subMat, subMap)
+                    }
+                    DestroyPhysicsBody(world, b)
+                } else {
+                    PhysicsBodies[b].LinearVelocity = PhysicsBodies[b].LinearVelocity + addLin
+                    PhysicsBodies[b].AngularVelocity = PhysicsBodies[b].AngularVelocity + addAng
                 }
-                QuaxelDestructibleMaterial subMat
-                subMat.MaterialFlags = PhysicsBodies[b].MaterialFlags
-                subMat.Hardness = PhysicsBodies[b].Hardness
-                subMat.Restitution = PhysicsBodies[b].Restitution
-                subMat.Friction = PhysicsBodies[b].Friction
-                subMat.MinClumpVoxels = 3
-                subMat.MaxClumpSpan = Math.Max(3, Math.Max(dims.X, Math.Max(dims.Y, dims.Z)) / 2)
-                vec3 bOrigin = pos - bOrient.Rotate(vec3((float)dims.X * bVox * 0.5, (float)dims.Y * bVox * 0.5, (float)dims.Z * bVox * 0.5))
-                bool trackAttachments = HasAnyNodeAttachments(world, bNode)
-                QuaxelDetachedClumpMap subMap
-                QuaxelBreakRequest subReq = req
-                subReq.ClumpSize = subMat.MaxClumpSpan
-                int subSpawned = SpawnVoxelClumps(world, subReq, subMat, bOrigin, bOrient, bVox, sX, sY, sZ, sC, Math.Min(4, clumpBudgetRemaining), trackAttachments, subMap)
-                result.ClumpsSpawned += subSpawned
-                clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - subSpawned)
-                if trackAttachments {
-                    ReconcileNodeAttachments(world, bNode, -1, dims, subReq, subMat, subMap)
-                }
-                DestroyPhysicsBody(world, b)
-            } else {
-                PhysicsBodies[b].LinearVelocity = PhysicsBodies[b].LinearVelocity + addLin
-                PhysicsBodies[b].AngularVelocity = PhysicsBodies[b].AngularVelocity + addAng
             }
         }
 
         // 4. Wake any sleeping debris in affected terrain chunks.
         if result.HitAnything {
             result.HitCenter = hitSamples > 0 ? hitSum * (1.0 / (float)hitSamples) | BreakRequestCenter(req)
-            float wakeR = Math.Max(1.2, Math.Max(maxW.X - minW.X, maxW.Z - minW.Z) * 0.65)
-            result.BodiesWoken += WakePhysicsRegion(result.HitCenter, wakeR)
+            if SpawnDebris {
+                float wakeR = Math.Max(1.2, Math.Max(maxW.X - minW.X, maxW.Z - minW.Z) * 0.65)
+                result.BodiesWoken += WakePhysicsRegion(result.HitCenter, wakeR)
+            }
         }
         return result
     }

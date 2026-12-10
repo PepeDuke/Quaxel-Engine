@@ -1,0 +1,203 @@
+// Shared multi-entity snapshot types and bit-level delta encoder/decoder
+// (Multiplayer.md section 16). Stationary entities encode as ~2 bytes against
+// the last snapshot the client acknowledged.
+
+QuaxelSnapshotFields : uint16
+#@{
+    None: 0,
+    Position: 1 << 0,
+    Velocity: 1 << 1,
+    Yaw: 1 << 2,
+    Teleport: 1 << 3,
+    Flags: 1 << 4
+}
+
+// Replicated state for one entity at a server snapshot tick.
+QuaxelEntitySnapshot
+{
+    uint32 NetId
+    uint16 ArchetypeId
+    vec3 Position
+    vec3 Velocity
+    uint16 Yaw
+    uint16 TeleportCounter
+    uint16 Flags
+}
+
+QuaxelSnapshotFrameHeader
+{
+    uint32 SnapshotSeq
+    // 0 when encoded as a full baseline snapshot; otherwise the client-acked seq diffed against.
+    uint32 BaseSnapshotSeq
+    uint32 ServerTick
+    uint16 EntityCount
+}
+
+QuaxelSnapshotDelta
+#{
+    uint16 ComputeMask(QuaxelEntitySnapshot baseline, QuaxelEntitySnapshot current)
+    {
+        uint16 mask = (uint16)0
+        vec3 dp = current.Position - baseline.Position
+        if dp.Length() >= 0.001 { mask = mask | (uint16)QuaxelSnapshotFields.Position }
+        vec3 dv = current.Velocity - baseline.Velocity
+        if dv.Length() >= 0.01 { mask = mask | (uint16)QuaxelSnapshotFields.Velocity }
+        if current.Yaw != baseline.Yaw { mask = mask | (uint16)QuaxelSnapshotFields.Yaw }
+        if current.TeleportCounter != baseline.TeleportCounter { mask = mask | (uint16)QuaxelSnapshotFields.Teleport }
+        if current.Flags != baseline.Flags { mask = mask | (uint16)QuaxelSnapshotFields.Flags }
+        return mask
+    }
+}
+
+QuaxelSnapshotCodec
+#{
+    WriteHeader(QuaxelNetBitWriter& w, QuaxelSnapshotFrameHeader header)
+    {
+        w.WriteVarU32(header.SnapshotSeq)
+        w.WriteVarU32(header.BaseSnapshotSeq)
+        w.WriteVarU32(header.ServerTick)
+        w.WriteU16(header.EntityCount)
+    }
+
+    QuaxelSnapshotFrameHeader ReadHeader(QuaxelNetBitReader& r, uint8 [1200]& data)
+    {
+        QuaxelSnapshotFrameHeader header
+        header.SnapshotSeq = r.ReadVarU32(data)
+        header.BaseSnapshotSeq = r.ReadVarU32(data)
+        header.ServerTick = r.ReadVarU32(data)
+        header.EntityCount = r.ReadU16(data)
+        return header
+    }
+
+    // Encodes one entity either in full (new to this client) or as a bitmasked delta
+    // relative to `baseline`.
+    WriteEntity(QuaxelNetBitWriter& w, vec3 origin, bool hasBaseline, QuaxelEntitySnapshot baseline, QuaxelEntitySnapshot current)
+    {
+        w.WriteVarU32(current.NetId)
+        bool isFull = !hasBaseline
+        w.WriteBool(isFull)
+        if isFull {
+            w.WriteU16(current.ArchetypeId)
+            w.WritePositionMm(current.Position, origin)
+            w.WriteVelocityCm(current.Velocity)
+            w.WriteU16(current.Yaw)
+            w.WriteU16(current.TeleportCounter)
+            w.WriteU16(current.Flags)
+            return
+        }
+
+        uint16 mask = QuaxelSnapshotDelta.ComputeMask(baseline, current)
+        w.WriteBits((uint32)mask, 5)
+        if (mask & (uint16)QuaxelSnapshotFields.Position) != (uint16)0 {
+            w.WritePositionMm(current.Position, origin)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Velocity) != (uint16)0 {
+            w.WriteVelocityCm(current.Velocity)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Yaw) != (uint16)0 {
+            w.WriteU16(current.Yaw)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Teleport) != (uint16)0 {
+            w.WriteU16(current.TeleportCounter)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Flags) != (uint16)0 {
+            w.WriteU16(current.Flags)
+        }
+    }
+
+    // Decodes one entity, applying delta fields on top of `baseline` when `isFull == false`.
+    QuaxelEntitySnapshot ReadEntity(QuaxelNetBitReader& r, uint8 [1200]& data, vec3 origin, bool hasBaseline, QuaxelEntitySnapshot baseline, bool& outWasFull, uint16& outMask)
+    {
+        QuaxelEntitySnapshot entity = hasBaseline ? baseline | QuaxelEntitySnapshot()
+        entity.NetId = r.ReadVarU32(data)
+        outWasFull = r.ReadBool(data)
+        if outWasFull {
+            outMask = (uint16)31
+            entity.ArchetypeId = r.ReadU16(data)
+            entity.Position = r.ReadPositionMm(data, origin)
+            entity.Velocity = r.ReadVelocityCm(data)
+            entity.Yaw = r.ReadU16(data)
+            entity.TeleportCounter = r.ReadU16(data)
+            entity.Flags = r.ReadU16(data)
+            return entity
+        }
+
+        uint16 mask = (uint16)r.ReadBits(data, 5)
+        outMask = mask
+        if (mask & (uint16)QuaxelSnapshotFields.Position) != (uint16)0 {
+            entity.Position = r.ReadPositionMm(data, origin)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Velocity) != (uint16)0 {
+            entity.Velocity = r.ReadVelocityCm(data)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Yaw) != (uint16)0 {
+            entity.Yaw = r.ReadU16(data)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Teleport) != (uint16)0 {
+            entity.TeleportCounter = r.ReadU16(data)
+        }
+        if (mask & (uint16)QuaxelSnapshotFields.Flags) != (uint16)0 {
+            entity.Flags = r.ReadU16(data)
+        }
+        return entity
+    }
+}
+T{
+    DeltaMaskIsZeroForStationaryEntity()
+    {
+        QuaxelEntitySnapshot a
+        a.NetId = (uint32)1
+        a.Position = vec3(2.0, 0.0, 3.0)
+        a.Yaw = (uint16)1000
+        QuaxelEntitySnapshot b = a
+        T.AreEqual((int)QuaxelSnapshotDelta.ComputeMask(a, b), 0)
+
+        b.Position = vec3(2.5, 0.0, 3.0)
+        uint16 mask = QuaxelSnapshotDelta.ComputeMask(a, b)
+        T.IsTrue((mask & (uint16)QuaxelSnapshotFields.Position) != (uint16)0)
+        T.IsTrue((mask & (uint16)QuaxelSnapshotFields.Yaw) == (uint16)0)
+    }
+
+    DeltaCodecCompressesStationaryHubEntitiesTightly()
+    {
+        vec3 origin = vec3(0.0, 0.0, 0.0)
+        QuaxelEntitySnapshot base
+        base.NetId = (uint32)5
+        base.ArchetypeId = (uint16)1
+        base.Position = vec3(12.345, 0.0, -7.89)
+        base.Velocity = vec3(0.0, 0.0, 0.0)
+        base.Yaw = (uint16)4096
+
+        QuaxelNetBitWriter fullW
+        QuaxelSnapshotCodec.WriteEntity(fullW, origin, false, base, base)
+        fullW.Flush()
+
+        QuaxelNetBitWriter deltaW
+        QuaxelSnapshotCodec.WriteEntity(deltaW, origin, true, base, base)
+        deltaW.Flush()
+
+        // Unchanged entity compresses from ~19 bytes down to 2 bytes (NetId + isFull + 5-bit mask).
+        T.IsTrue(deltaW.ByteLength <= 3)
+        T.IsTrue(deltaW.ByteLength < fullW.ByteLength)
+
+        QuaxelEntitySnapshot moved = base
+        moved.Position = vec3(12.845, 0.0, -7.89)
+        moved.Velocity = vec3(3.0, 0.0, 0.0)
+        QuaxelNetBitWriter moveW
+        QuaxelSnapshotCodec.WriteEntity(moveW, origin, true, base, moved)
+        moveW.Flush()
+
+        QuaxelNetBitReader r
+        r.Begin(moveW.ByteLength)
+        bool wasFull = true
+        uint16 mask = (uint16)0
+        QuaxelEntitySnapshot decoded = QuaxelSnapshotCodec.ReadEntity(r, moveW.Data, origin, true, base, wasFull, mask)
+        T.IsFalse(r.Failed)
+        T.IsFalse(wasFull)
+        T.IsTrue((mask & (uint16)QuaxelSnapshotFields.Position) != (uint16)0)
+        T.IsTrue((mask & (uint16)QuaxelSnapshotFields.Velocity) != (uint16)0)
+        T.IsTrue((mask & (uint16)QuaxelSnapshotFields.Yaw) == (uint16)0)
+        T.IsTrue((decoded.Position - moved.Position).Length() < 0.002)
+        T.AreEqual((int)decoded.Yaw, (int)base.Yaw)
+    }
+}

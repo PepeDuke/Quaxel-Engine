@@ -1,0 +1,71 @@
+name: Linux
+
+# The dedicated server runs on Linux (Docs/Multiplayer.md section 20). This
+# builds Duck from source and runs the headless, server, loopback and mock
+# tests there, including Tests/Determinism.dk: destruction and physics hashes
+# recorded on Windows, which Linux must reproduce bit for bit.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  headless:
+    name: headless ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      # The LLVM release Duck's own CI uses.
+      LLVM_VERSION: 23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Quaxel-Engine
+
+      # Duck sits beside Quaxel, where build.ps1 and Tools/Qvoxc look for it.
+      # A private Duck repository needs a token that can read it, stored as the
+      # DUCK_TOKEN secret.
+      - uses: actions/checkout@v4
+        with:
+          repository: PepeDuke/Duck
+          path: Duck
+          token: ${{ secrets.DUCK_TOKEN || github.token }}
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build python3 lsb-release wget gnupg software-properties-common
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh "$LLVM_VERSION"
+          echo "CC=clang-$LLVM_VERSION" >> "$GITHUB_ENV"
+          echo "CXX=clang++-$LLVM_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build Duck
+        run: |
+          cmake -S Duck -B Duck/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            -DDUCK_CLANG="$(command -v clang-$LLVM_VERSION)"
+          cmake --build Duck/build
+          chmod +x Duck/duck
+
+      - name: Bake the test fixtures
+        run: python3 Quaxel-Engine/Tools/Qvoxc/compile.py Quaxel-Engine/Tests/Fixtures --duck-root Duck
+
+      - name: Server and headless tests
+        working-directory: Quaxel-Engine
+        run: ../Duck/duck test Quaxel.Server.dkp --profile debug
+
+      - name: Loopback tests
+        working-directory: Quaxel-Engine
+        run: ../Duck/duck test Tests/NetLoopback.dkp --profile debug
+
+      - name: Mock platform tests
+        working-directory: Quaxel-Engine
+        run: ../Duck/duck test Tests/Mock.dkp --profile debug

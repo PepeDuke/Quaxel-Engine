@@ -1,0 +1,130 @@
+// Server-only per-player command jitter buffer (Multiplayer.md section 7.2).
+// Enforces exactly one command per server tick (blocking speed hacks), drops
+// stale ticks, caps future buffering, and repeats the last command without
+// button edges for up to 6 missing ticks before falling back to an empty command.
+
+QuaxelCommandSlot
+{
+    bool Occupied
+    QuaxelPlayerCommand Command
+}
+
+QuaxelServerCommandBuffer
+{
+    // Hard buffer cap: prevents clients from queueing unbounded future commands.
+    -QuaxelCommandSlot [32] Slots
+    -QuaxelPlayerCommand LastExecuted
+    -bool HasExecuted
+    -int ConsecutiveGuesses
+    uint32 LastProcessedTick
+    int TotalGuessedTicks
+    int DroppedStaleCount
+    int DroppedOverflowCount
+
+    Reset(uint32 startTick)
+    {
+        for i : 0; i < Slots.Len; i++ { Slots[i].Occupied = false }
+        QuaxelPlayerCommand empty
+        LastExecuted = empty
+        HasExecuted = false
+        ConsecutiveGuesses = 0
+        LastProcessedTick = startTick
+        TotalGuessedTicks = 0
+        DroppedStaleCount = 0
+        DroppedOverflowCount = 0
+    }
+
+    // Inserts a received command. Returns true if stored in the jitter buffer.
+    bool Push(QuaxelPlayerCommand command)
+    {
+        if command.Tick <= LastProcessedTick {
+            DroppedStaleCount++
+            return false
+        }
+        uint32 ahead = command.Tick - LastProcessedTick
+        if ahead > (uint32)Slots.Len {
+            DroppedOverflowCount++
+            return false
+        }
+        int slot = (int)(command.Tick & (uint32)31)
+        if Slots[slot].Occupied && Slots[slot].Command.Tick == command.Tick {
+            return false
+        }
+        Slots[slot].Occupied = true
+        Slots[slot].Command = command
+        return true
+    }
+
+    // Number of buffered future commands currently waiting to run.
+    int Depth()
+    {
+        int count = 0
+        for i : 0; i < Slots.Len; i++ {
+            if Slots[i].Occupied && Slots[i].Command.Tick > LastProcessedTick {
+                count++
+            }
+        }
+        return count
+    }
+
+    // Consumes exactly one command for `expectedTick`. Sets `wasGuessed` when no real command arrived.
+    QuaxelPlayerCommand Consume(uint32 expectedTick, bool& wasGuessed)
+    {
+        int slot = (int)(expectedTick & (uint32)31)
+        if Slots[slot].Occupied && Slots[slot].Command.Tick == expectedTick {
+            QuaxelPlayerCommand cmd = Slots[slot].Command
+            Slots[slot].Occupied = false
+            LastExecuted = cmd
+            HasExecuted = true
+            ConsecutiveGuesses = 0
+            if expectedTick > LastProcessedTick { LastProcessedTick = expectedTick }
+            wasGuessed = false
+            return cmd
+        }
+
+        wasGuessed = true
+        TotalGuessedTicks++
+        if expectedTick > LastProcessedTick { LastProcessedTick = expectedTick }
+
+        if HasExecuted && ConsecutiveGuesses < QuaxelNetConstants.MaxGuessedCommandTicks {
+            ConsecutiveGuesses++
+            QuaxelPlayerCommand repeated = LastExecuted.WithoutEdges()
+            repeated.Tick = expectedTick
+            return repeated
+        }
+
+        QuaxelPlayerCommand idle
+        idle.Tick = expectedTick
+        return idle
+    }
+}
+T{
+    JitterBufferConsumesInOrderAndRepeatsWithoutEdges()
+    {
+        QuaxelServerCommandBuffer buffer
+        buffer.Reset((uint32)0)
+
+        QuaxelPlayerCommand c1
+        c1.Tick = (uint32)1
+        c1.MoveX = (int16)16000
+        c1.Buttons = (uint16)QuaxelCommandButtons.Dash
+        T.IsTrue(buffer.Push(c1))
+        T.AreEqual(buffer.Depth(), 1)
+
+        bool guessed = false
+        QuaxelPlayerCommand out1 = buffer.Consume((uint32)1, guessed)
+        T.IsFalse(guessed)
+        T.AreEqual((int)out1.MoveX, 16000)
+        T.AreEqual((int)out1.Buttons, (int)QuaxelCommandButtons.Dash)
+
+        // Missing tick 2 repeats movement but clears button edges.
+        QuaxelPlayerCommand out2 = buffer.Consume((uint32)2, guessed)
+        T.IsTrue(guessed)
+        T.AreEqual((int)out2.MoveX, 16000)
+        T.AreEqual((int)out2.Buttons, 0)
+
+        // Already-simulated tick is rejected.
+        T.IsFalse(buffer.Push(c1))
+        T.AreEqual(buffer.DroppedStaleCount, 1)
+    }
+}

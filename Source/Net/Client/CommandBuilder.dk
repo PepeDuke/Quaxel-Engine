@@ -1,0 +1,65 @@
+// Client-only command builder: turns device input, camera-resolved world move
+// direction and cursor aim into a quantized QuaxelPlayerCommand (Multiplayer.md section 5).
+
+QuaxelCommandBuilder
+{
+    -uint16 PreviousButtons
+    -uint8 ActionSeq
+
+    Reset()
+    {
+        PreviousButtons = (uint16)0
+        ActionSeq = (uint8)0
+    }
+
+    // Builds one world-space command for `tick`. Any newly pressed button advances ActionSeq.
+    QuaxelPlayerCommand Build(uint32 tick, vec3 worldMove, float aimYawRadians, float aimDistanceMeters, uint16 buttons)
+    {
+        uint16 newPresses = buttons & ~PreviousButtons
+        if newPresses != (uint16)0 { ActionSeq = (uint8)((ActionSeq + (uint8)1) & (uint8)255) }
+        PreviousButtons = buttons
+
+        vec3 planar = vec3(worldMove.X, 0.0, worldMove.Z)
+        float len = planar.Length()
+        if len > 1.0 { planar = planar / len }
+
+        int cm = (int)Math.Round(Math.Clamp(aimDistanceMeters, 0.0, 655.35) * 100.0)
+        if cm < 0 { cm = 0 }
+        if cm > 65535 { cm = 65535 }
+
+        QuaxelPlayerCommand cmd
+        cmd.Tick = tick
+        cmd.MoveX = QuaxelPlayerCommand.QuantizeAxis(planar.X)
+        cmd.MoveZ = QuaxelPlayerCommand.QuantizeAxis(planar.Z)
+        cmd.AimYaw = QuaxelPlayerCommand.QuantizeYaw(aimYawRadians)
+        cmd.AimDistance = (uint16)cm
+        cmd.Buttons = buttons
+        cmd.ActionSeq = ActionSeq
+        return cmd
+    }
+
+    // Convenience helper for standard WASD movement without camera rotation (tests / fallback).
+    QuaxelPlayerCommand BuildFromKeys(uint32 tick, QuaxelInputState& input, float aimYawRadians, float aimDistanceMeters, uint16 buttons)
+    {
+        vec3 move = vec3(input.Axis(QuaxelKey.D, QuaxelKey.A), 0.0, input.Axis(QuaxelKey.W, QuaxelKey.S))
+        return Build(tick, move, aimYawRadians, aimDistanceMeters, buttons)
+    }
+}
+T{
+    ActionSeqAdvancesOnlyOnNewButtonEdges()
+    {
+        QuaxelCommandBuilder builder
+        uint16 dash = (uint16)QuaxelCommandButtons.Dash
+        QuaxelPlayerCommand c0 = builder.Build((uint32)1, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+        QuaxelPlayerCommand c1 = builder.Build((uint32)2, vec3(1.0, 0.0, 0.0), 0.0, 0.0, dash)
+        QuaxelPlayerCommand c2 = builder.Build((uint32)3, vec3(1.0, 0.0, 0.0), 0.0, 0.0, dash)
+        QuaxelPlayerCommand c3 = builder.Build((uint32)4, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+        QuaxelPlayerCommand c4 = builder.Build((uint32)5, vec3(1.0, 0.0, 0.0), 0.0, 0.0, dash)
+
+        T.AreEqual((int)c0.ActionSeq, 0)
+        T.AreEqual((int)c1.ActionSeq, 1)
+        T.AreEqual((int)c2.ActionSeq, 1)
+        T.AreEqual((int)c3.ActionSeq, 1)
+        T.AreEqual((int)c4.ActionSeq, 2)
+    }
+}

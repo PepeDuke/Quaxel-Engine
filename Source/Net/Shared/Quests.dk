@@ -1,0 +1,112 @@
+// Quest messages (Multiplayer.md section 13). A client sends only what its
+// player did: a reply chosen talking with someone (QuestTalk). The server
+// checks it and the ledger decides whether it is a valid quest step; the
+// client then hears each step the ledger moved (QuestUpdate) and nothing
+// else moves its quests online.
+
+// A reply chosen talking with someone or something. Subject and Choice are the
+// game's ids (the subject's person or thing, the reply).
+QuaxelQuestTalk
+{
+    uint32 Subject
+    uint32 Choice
+}
+
+// One step of the player's quest, as the ledger moved it.
+QuaxelQuestNotice
+{
+    uint32 QuestId
+    int Step
+    int Count
+    bool StepDone
+    uint32 StepsDone
+    bool Completed
+}
+
+QuaxelQuestCodec
+#{
+    #int TalkLength = 8
+    #int NoticeLength = 18
+
+    -WriteU32(uint8 [256]& buf, int at, uint32 v)
+    {
+        buf[at] = (uint8)(v & (uint32)255)
+        buf[at + 1] = (uint8)((v >> (uint32)8) & (uint32)255)
+        buf[at + 2] = (uint8)((v >> (uint32)16) & (uint32)255)
+        buf[at + 3] = (uint8)((v >> (uint32)24) & (uint32)255)
+    }
+
+    -uint32 ReadU32(uint8 [256]& buf, int at)
+    {
+        return (uint32)buf[at] | ((uint32)buf[at + 1] << (uint32)8) | ((uint32)buf[at + 2] << (uint32)16) | ((uint32)buf[at + 3] << (uint32)24)
+    }
+
+    int EncodeTalk(QuaxelQuestTalk talk, uint8 [256]& outBuf)
+    {
+        WriteU32(outBuf, 0, talk.Subject)
+        WriteU32(outBuf, 4, talk.Choice)
+        return QuaxelQuestCodec.TalkLength
+    }
+
+    bool DecodeTalk(uint8 [256]& buf, int length, QuaxelQuestTalk& outTalk)
+    {
+        if length != QuaxelQuestCodec.TalkLength { return false }
+        outTalk.Subject = ReadU32(buf, 0)
+        outTalk.Choice = ReadU32(buf, 4)
+        return outTalk.Subject != (uint32)0
+    }
+
+    int EncodeNotice(QuaxelQuestNotice notice, uint8 [256]& outBuf)
+    {
+        WriteU32(outBuf, 0, notice.QuestId)
+        WriteU32(outBuf, 4, (uint32)notice.Step)
+        WriteU32(outBuf, 8, (uint32)notice.Count)
+        WriteU32(outBuf, 12, notice.StepsDone)
+        outBuf[16] = notice.StepDone ? (uint8)1 | (uint8)0
+        outBuf[17] = notice.Completed ? (uint8)1 | (uint8)0
+        return QuaxelQuestCodec.NoticeLength
+    }
+
+    bool DecodeNotice(uint8 [256]& buf, int length, QuaxelQuestNotice& outNotice)
+    {
+        if length != QuaxelQuestCodec.NoticeLength { return false }
+        outNotice.QuestId = ReadU32(buf, 0)
+        outNotice.Step = (int)ReadU32(buf, 4)
+        outNotice.Count = (int)ReadU32(buf, 8)
+        outNotice.StepsDone = ReadU32(buf, 12)
+        outNotice.StepDone = buf[16] != (uint8)0
+        outNotice.Completed = buf[17] != (uint8)0
+        return outNotice.QuestId != (uint32)0 && outNotice.Step >= 0 && outNotice.Step < 32
+    }
+}
+T{
+    QuestMessagesRoundTrip()
+    {
+        uint8 [256] buf
+        QuaxelQuestTalk talk
+        talk.Subject = (uint32)1007
+        talk.Choice = (uint32)42
+        int n = QuaxelQuestCodec.EncodeTalk(talk, buf)
+        QuaxelQuestTalk back
+        T.IsTrue(QuaxelQuestCodec.DecodeTalk(buf, n, back))
+        T.AreEqual(back.Subject, (uint32)1007)
+        T.AreEqual(back.Choice, (uint32)42)
+        T.IsFalse(QuaxelQuestCodec.DecodeTalk(buf, n - 1, back))
+
+        QuaxelQuestNotice notice
+        notice.QuestId = (uint32)9
+        notice.Step = 3
+        notice.Count = 2
+        notice.StepsDone = (uint32)0x15
+        notice.Completed = true
+        n = QuaxelQuestCodec.EncodeNotice(notice, buf)
+        QuaxelQuestNotice heard
+        T.IsTrue(QuaxelQuestCodec.DecodeNotice(buf, n, heard))
+        T.AreEqual(heard.QuestId, (uint32)9)
+        T.AreEqual(heard.Step, 3)
+        T.AreEqual(heard.Count, 2)
+        T.IsFalse(heard.StepDone)
+        T.AreEqual(heard.StepsDone, (uint32)0x15)
+        T.IsTrue(heard.Completed)
+    }
+}

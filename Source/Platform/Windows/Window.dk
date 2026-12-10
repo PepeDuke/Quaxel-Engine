@@ -183,6 +183,8 @@ QuaxelPlatformBackend
     {
         if window == Window {
             if message == 0x0100 || message == 0x0104 { SetKey(wParam, true) } // WM_KEYDOWN, WM_SYSKEYDOWN
+            if message == 0x0100 { QueueKey(wParam) } // Repeats while held, as the system sets.
+            if message == 0x0102 { QueueChar(wParam) } // WM_CHAR, made by TranslateMessage
             if message == 0x0101 || message == 0x0105 { SetKey(wParam, false) } // WM_KEYUP, WM_SYSKEYUP
             if message == 0x0008 { // WM_KILLFOCUS
                 ClearKeys()

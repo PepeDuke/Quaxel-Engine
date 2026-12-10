@@ -1,0 +1,141 @@
+// Server-only per-peer snapshot baseline ring and multi-entity delta encoder
+// (Multiplayer.md sections 12 and 16). Stores recent sent snapshots per client in a
+// flat entity pool indexed by SnapshotSeq so each new snapshot diffs against the
+// newest SnapshotSeq that client has acknowledged.
+
+QuaxelServerSnapshotHistory
+{
+    // 16-slot ring (~0.5-0.8 s of history at 20-30 Hz snapshot cadence).
+    -bool [16] SlotValid
+    -uint32 [16] SlotSeq
+    -uint32 [16] SlotTick
+    // Flat pool of stored entity snapshots tagged with their owning SnapshotSeq.
+    -uint32 [] PoolSeq
+    -QuaxelEntitySnapshot [] PoolEntities
+    -uint32 NextSnapshotSeq = 1
+    uint32 AckedSnapshotSeq
+
+    Reset()
+    {
+        for i : 0; i < SlotValid.Len; i++ {
+            SlotValid[i] = false
+            SlotSeq[i] = (uint32)0
+            SlotTick[i] = (uint32)0
+        }
+        while PoolSeq.Len > 0 { PoolSeq-- }
+        while PoolEntities.Len > 0 { PoolEntities-- }
+        NextSnapshotSeq = (uint32)1
+        AckedSnapshotSeq = (uint32)0
+    }
+
+    // Advances the client's acknowledged baseline if `snapshotSeq` is still in history.
+    AckSnapshot(uint32 snapshotSeq)
+    {
+        if snapshotSeq <= AckedSnapshotSeq { return }
+        if HasSnapshot(snapshotSeq) { AckedSnapshotSeq = snapshotSeq }
+    }
+
+    // Encodes `entities` into `outWriter` delta-compressed against `AckedSnapshotSeq`,
+    // and records the newly sent snapshot in the ring. Returns the new SnapshotSeq.
+    uint32 EncodeDelta(uint32 serverTick, vec3 origin, QuaxelEntitySnapshot []& entities, QuaxelNetBitWriter& outWriter)
+    {
+        outWriter.Reset()
+        uint32 seq = NextSnapshotSeq
+        NextSnapshotSeq++
+
+        bool hasBaseSeq = AckedSnapshotSeq != (uint32)0 && HasSnapshot(AckedSnapshotSeq)
+        uint32 baseSeq = hasBaseSeq ? AckedSnapshotSeq | (uint32)0
+
+        QuaxelSnapshotFrameHeader header
+        header.SnapshotSeq = seq
+        header.BaseSnapshotSeq = baseSeq
+        header.ServerTick = serverTick
+        header.EntityCount = (uint16)entities.Len
+        QuaxelSnapshotCodec.WriteHeader(outWriter, header)
+
+        int count = (int)entities.Len
+        for i : 0; i < count; i++ {
+            QuaxelEntitySnapshot current = entities[i]
+            QuaxelEntitySnapshot baseline
+            bool hasBase = hasBaseSeq && FindEntity(baseSeq, current.NetId, baseline)
+            QuaxelSnapshotCodec.WriteEntity(outWriter, origin, hasBase, baseline, current)
+        }
+        outWriter.Flush()
+
+        StoreSnapshot(seq, serverTick, entities)
+        return seq
+    }
+
+    -bool HasSnapshot(uint32 snapshotSeq)
+    {
+        int slot = (int)(snapshotSeq & (uint32)15)
+        return SlotValid[slot] && SlotSeq[slot] == snapshotSeq
+    }
+
+    -bool FindEntity(uint32 snapshotSeq, uint32 netId, QuaxelEntitySnapshot& outEntity)
+    {
+        int count = (int)PoolSeq.Len
+        for i : 0; i < count; i++ {
+            if PoolSeq[i] == snapshotSeq && PoolEntities[i].NetId == netId {
+                outEntity = PoolEntities[i]
+                return true
+            }
+        }
+        return false
+    }
+
+    -StoreSnapshot(uint32 seq, uint32 serverTick, QuaxelEntitySnapshot []& entities)
+    {
+        int slot = (int)(seq & (uint32)15)
+        if SlotValid[slot] {
+            uint32 evictedSeq = SlotSeq[slot]
+            for i : (int)PoolSeq.Len - 1; i >= 0; i-- {
+                if PoolSeq[i] == evictedSeq {
+                    int last = (int)PoolSeq.Len - 1
+                    if i != last {
+                        PoolSeq[i] = PoolSeq[last]
+                        PoolEntities[i] = PoolEntities[last]
+                    }
+                    PoolSeq--
+                    PoolEntities--
+                }
+            }
+        }
+        SlotValid[slot] = true
+        SlotSeq[slot] = seq
+        SlotTick[slot] = serverTick
+        for i : 0; i < entities.Len; i++ {
+            PoolSeq += seq
+            PoolEntities += entities[i]
+        }
+    }
+}
+T{
+    ServerSnapshotHistoryShrinksPayloadAfterClientAck()
+    {
+        QuaxelServerSnapshotHistory history
+        vec3 origin = vec3(0.0, 0.0, 0.0)
+        QuaxelEntitySnapshot [] world
+        for i : 1; i <= 10; i++ {
+            QuaxelEntitySnapshot e
+            e.NetId = (uint32)i
+            e.ArchetypeId = (uint16)1
+            e.Position = vec3((float)i * 2.0, 0.0, 0.0)
+            world += e
+        }
+
+        QuaxelNetBitWriter fullW
+        uint32 seq1 = history.EncodeDelta((uint32)1, origin, world, fullW)
+        T.AreEqual(seq1, (uint32)1)
+        T.IsFalse(fullW.Overflow)
+
+        // Client acks snapshot 1; only entity 1 moves on snapshot 2.
+        history.AckSnapshot(seq1)
+        world[0].Position = vec3(2.5, 0.0, 0.0)
+        QuaxelNetBitWriter deltaW
+        uint32 seq2 = history.EncodeDelta((uint32)2, origin, world, deltaW)
+        T.AreEqual(seq2, (uint32)2)
+        T.IsFalse(deltaW.Overflow)
+        T.IsTrue(deltaW.ByteLength * 3 < fullW.ByteLength)
+    }
+}

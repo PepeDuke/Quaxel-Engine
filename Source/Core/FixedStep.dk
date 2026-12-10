@@ -1,3 +1,22 @@
+// Execution role of a simulation instance (Multiplayer.md sections 2-3).
+QuaxelNetRole : int
+#@{
+    Offline,
+    Client,
+    Server
+}
+
+// Context passed to a networked simulation step (Multiplayer.md sections 3, 4, 7.4).
+QuaxelTickContext
+{
+    uint32 Tick
+    float DeltaSeconds = 0.01666667
+    QuaxelNetRole Role = QuaxelNetRole.Offline
+    // True while the client replays stored commands during reconciliation.
+    // Presentation suppresses duplicate audio and visual effects when true.
+    bool IsReplay
+}
+
 // Converts clock readings into a whole number of fixed simulation steps.
 QuaxelFixedStepper
 {
@@ -5,12 +24,27 @@ QuaxelFixedStepper
     -long Previous
     -double StepSeconds
     -double Elapsed
+    // In net mode, hitches catch up across frames instead of dropping time,
+    // and time dilation scales elapsed time smoothly (Multiplayer.md section 4).
+    bool NetMode
+    // Past this many owed steps in net mode, NeedsResync is raised instead of silently drifting.
+    int MaxCatchUpSteps = 30
+    // Client clock rate multiplier in [0.95, 1.05], active in net mode.
+    float TimeDilation = 1.0
+    bool NeedsResync
 
     Configure(long frequency, double stepSeconds)
     {
         Frequency = frequency
         StepSeconds = stepSeconds
         Elapsed = 0.0
+        NeedsResync = false
+    }
+
+    // Clamps and stores the net-mode clock dilation factor (+/- 5%).
+    SetTimeDilation(float scale)
+    {
+        TimeDilation = Math.Clamp(scale, 0.95, 1.05)
     }
 
     // Forgets all elapsed time. Call after any stall that should not be simulated.
@@ -18,21 +52,52 @@ QuaxelFixedStepper
     {
         Previous = now
         Elapsed = 0.0
+        NeedsResync = false
+    }
+
+    // Clears a pending net resync after jumping cleanly to the server tick.
+    Resync(long now)
+    {
+        Reset(now)
+    }
+
+    // Leftover fraction of a step in [0.0, 1.0) for render interpolation (section 4).
+    float Alpha()
+    {
+        if StepSeconds <= 0.0 { return 0.0 }
+        float ratio = (float)(Elapsed / StepSeconds)
+        return Math.Clamp(ratio, 0.0, 1.0)
     }
 
     // Returns the steps owed since the last reading, at most maxSteps.
-    // Time beyond that limit is dropped so one hitch cannot move the world far.
+    // Offline: time beyond maxSteps is dropped so one hitch cannot move the world far.
+    // Net mode: leftover time up to MaxCatchUpSteps is kept to repay over subsequent frames;
+    // exceeding MaxCatchUpSteps flags NeedsResync so the client resyncs explicitly.
     int Advance(long now, int maxSteps)
     {
         if Frequency <= 0 || StepSeconds <= 0.0 { return 0 }
-        if now > Previous { Elapsed += (double)(now - Previous) / (double)Frequency }
+        if now > Previous {
+            double delta = (double)(now - Previous) / (double)Frequency
+            if NetMode { delta *= (double)TimeDilation }
+            Elapsed += delta
+        }
         Previous = now
+
+        if NetMode && MaxCatchUpSteps > 0 {
+            double maxDebt = (double)MaxCatchUpSteps * StepSeconds
+            if Elapsed > maxDebt {
+                Elapsed = 0.0
+                NeedsResync = true
+                return 0
+            }
+        }
+
         int steps = 0
         while Elapsed >= StepSeconds && steps < maxSteps {
             Elapsed -= StepSeconds
             steps++
         }
-        if Elapsed >= StepSeconds { Elapsed = 0.0 }
+        if !NetMode && Elapsed >= StepSeconds { Elapsed = 0.0 }
         return steps
     }
 }
@@ -73,5 +138,43 @@ T{
         stepper.Configure(1000, 0.01)
         stepper.Reset(100)
         T.AreEqual(stepper.Advance(50, 10), 0)
+    }
+
+    NetModeCatchesUpAcrossFramesAndReportsAlpha()
+    {
+        QuaxelFixedStepper stepper
+        stepper.NetMode = true
+        stepper.MaxCatchUpSteps = 30
+        stepper.Configure(1000, 0.01)
+        stepper.Reset(0)
+
+        // 75 ms elapsed -> 7.5 steps owed; capped to 4 this frame, 3.5 carried over.
+        T.AreEqual(stepper.Advance(75, 4), 4)
+        T.IsFalse(stepper.NeedsResync)
+        // Next frame at same clock repays the remaining 3 steps, leaving 0.5 step alpha.
+        T.AreEqual(stepper.Advance(75, 4), 3)
+        T.IsTrue(Math.Abs(stepper.Alpha() - 0.5) < 0.01)
+    }
+
+    NetModeFlagsResyncBeyondCatchUpLimitAndClampsDilation()
+    {
+        QuaxelFixedStepper stepper
+        stepper.NetMode = true
+        stepper.MaxCatchUpSteps = 10
+        stepper.SetTimeDilation(1.5)
+        T.IsTrue(Math.Abs(stepper.TimeDilation - 1.05) < 0.0001)
+        stepper.SetTimeDilation(0.5)
+        T.IsTrue(Math.Abs(stepper.TimeDilation - 0.95) < 0.0001)
+        stepper.SetTimeDilation(1.0)
+
+        stepper.Configure(1000, 0.01)
+        stepper.Reset(0)
+        // 200 ms -> 20 steps > 10 step limit -> triggers explicit resync.
+        T.AreEqual(stepper.Advance(200, 4), 0)
+        T.IsTrue(stepper.NeedsResync)
+
+        stepper.Resync(200)
+        T.IsFalse(stepper.NeedsResync)
+        T.AreEqual(stepper.Advance(210, 4), 1)
     }
 }

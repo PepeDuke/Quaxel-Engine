@@ -5,4 +5,8 @@ name = "Quaxel"
 kind = "library"
 
 [modules.quaxel_core]
-sources = ["Source/Core/**/*.dk", "Source/Platform/Native/Process.dk"]
+sources = ["Source/Core/**/*.dk", "Source/Platform/Native/{system}/Process.dk"]
+
+[modules.quaxel_net_shared]
+sources = ["Source/Net/Shared/**/*.dk"]
+depends = ["quaxel_core"]

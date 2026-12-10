@@ -1,0 +1,125 @@
+// Phase 6 server hub tests: layers + friend co-location, group circles + party
+// quest status (Counts / HelpOnly), interest spawn/despawn, scoped rate-limited
+// chat, emotes and party launch teleport handoff.
+
+QuaxelHubServerTests
+{
+}
+T{
+    HubLayersCoLocateFriendsAndOverflowCleanly()
+    {
+        QuaxelHubLayerManager layers
+        layers.SoftCapPerLayer = 2
+        layers.HardCapPerLayer = 3
+
+        uint32 l1 = layers.AssignPlayer((uint64)1, (uint64)0)
+        uint32 l2 = layers.AssignPlayer((uint64)2, (uint64)0)
+        T.AreEqual(l1, l2)
+        T.AreEqual(layers.LayerCount(), 1)
+
+        // Stranger overflows to layer 2 because layer 1 hit SoftCap (2).
+        uint32 l3 = layers.AssignPlayer((uint64)3, (uint64)0)
+        T.AreNotEqual(l3, l1)
+        T.AreEqual(layers.LayerCount(), 2)
+
+        // Friend of player 1 still co-locates in layer 1 (under HardCap 3).
+        uint32 l4 = layers.AssignPlayer((uint64)4, (uint64)1)
+        T.AreEqual(l4, l1)
+        T.AreEqual(layers.PlayerCountInLayer(l1), 3)
+
+        // Player 3 joins friend (player 1) after player 2 leaves layer 1.
+        T.IsTrue(layers.RemovePlayer((uint64)2))
+        uint32 joinedLayer = (uint32)0
+        T.IsTrue(layers.JoinFriendLayer((uint64)3, (uint64)1, joinedLayer))
+        T.AreEqual(joinedLayer, l1)
+        T.AreEqual(layers.LayerOf((uint64)3), l1)
+    }
+
+    GroupCircleTracksCountsVsHelpOnlyAndLaunchesWithTeleport()
+    {
+        QuaxelLedgerService ledger
+        QuaxelHubServer hub
+
+        uint64 act2Player = (uint64)501
+        uint64 act1Player = (uint64)502
+        // act2Player finished Act 1 quest (10); act1Player has not.
+        T.IsTrue(ledger.DefineQuest((uint32)10, (uint32)0))
+        T.IsTrue(ledger.AddNextQuestStep((uint32)10, QuaxelQuestTrigger.Talk, (uint32)1, 1) >= 0)
+        T.AreEqual(ledger.OnTalk(act2Player, (uint32)1, (uint32)0), 1)
+        // Area 200 opens once quest 10 is done.
+        T.IsTrue(ledger.DefineArea((uint32)200, 16, 15.0, (uint32)10))
+
+        uint32 circleId = hub.Parties.CreateGroupCircle(vec3(10.0, 0.0, 0.0), 3.0, (uint32)2, (uint32)200, (uint32)20, (uint32)10)
+        T.IsTrue(hub.JoinPlayer((uint32)1, act2Player, (uint64)0, vec3(0.0, 0.0, 0.0)) != (uint32)0)
+        T.IsTrue(hub.JoinPlayer((uint32)2, act1Player, act2Player, vec3(0.0, 0.0, 0.0)) != (uint32)0)
+
+        // Both players walk into the Act 2 group circle.
+        T.IsTrue(hub.UpdatePlayerMotion((uint32)1, vec3(10.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), (uint16)0, ledger))
+        T.IsTrue(hub.UpdatePlayerMotion((uint32)2, vec3(11.0, 0.0, 0.5), vec3(0.0, 0.0, 0.0), (uint16)0, ledger))
+
+        QuaxelGroupCircleView view
+        T.IsTrue(hub.Parties.GetCircleView(circleId, view))
+        T.AreEqual(view.MemberCount, 2)
+        T.AreEqual(view.MaxMembers, 4)
+        T.AreEqual(view.ActNumber, (uint32)2)
+        T.AreEqual(view.QuestId, (uint32)20)
+
+        QuaxelPartyMemberView m0
+        QuaxelPartyMemberView m1
+        T.IsTrue(hub.Parties.GetPartyMemberView(view.PartyId, 0, m0))
+        T.IsTrue(hub.Parties.GetPartyMemberView(view.PartyId, 1, m1))
+        T.IsTrue(m0.IsLeader)
+        T.AreEqual(m0.QuestStatus, QuaxelQuestCreditStatus.Counts)
+        T.IsFalse(m1.IsLeader)
+        T.AreEqual(m1.QuestStatus, QuaxelQuestCreditStatus.HelpOnly)
+
+        // Non-leader cannot launch; leader launches and both members get TeleportCounter bumped.
+        QuaxelInstanceHandoff handoff
+        T.IsFalse(hub.LaunchParty(view.PartyId, act1Player, ledger, 10.0, handoff))
+        T.IsTrue(hub.LaunchParty(view.PartyId, act2Player, ledger, 10.0, handoff))
+        T.IsTrue(handoff.Valid)
+        T.IsTrue(handoff.InstanceId != (uint64)0)
+        T.AreEqual((int)hub.Players[hub.FindPlayerByClient((uint32)1)].TeleportCounter, 1)
+        T.AreEqual((int)hub.Players[hub.FindPlayerByClient((uint32)2)].TeleportCounter, 1)
+    }
+
+    InterestSpawnDespawnScopedChatRateLimitAndEmotesWork()
+    {
+        QuaxelLedgerService ledger
+        QuaxelHubServer hub
+        hub.InterestRadiusMeters = 60.0
+
+        // Players 1 and 2 start nearby; player 3 starts 90 m away in the same hub layer.
+        T.IsTrue(hub.JoinPlayer((uint32)1, (uint64)1, (uint64)0, vec3(0.0, 0.0, 0.0)) != (uint32)0)
+        T.IsTrue(hub.JoinPlayer((uint32)2, (uint64)2, (uint64)1, vec3(10.0, 0.0, 0.0)) != (uint32)0)
+        T.IsTrue(hub.JoinPlayer((uint32)3, (uint64)3, (uint64)1, vec3(90.0, 0.0, 0.0)) != (uint32)0)
+
+        hub.StepSnapshots((uint32)1, true)
+        T.IsTrue(hub.IsVisibleTo((uint32)1, (uint32)2))
+        T.IsFalse(hub.IsVisibleTo((uint32)1, (uint32)3))
+
+        // Local chat reaches nearby player 2 (+ self), not distant player 3.
+        int delivered = 0
+        T.IsTrue(hub.SendChat((uint32)1, QuaxelChatScope.Local, "hello", (uint32)1, 1.0, delivered))
+        T.AreEqual(delivered, 2)
+
+        // Immediate spam within 0.5 s cooldown is rejected by rate limiter.
+        T.IsFalse(hub.SendChat((uint32)1, QuaxelChatScope.Local, "spam", (uint32)2, 1.1, delivered))
+        T.AreEqual(hub.TotalChatsDroppedRateLimit, 1)
+
+        // Hub chat after cooldown reaches all 3 players in the layer.
+        T.IsTrue(hub.SendChat((uint32)1, QuaxelChatScope.Hub, "lfg act 2", (uint32)40, 2.0, delivered))
+        T.AreEqual(delivered, 3)
+
+        // Emote reaches only players who currently see sender (player 2 + self).
+        T.IsTrue(hub.SendEmote((uint32)1, (uint16)3, (uint32)45, delivered))
+        T.AreEqual(delivered, 2)
+
+        // Player 2 walks outside 60 m interest radius -> Despawn(LeftInterest) emitted.
+        T.IsTrue(hub.UpdatePlayerMotion((uint32)2, vec3(80.0, 0.0, 0.0), vec3(5.0, 0.0, 0.0), (uint16)0, ledger))
+        int despawnsBefore = hub.TotalDespawnsEmitted
+        hub.StepSnapshots((uint32)50, true)
+        T.IsFalse(hub.IsVisibleTo((uint32)1, (uint32)2))
+        T.IsTrue(hub.TotalDespawnsEmitted >= despawnsBefore + 2)
+    }
+}

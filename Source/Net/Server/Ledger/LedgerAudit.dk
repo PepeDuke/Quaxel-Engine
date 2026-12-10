@@ -1,0 +1,344 @@
+// Server-only compensating cascade unwind (dry-run preview + commit) and
+// journal-rebuild invariant audits merged onto QuaxelLedger (Multiplayer.md section 13).
+
+QuaxelUnwindRefund
+{
+    uint64 SellerId
+    uint64 BuyerId
+    uint32 CurrencyId
+    long Amount
+}
+
+QuaxelLedger
+{
+    -bool ContainsU64(uint64 []& list, uint64 value)
+    {
+        for i : 0; i < list.Len; i++ {
+            if list[i] == value { return true }
+        }
+        return false
+    }
+
+    -bool ContainsItemId(QuaxelItemId []& list, QuaxelItemId id)
+    {
+        for i : 0; i < list.Len; i++ {
+            if list[i].Equals(id) { return true }
+        }
+        return false
+    }
+
+    -CollectCascadePlan(uint64 badTxId, uint64 []& outTxIds, QuaxelItemId []& outItems, QuaxelUnwindRefund []& outRefunds)
+    {
+        while outTxIds.Len > 0 { outTxIds-- }
+        while outItems.Len > 0 { outItems-- }
+        while outRefunds.Len > 0 { outRefunds-- }
+
+        int rootIdx = FindTxIndex(badTxId)
+        if rootIdx < 0 || Transactions[rootIdx].State == QuaxelTxState.Reverted { return }
+
+        outTxIds += badTxId
+        int start = Transactions[rootIdx].EntryStart
+        int end = start + Transactions[rootIdx].EntryCount
+        for e : start; e < end; e++ {
+            if Journal[e].Kind == QuaxelJournalEntryKind.ItemCreated && !ContainsItemId(outItems, Journal[e].ItemId) {
+                outItems += Journal[e].ItemId
+            }
+        }
+
+        // Follow the append-only journal forward from badTxId to find all downstream transactions
+        // that touched any tainted item, plus innocent trade partners to refund.
+        int jCount = (int)Journal.Len
+        for e : end; e < jCount; e++ {
+            if Journal[e].Kind != QuaxelJournalEntryKind.ItemMoved { continue }
+            if !ContainsItemId(outItems, Journal[e].ItemId) { continue }
+            uint64 txId = Journal[e].TxId
+            if !ContainsU64(outTxIds, txId) {
+                outTxIds += txId
+                int tIdx = FindTxIndex(txId)
+                if tIdx >= 0 && Transactions[tIdx].Kind == QuaxelTxKind.TradeCommit {
+                    int eIdx = FindEscrowIndex(Transactions[tIdx].ResultTradeId)
+                    if eIdx >= 0 && Escrows[eIdx].Committed {
+                        if Escrows[eIdx].HasItemA && ContainsItemId(outItems, Escrows[eIdx].ItemA) && Escrows[eIdx].GoldB > 0 {
+                            QuaxelUnwindRefund r
+                            r.SellerId = Escrows[eIdx].PartyA
+                            r.BuyerId = Escrows[eIdx].PartyB
+                            r.CurrencyId = Escrows[eIdx].CurrencyId
+                            r.Amount = Escrows[eIdx].GoldB
+                            outRefunds += r
+                        }
+                        if Escrows[eIdx].HasItemB && ContainsItemId(outItems, Escrows[eIdx].ItemB) && Escrows[eIdx].GoldA > 0 {
+                            QuaxelUnwindRefund r
+                            r.SellerId = Escrows[eIdx].PartyB
+                            r.BuyerId = Escrows[eIdx].PartyA
+                            r.CurrencyId = Escrows[eIdx].CurrencyId
+                            r.Amount = Escrows[eIdx].GoldA
+                            outRefunds += r
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dry-run cascade unwind: lists every affected transaction, tainted item, and innocent buyer
+    // refund without modifying ledger state (Multiplayer.md section 13 "Dry run first").
+    bool PreviewCascadeUnwind(uint64 badTxId, QuaxelUnwindPreview& outPreview)
+    {
+        outPreview.RootBadTxId = badTxId
+        outPreview.AffectedTxCount = 0
+        outPreview.TaintedItemCount = 0
+        outPreview.RefundCount = 0
+        outPreview.TotalGoldClawback = 0
+        outPreview.TotalInnocentRefunds = 0
+        while outPreview.AffectedTxIds.Len > 0 { outPreview.AffectedTxIds-- }
+        while outPreview.TaintedItems.Len > 0 { outPreview.TaintedItems-- }
+        while outPreview.InnocentBuyerIds.Len > 0 { outPreview.InnocentBuyerIds-- }
+        while outPreview.InnocentRefundAmounts.Len > 0 { outPreview.InnocentRefundAmounts-- }
+
+        QuaxelUnwindRefund [] refunds
+        CollectCascadePlan(badTxId, outPreview.AffectedTxIds, outPreview.TaintedItems, refunds)
+        if outPreview.AffectedTxIds.Len == 0 { return false }
+
+        outPreview.AffectedTxCount = (int)outPreview.AffectedTxIds.Len
+        outPreview.TaintedItemCount = (int)outPreview.TaintedItems.Len
+        outPreview.RefundCount = (int)refunds.Len
+        for i : 0; i < refunds.Len; i++ {
+            outPreview.InnocentBuyerIds += refunds[i].BuyerId
+            outPreview.InnocentRefundAmounts += refunds[i].Amount
+            outPreview.TotalGoldClawback += refunds[i].Amount
+            outPreview.TotalInnocentRefunds += refunds[i].Amount
+        }
+        return true
+    }
+
+    // Commits a single compensating Revert transaction that destroys or quarantines all
+    // tainted items from whoever currently holds them, refunds innocent trade buyers,
+    // and records Debt on any cheater balance that cannot cover the clawback.
+    bool CommitCascadeUnwind(uint64 gmActorId, uint64 requestId, double nowSec, uint64 badTxId, bool quarantineInsteadOfDestroy, uint64& outRevertTxId)
+    {
+        int prev = FindIdempotentTx(gmActorId, requestId)
+        if prev >= 0 {
+            outRevertTxId = Transactions[prev].TxId
+            return true
+        }
+        uint64 [] affectedTxs
+        QuaxelItemId [] taintedItems
+        QuaxelUnwindRefund [] refunds
+        CollectCascadePlan(badTxId, affectedTxs, taintedItems, refunds)
+        if affectedTxs.Len == 0 { return false }
+
+        uint64 revertTxId = AllocateTxId()
+        int entryStart = (int)Journal.Len
+
+        for i : 0; i < taintedItems.Len; i++ {
+            int idx = FindItemIndex(taintedItems[i])
+            if idx < 0 { continue }
+            if Items[idx].Status == QuaxelItemStatus.Destroyed { continue }
+            uint64 prevVer = Items[idx].Version
+            uint64 nextVer = prevVer + (uint64)1
+            QuaxelItemOwnerKind prevKind = Items[idx].OwnerKind
+            uint64 prevOwner = Items[idx].OwnerId
+            int prevSlot = Items[idx].LocationSlot
+
+            QuaxelJournalEntry entry
+            entry.TxId = revertTxId
+            entry.ItemId = Items[idx].Id
+            entry.FromOwnerKind = prevKind
+            entry.FromOwnerId = prevOwner
+            entry.FromSlot = prevSlot
+            entry.PrevVersion = prevVer
+            entry.NextVersion = nextVer
+
+            if quarantineInsteadOfDestroy {
+                Items[idx].Status = QuaxelItemStatus.Quarantined
+                Items[idx].Version = nextVer
+                entry.Kind = QuaxelJournalEntryKind.ItemQuarantined
+                entry.ToOwnerKind = prevKind
+                entry.ToOwnerId = prevOwner
+                entry.ToSlot = prevSlot
+            } else {
+                Items[idx].Status = QuaxelItemStatus.Destroyed
+                Items[idx].OwnerKind = QuaxelItemOwnerKind.Void
+                Items[idx].OwnerId = (uint64)0
+                Items[idx].LocationSlot = 0
+                Items[idx].Version = nextVer
+                entry.Kind = QuaxelJournalEntryKind.ItemDestroyed
+                entry.ToOwnerKind = QuaxelItemOwnerKind.Void
+                entry.ToOwnerId = (uint64)0
+                entry.ToSlot = 0
+            }
+            Journal += entry
+        }
+
+        // Refund innocent buyers from the cheater's balance (shortfalls become Debt).
+        for i : 0; i < refunds.Len; i++ {
+            ApplyBalanceDelta(revertTxId, refunds[i].SellerId, refunds[i].CurrencyId, -refunds[i].Amount, false, true)
+            ApplyBalanceDelta(revertTxId, refunds[i].BuyerId, refunds[i].CurrencyId, refunds[i].Amount, false, false)
+        }
+
+        // Link reverted transaction metadata without altering any existing journal entry.
+        int rootIdx = FindTxIndex(badTxId)
+        if rootIdx >= 0 {
+            Transactions[rootIdx].State = QuaxelTxState.Reverted
+            Transactions[rootIdx].RevertedByTxId = revertTxId
+        }
+
+        QuaxelLedgerTx tx
+        tx.TxId = revertTxId
+        tx.Kind = QuaxelTxKind.Revert
+        tx.ActorId = gmActorId
+        tx.RequestId = requestId
+        tx.CreatedSeconds = nowSec
+        tx.State = QuaxelTxState.Committed
+        tx.RevertsTxId = badTxId
+        tx.EntryStart = entryStart
+        tx.EntryCount = (int)Journal.Len - entryStart
+        Transactions += tx
+
+        outRevertTxId = revertTxId
+        return true
+    }
+
+    // Rebuilds all items and balances from scratch by replaying the append-only journal
+    // and checks every ledger invariant (Multiplayer.md section 13 "Audits").
+    RunInvariantAudit(double nowSec, QuaxelLedgerAuditReport& outReport)
+    {
+        outReport.JournalMismatchCount = 0
+        outReport.NegativeBalanceCount = 0
+        outReport.StaleEscrowCount = 0
+        outReport.StaleGroundItemCount = 0
+        outReport.EconomyNetMinted = 0
+        outReport.EconomyCurrentTotal = 0
+        outReport.CurrencyConserved = false
+
+        QuaxelLedgerItem [] rebuiltItems
+        QuaxelLedgerBalance [] rebuiltBalances
+        long netMinted = 0
+
+        int jCount = (int)Journal.Len
+        for i : 0; i < jCount; i++ {
+            QuaxelJournalEntry e = Journal[i]
+            Switch (e.Kind)
+            {
+                case QuaxelJournalEntryKind.ItemCreated:
+                    QuaxelLedgerItem it
+                    it.Id = e.ItemId
+                    it.TemplateId = e.TemplateId
+                    it.RollSeed = e.RollSeed
+                    it.CreatedByTxId = e.TxId
+                    it.SourceAreaId = e.SourceAreaId
+                    it.SourceInstanceId = e.SourceInstanceId
+                    it.OwnerKind = e.ToOwnerKind
+                    it.OwnerId = e.ToOwnerId
+                    it.LocationSlot = e.ToSlot
+                    it.Version = e.NextVersion
+                    it.Status = QuaxelItemStatus.Live
+                    rebuiltItems += it
+                    break
+
+                case QuaxelJournalEntryKind.ItemMoved:
+                    for k : 0; k < rebuiltItems.Len; k++ {
+                        if rebuiltItems[k].Id.Equals(e.ItemId) {
+                            rebuiltItems[k].OwnerKind = e.ToOwnerKind
+                            rebuiltItems[k].OwnerId = e.ToOwnerId
+                            rebuiltItems[k].LocationSlot = e.ToSlot
+                            rebuiltItems[k].Version = e.NextVersion
+                            break
+                        }
+                    }
+                    break
+
+                case QuaxelJournalEntryKind.ItemDestroyed:
+                    for k : 0; k < rebuiltItems.Len; k++ {
+                        if rebuiltItems[k].Id.Equals(e.ItemId) {
+                            rebuiltItems[k].Status = QuaxelItemStatus.Destroyed
+                            rebuiltItems[k].OwnerKind = QuaxelItemOwnerKind.Void
+                            rebuiltItems[k].OwnerId = (uint64)0
+                            rebuiltItems[k].LocationSlot = 0
+                            rebuiltItems[k].Version = e.NextVersion
+                            break
+                        }
+                    }
+                    break
+
+                case QuaxelJournalEntryKind.ItemQuarantined:
+                    for k : 0; k < rebuiltItems.Len; k++ {
+                        if rebuiltItems[k].Id.Equals(e.ItemId) {
+                            rebuiltItems[k].Status = QuaxelItemStatus.Quarantined
+                            rebuiltItems[k].Version = e.NextVersion
+                            break
+                        }
+                    }
+                    break
+
+                case QuaxelJournalEntryKind.BalanceChanged:
+                    int bIdx = -1
+                    for k : 0; k < rebuiltBalances.Len; k++ {
+                        if rebuiltBalances[k].OwnerId == e.BalanceOwnerId && rebuiltBalances[k].CurrencyId == e.CurrencyId {
+                            bIdx = (int)k
+                            break
+                        }
+                    }
+                    if bIdx < 0 {
+                        QuaxelLedgerBalance b
+                        b.OwnerId = e.BalanceOwnerId
+                        b.CurrencyId = e.CurrencyId
+                        bIdx = (int)(rebuiltBalances += b)
+                    }
+                    rebuiltBalances[bIdx].Amount += e.BalanceDelta
+                    rebuiltBalances[bIdx].Debt += e.DebtDelta
+                    rebuiltBalances[bIdx].Version = e.NextVersion
+                    if e.EconomyMintOrSink {
+                        netMinted += (e.BalanceDelta - e.DebtDelta)
+                    }
+                    break
+
+                default:
+                    break
+            }
+        }
+
+        // Compare rebuilt items against live cache.
+        if rebuiltItems.Len != Items.Len {
+            outReport.JournalMismatchCount++
+        } else {
+            for i : 0; i < Items.Len; i++ {
+                QuaxelLedgerItem a = Items[i]
+                QuaxelLedgerItem b = rebuiltItems[i]
+                if !a.Id.Equals(b.Id) || a.OwnerKind != b.OwnerKind || a.OwnerId != b.OwnerId || a.LocationSlot != b.LocationSlot || a.Version != b.Version || a.Status != b.Status {
+                    outReport.JournalMismatchCount++
+                }
+                if a.Status == QuaxelItemStatus.Live && a.OwnerKind == QuaxelItemOwnerKind.Ground && IsInstanceClosed(a.OwnerId) {
+                    outReport.StaleGroundItemCount++
+                }
+            }
+        }
+
+        // Compare rebuilt balances against live cache and verify conservation.
+        long currentTotal = 0
+        if rebuiltBalances.Len != Balances.Len {
+            outReport.JournalMismatchCount++
+        } else {
+            for i : 0; i < Balances.Len; i++ {
+                QuaxelLedgerBalance a = Balances[i]
+                QuaxelLedgerBalance b = rebuiltBalances[i]
+                if a.OwnerId != b.OwnerId || a.CurrencyId != b.CurrencyId || a.Amount != b.Amount || a.Debt != b.Debt || a.Version != b.Version {
+                    outReport.JournalMismatchCount++
+                }
+                if a.Amount < 0 || a.Debt < 0 { outReport.NegativeBalanceCount++ }
+                currentTotal += (a.Amount - a.Debt)
+            }
+        }
+
+        // Check for any open escrow past its timeout.
+        for i : 0; i < Escrows.Len; i++ {
+            if !Escrows[i].Closed && (nowSec - Escrows[i].CreatedSeconds) >= Escrows[i].TimeoutSeconds {
+                outReport.StaleEscrowCount++
+            }
+        }
+
+        outReport.EconomyNetMinted = netMinted
+        outReport.EconomyCurrentTotal = currentTotal
+        outReport.CurrencyConserved = netMinted == currentTotal
+    }
+}

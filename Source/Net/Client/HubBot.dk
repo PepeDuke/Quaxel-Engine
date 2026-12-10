@@ -1,0 +1,132 @@
+// Client-only headless wander bot for hub load testing to 100 players
+// (Multiplayer.md sections 12 and 17). Generates realistic alternating walk/idle
+// QuaxelPlayerCommand streams through QuaxelCommandBuilder.
+
+QuaxelHubBot
+{
+    uint32 ClientId
+    uint64 CharacterId
+    float PlazaHalfExtent = 55.0
+    vec3 Position
+    vec3 Velocity
+    vec3 Goal
+    int PauseTicksRemaining
+    -uint32 RngState = 1
+    QuaxelCommandBuilder Commands
+
+    Init(uint32 clientId, uint64 characterId, float plazaHalfExtent)
+    {
+        ClientId = clientId
+        CharacterId = characterId
+        PlazaHalfExtent = plazaHalfExtent > 5.0 ? plazaHalfExtent | 5.0
+        RngState = clientId * (uint32)2654435761 + (uint32)17
+        Commands.Reset()
+        Position = vec3(NextRange(-PlazaHalfExtent, PlazaHalfExtent), 0.0, NextRange(-PlazaHalfExtent, PlazaHalfExtent))
+        Velocity = vec3(0.0, 0.0, 0.0)
+        // Roughly half of hub players start paused (vendor/stash/chat), half wandering.
+        PauseTicksRemaining = (NextRand() & (uint32)1) == (uint32)0 ? (int)(NextRand() % (uint32)90) | 0
+        PickNewGoal()
+    }
+
+    // Generates one 60 Hz player command and advances the bot's local predicted position.
+    QuaxelPlayerCommand StepCommand(uint32 tick, float dt)
+    {
+        vec3 move = vec3(0.0, 0.0, 0.0)
+        float yaw = 0.0
+        if PauseTicksRemaining > 0 {
+            PauseTicksRemaining--
+        } else {
+            vec3 toGoal = vec3(Goal.X - Position.X, 0.0, Goal.Z - Position.Z)
+            float dist = toGoal.Length()
+            if dist < 1.0 {
+                PauseTicksRemaining = 30 + (int)(NextRand() % (uint32)90)
+                PickNewGoal()
+            } else {
+                move = toGoal / dist
+                yaw = Math.Atan2(move.X, move.Z)
+            }
+        }
+
+        QuaxelPlayerCommand cmd = Commands.Build(tick, move, yaw, 0.0, (uint16)0)
+        Velocity = cmd.MoveDirection() * 4.5
+        Position = Position + Velocity * dt
+        return cmd
+    }
+
+    -PickNewGoal()
+    {
+        Goal = vec3(NextRange(-PlazaHalfExtent, PlazaHalfExtent), 0.0, NextRange(-PlazaHalfExtent, PlazaHalfExtent))
+    }
+
+    -uint32 NextRand()
+    {
+        uint32 x = RngState
+        x = x ^ (x << (uint32)13)
+        x = x ^ (x >> (uint32)17)
+        x = x ^ (x << (uint32)5)
+        RngState = x == (uint32)0 ? (uint32)1 | x
+        return RngState
+    }
+
+    -float NextRange(float lo, float hi)
+    {
+        float u = (float)(NextRand() & (uint32)65535) / 65536.0
+        return lo + (hi - lo) * u
+    }
+}
+
+// Headless bot that replays a recorded .qrec v2 PlayerCommand stream (looping if desired),
+// for hub load-testing and deterministic replay audits (Multiplayer.md section 17).
+QuaxelReplayBot
+{
+    uint32 ClientId
+    uint64 CharacterId
+    QuaxelCommandLogHeader Header
+    -QuaxelPlayerCommand [] Recorded
+    -int Cursor
+    bool Loop = true
+
+    bool Load(uint32 clientId, uint64 characterId, string qrecV2Path)
+    {
+        ClientId = clientId
+        CharacterId = characterId
+        Cursor = 0
+        while Recorded.Len > 0 { Recorded-- }
+        QuaxelCommandReplayer rep
+        if !rep.Open(qrecV2Path) { return false }
+        Header = rep.Header
+        QuaxelPlayerCommand cmd
+        while rep.ReadCommand(cmd) { Recorded += cmd }
+        rep.Close()
+        return Recorded.Len > 0
+    }
+
+    int CommandCount() { return (int)Recorded.Len }
+
+    bool NextCommand(uint32 tick, QuaxelPlayerCommand& outCmd)
+    {
+        if Recorded.Len == 0 { return false }
+        if Cursor >= (int)Recorded.Len {
+            if !Loop { return false }
+            Cursor = 0
+        }
+        outCmd = Recorded[Cursor]
+        outCmd.Tick = tick
+        Cursor++
+        return true
+    }
+}
+T{
+    HubBotGeneratesBoundedWanderCommands()
+    {
+        QuaxelHubBot bot
+        bot.Init((uint32)1, (uint64)1001, 40.0)
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        for t : 1; t <= 120; t++ {
+            QuaxelPlayerCommand cmd = bot.StepCommand((uint32)t, dt)
+            T.AreEqual(cmd.Tick, (uint32)t)
+        }
+        T.IsTrue(Math.Abs(bot.Position.X) <= 45.0)
+        T.IsTrue(Math.Abs(bot.Position.Z) <= 45.0)
+    }
+}

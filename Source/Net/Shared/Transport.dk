@@ -1,0 +1,71 @@
+// Transport-agnostic outbound datagram queue shared by client and server sessions.
+// Lets quaxel_net_client and quaxel_net_server stay independent of platform socket
+// modules while plugging cleanly into QuaxelNet (real UDP) or QuaxelLoopbackLink.
+
+QuaxelOutPacket
+{
+    QuaxelNetEndpoint To
+    int Length
+    uint8 [1200] Data
+}
+
+QuaxelPacketOutbox
+{
+    -QuaxelOutPacket [] Queue
+
+    Clear()
+    {
+        while Queue.Len > 0 { Queue-- }
+    }
+
+    int Count() { return (int)Queue.Len }
+
+    Push(QuaxelNetEndpoint to, uint8 [1200]& data, int length)
+    {
+        if !to.IsValid() || length <= 0 || length > 1200 { return }
+        QuaxelOutPacket pkt
+        pkt.To = to
+        pkt.Length = length
+        for i : 0; i < length; i++ { pkt.Data[i] = data[i] }
+        Queue += pkt
+    }
+
+    // Pops the oldest queued datagram (FIFO). Returns false when empty.
+    bool Pop(QuaxelNetEndpoint& outTo, uint8 [1200]& outData, int& outLength)
+    {
+        if Queue.Len == 0 {
+            outLength = 0
+            return false
+        }
+        outTo = Queue[0].To
+        outLength = Queue[0].Length
+        for i : 0; i < outLength; i++ { outData[i] = Queue[0].Data[i] }
+        Queue -= [0]
+        return true
+    }
+}
+T{
+    OutboxPreservesFifoOrderAndEndpoints()
+    {
+        QuaxelPacketOutbox box
+        QuaxelNetEndpoint ep = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        uint8 [1200] p1
+        p1[0] = (uint8)11
+        uint8 [1200] p2
+        p2[0] = (uint8)22
+        box.Push(ep, p1, 1)
+        box.Push(ep, p2, 1)
+        T.AreEqual(box.Count(), 2)
+
+        QuaxelNetEndpoint outEp
+        uint8 [1200] outBuf
+        int outLen = 0
+        T.IsTrue(box.Pop(outEp, outBuf, outLen))
+        T.IsTrue(outEp.Equals(ep))
+        T.AreEqual(outLen, 1)
+        T.AreEqual((int)outBuf[0], 11)
+        T.IsTrue(box.Pop(outEp, outBuf, outLen))
+        T.AreEqual((int)outBuf[0], 22)
+        T.IsFalse(box.Pop(outEp, outBuf, outLen))
+    }
+}

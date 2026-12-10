@@ -1,0 +1,145 @@
+// Server-only hub layer allocator and friend/party co-location router
+// (Multiplayer.md section 12: 50-100 players per layer, friends/party together).
+
+QuaxelHubLayerInfo
+{
+    uint32 LayerId
+    int PlayerCount
+}
+
+QuaxelHubLayerManager
+{
+    // New arrivals prefer layers below SoftCap; friends/party can still join up to HardCap.
+    int SoftCapPerLayer = 80
+    int HardCapPerLayer = 100
+    QuaxelHubLayerInfo [] Layers
+    -uint64 [] MemberCharacterIds
+    -uint32 [] MemberLayerIds
+    -uint32 NextLayerId = 1
+
+    Reset()
+    {
+        while Layers.Len > 0 { Layers-- }
+        while MemberCharacterIds.Len > 0 { MemberCharacterIds-- }
+        while MemberLayerIds.Len > 0 { MemberLayerIds-- }
+        NextLayerId = (uint32)1
+    }
+
+    int LayerCount() { return (int)Layers.Len }
+
+    uint32 LayerOf(uint64 characterId)
+    {
+        for i : 0; i < MemberCharacterIds.Len; i++ {
+            if MemberCharacterIds[i] == characterId { return MemberLayerIds[i] }
+        }
+        return (uint32)0
+    }
+
+    int PlayerCountInLayer(uint32 layerId)
+    {
+        for i : 0; i < Layers.Len; i++ {
+            if Layers[i].LayerId == layerId { return Layers[i].PlayerCount }
+        }
+        return 0
+    }
+
+    // Assigns `characterId` to a hub layer. When `preferredFriendCharId` is online in a
+    // layer with room below HardCapPerLayer, co-locates them in that same layer.
+    uint32 AssignPlayer(uint64 characterId, uint64 preferredFriendCharId)
+    {
+        if characterId == (uint64)0 { return (uint32)0 }
+        uint32 existing = LayerOf(characterId)
+        if existing != (uint32)0 { return existing }
+
+        uint32 targetLayer = (uint32)0
+        if preferredFriendCharId != (uint64)0 {
+            uint32 friendLayer = LayerOf(preferredFriendCharId)
+            if friendLayer != (uint32)0 && PlayerCountInLayer(friendLayer) < HardCapPerLayer {
+                targetLayer = friendLayer
+            }
+        }
+        if targetLayer == (uint32)0 {
+            for i : 0; i < Layers.Len; i++ {
+                if Layers[i].PlayerCount < SoftCapPerLayer {
+                    targetLayer = Layers[i].LayerId
+                    break
+                }
+            }
+        }
+        if targetLayer == (uint32)0 {
+            targetLayer = CreateLayer()
+        }
+
+        MemberCharacterIds += characterId
+        MemberLayerIds += targetLayer
+        IncrementLayerCount(targetLayer, 1)
+        return targetLayer
+    }
+
+    // Moves an already-assigned player into a friend's hub layer if room exists below HardCap.
+    bool JoinFriendLayer(uint64 characterId, uint64 friendCharacterId, uint32& outNewLayerId)
+    {
+        outNewLayerId = (uint32)0
+        uint32 friendLayer = LayerOf(friendCharacterId)
+        if friendLayer == (uint32)0 { return false }
+        uint32 currentLayer = LayerOf(characterId)
+        if currentLayer == friendLayer {
+            outNewLayerId = friendLayer
+            return true
+        }
+        if PlayerCountInLayer(friendLayer) >= HardCapPerLayer { return false }
+
+        if currentLayer != (uint32)0 {
+            for i : 0; i < MemberCharacterIds.Len; i++ {
+                if MemberCharacterIds[i] == characterId {
+                    IncrementLayerCount(currentLayer, -1)
+                    MemberLayerIds[i] = friendLayer
+                    IncrementLayerCount(friendLayer, 1)
+                    outNewLayerId = friendLayer
+                    return true
+                }
+            }
+        }
+        outNewLayerId = AssignPlayer(characterId, friendCharacterId)
+        return outNewLayerId == friendLayer
+    }
+
+    bool RemovePlayer(uint64 characterId)
+    {
+        for i : 0; i < MemberCharacterIds.Len; i++ {
+            if MemberCharacterIds[i] == characterId {
+                uint32 layerId = MemberLayerIds[i]
+                IncrementLayerCount(layerId, -1)
+                int last = (int)MemberCharacterIds.Len - 1
+                if i != last {
+                    MemberCharacterIds[i] = MemberCharacterIds[last]
+                    MemberLayerIds[i] = MemberLayerIds[last]
+                }
+                MemberCharacterIds--
+                MemberLayerIds--
+                return true
+            }
+        }
+        return false
+    }
+
+    -uint32 CreateLayer()
+    {
+        QuaxelHubLayerInfo info
+        info.LayerId = NextLayerId
+        NextLayerId++
+        Layers += info
+        return info.LayerId
+    }
+
+    -IncrementLayerCount(uint32 layerId, int delta)
+    {
+        for i : 0; i < Layers.Len; i++ {
+            if Layers[i].LayerId == layerId {
+                Layers[i].PlayerCount += delta
+                if Layers[i].PlayerCount < 0 { Layers[i].PlayerCount = 0 }
+                return
+            }
+        }
+    }
+}

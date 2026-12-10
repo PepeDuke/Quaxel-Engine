@@ -1,0 +1,433 @@
+// Server-only hub simulation coordinator: ties together hub layers, interest-driven
+// spawn/despawn lifecycle, prioritized delta snapshots (20 Hz), rate-limited chat
+// and emotes, and physical group circles (Multiplayer.md section 12).
+
+QuaxelHubPlayer
+{
+    bool Active
+    uint32 ClientId
+    uint64 CharacterId
+    uint32 NetId
+    uint32 LayerId
+    uint32 PartyId
+    uint16 ArchetypeId = 1
+    vec3 Position
+    vec3 Velocity
+    uint16 Yaw
+    uint16 TeleportCounter
+    double LastChatSeconds = -10.0
+    int LastSnapshotBytes
+    int MaxSnapshotBytes
+    int TotalSnapshotBytes
+    int SnapshotsSent
+    int SpawnsReceived
+    int DespawnsReceived
+    int ChatsReceived
+    int EmotesReceived
+}
+
+// Flat pair storing (ObserverNetId, TargetNetId) for currently spawned visible entities.
+QuaxelHubVisibleEdge
+{
+    uint32 ObserverNetId
+    uint32 TargetNetId
+}
+
+QuaxelHubServer
+{
+    QuaxelHubLayerManager Layers
+    QuaxelHubPartyService Parties
+    QuaxelHubPlayer [] Players
+    -QuaxelInterestManager [] Interests
+    -QuaxelServerSnapshotHistory [] Snapshots
+    -QuaxelHubVisibleEdge [] VisibleEdges
+    // Interest radius in meters (Multiplayer.md section 12: ~60 m).
+    float InterestRadiusMeters = 60.0
+    // Max remote entities packed into a single 20 Hz hub snapshot per observer.
+    int SnapshotEntityBudget = 24
+    // Minimum interval between chat messages per player.
+    double ChatCooldownSeconds = 0.5
+    int TotalSpawnsEmitted
+    int TotalDespawnsEmitted
+    int TotalChatsDroppedRateLimit
+    -uint32 NextNetId = 1
+
+    Reset()
+    {
+        Layers.Reset()
+        Parties.Reset()
+        while Players.Len > 0 { Players-- }
+        while Interests.Len > 0 { Interests-- }
+        while Snapshots.Len > 0 { Snapshots-- }
+        while VisibleEdges.Len > 0 { VisibleEdges-- }
+        TotalSpawnsEmitted = 0
+        TotalDespawnsEmitted = 0
+        TotalChatsDroppedRateLimit = 0
+        NextNetId = (uint32)1
+    }
+
+    -QuaxelInterestManager MakeInterest()
+    {
+        QuaxelInterestManager m
+        m.RadiusMeters = InterestRadiusMeters
+        return m
+    }
+
+    -QuaxelServerSnapshotHistory MakeSnapshotHistory()
+    {
+        QuaxelServerSnapshotHistory h
+        return h
+    }
+
+    int ActivePlayerCount()
+    {
+        int n = 0
+        for i : 0; i < Players.Len; i++ {
+            if Players[i].Active { n++ }
+        }
+        return n
+    }
+
+    int FindPlayerByClient(uint32 clientId)
+    {
+        for i : 0; i < Players.Len; i++ {
+            if Players[i].Active && Players[i].ClientId == clientId { return (int)i }
+        }
+        return -1
+    }
+
+    int FindPlayerByCharacter(uint64 characterId)
+    {
+        for i : 0; i < Players.Len; i++ {
+            if Players[i].Active && Players[i].CharacterId == characterId { return (int)i }
+        }
+        return -1
+    }
+
+    int FindPlayerByNetId(uint32 netId)
+    {
+        for i : 0; i < Players.Len; i++ {
+            if Players[i].Active && Players[i].NetId == netId { return (int)i }
+        }
+        return -1
+    }
+
+    // Adds a player to a hub layer (co-locating with `friendCharId` when possible).
+    // Returns the assigned NetId, or 0 on failure.
+    uint32 JoinPlayer(uint32 clientId, uint64 characterId, uint64 friendCharId, vec3 spawnPos)
+    {
+        if clientId == (uint32)0 || characterId == (uint64)0 { return (uint32)0 }
+        int existing = FindPlayerByClient(clientId)
+        if existing >= 0 { return Players[existing].NetId }
+
+        uint32 layerId = Layers.AssignPlayer(characterId, friendCharId)
+        if layerId == (uint32)0 { return (uint32)0 }
+
+        int slot = -1
+        for i : 0; i < Players.Len; i++ {
+            if !Players[i].Active {
+                slot = (int)i
+                break
+            }
+        }
+        if slot < 0 {
+            QuaxelHubPlayer p
+            slot = (int)(Players += p)
+            Interests += MakeInterest()
+            Snapshots += MakeSnapshotHistory()
+        }
+
+        uint32 netId = NextNetId
+        NextNetId++
+        Players[slot].Active = true
+        Players[slot].ClientId = clientId
+        Players[slot].CharacterId = characterId
+        Players[slot].NetId = netId
+        Players[slot].LayerId = layerId
+        Players[slot].PartyId = (uint32)0
+        Players[slot].ArchetypeId = (uint16)1
+        Players[slot].Position = spawnPos
+        Players[slot].Velocity = vec3(0.0, 0.0, 0.0)
+        Players[slot].Yaw = (uint16)0
+        Players[slot].TeleportCounter = (uint16)0
+        Players[slot].LastChatSeconds = -10.0
+        Players[slot].LastSnapshotBytes = 0
+        Players[slot].MaxSnapshotBytes = 0
+        Players[slot].TotalSnapshotBytes = 0
+        Players[slot].SnapshotsSent = 0
+        Players[slot].SpawnsReceived = 0
+        Players[slot].DespawnsReceived = 0
+        Players[slot].ChatsReceived = 0
+        Players[slot].EmotesReceived = 0
+        Interests[slot].Clear()
+        Interests[slot].RadiusMeters = InterestRadiusMeters
+        Snapshots[slot].Reset()
+        return netId
+    }
+
+    // Removes a player, notifies every observer currently seeing them with Despawn(LoggedOut),
+    // and updates party/layer state.
+    bool LeavePlayer(uint32 clientId)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot < 0 { return false }
+        uint32 netId = Players[slot].NetId
+        uint64 charId = Players[slot].CharacterId
+
+        for i : (int)VisibleEdges.Len - 1; i >= 0; i-- {
+            if VisibleEdges[i].TargetNetId == netId {
+                int obsSlot = FindPlayerByNetId(VisibleEdges[i].ObserverNetId)
+                if obsSlot >= 0 { Players[obsSlot].DespawnsReceived++ }
+                TotalDespawnsEmitted++
+                RemoveVisibleEdgeAt(i)
+            } else if VisibleEdges[i].ObserverNetId == netId {
+                RemoveVisibleEdgeAt(i)
+            }
+        }
+
+        Parties.LeaveParty(charId)
+        Layers.RemovePlayer(charId)
+        Players[slot].Active = false
+        Interests[slot].Clear()
+        Snapshots[slot].Reset()
+        return true
+    }
+
+    // Updates a hub player's pose and refreshes their group circle membership.
+    bool UpdatePlayerMotion(uint32 clientId, vec3 position, vec3 velocity, uint16 yaw, QuaxelLedgerService& ledgerSvc)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot < 0 { return false }
+        Players[slot].Position = position
+        Players[slot].Velocity = velocity
+        Players[slot].Yaw = yaw
+        Players[slot].PartyId = Parties.UpdateCircleMembership(Players[slot].CharacterId, Players[slot].NetId, position, ledgerSvc)
+        return true
+    }
+
+    // Moves a player to their friend's hub layer, emitting despawns to old observers.
+    bool JoinFriendLayer(uint32 clientId, uint64 friendCharId)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot < 0 { return false }
+        uint32 oldLayer = Players[slot].LayerId
+        uint32 newLayer = (uint32)0
+        if !Layers.JoinFriendLayer(Players[slot].CharacterId, friendCharId, newLayer) { return false }
+        if newLayer == oldLayer { return true }
+
+        uint32 netId = Players[slot].NetId
+        for i : (int)VisibleEdges.Len - 1; i >= 0; i-- {
+            if VisibleEdges[i].TargetNetId == netId {
+                int obsSlot = FindPlayerByNetId(VisibleEdges[i].ObserverNetId)
+                if obsSlot >= 0 { Players[obsSlot].DespawnsReceived++ }
+                TotalDespawnsEmitted++
+                RemoveVisibleEdgeAt(i)
+            } else if VisibleEdges[i].ObserverNetId == netId {
+                Players[slot].DespawnsReceived++
+                TotalDespawnsEmitted++
+                RemoveVisibleEdgeAt(i)
+            }
+        }
+        Players[slot].LayerId = newLayer
+        Interests[slot].Clear()
+        Snapshots[slot].Reset()
+        return true
+    }
+
+    // Routes a chat message with server-side rate limiting and Local/Hub/Party scoping.
+    bool SendChat(uint32 senderClientId, QuaxelChatScope scope, string text, uint32 tick, double nowSec, int& outDeliveredCount)
+    {
+        outDeliveredCount = 0
+        int slot = FindPlayerByClient(senderClientId)
+        if slot < 0 || Length(text) == 0 { return false }
+        if nowSec - Players[slot].LastChatSeconds < ChatCooldownSeconds {
+            TotalChatsDroppedRateLimit++
+            return false
+        }
+        Players[slot].LastChatSeconds = nowSec
+        uint32 senderNetId = Players[slot].NetId
+        uint32 senderLayer = Players[slot].LayerId
+        uint32 senderParty = Players[slot].PartyId
+
+        if scope == QuaxelChatScope.Party && senderParty == (uint32)0 { return false }
+
+        QuaxelChatMessage msg = QuaxelHubCodec.MakeChat(scope, senderNetId, senderParty, tick, text)
+        uint8 [256] wire
+        int wireLen = 0
+        if !QuaxelHubCodec.EncodeChat(msg, wire, wireLen) { return false }
+
+        int count = (int)Players.Len
+        for i : 0; i < count; i++ {
+            if !Players[i].Active { continue }
+            bool deliver = false
+            if i == slot {
+                deliver = true
+            } else if scope == QuaxelChatScope.Party {
+                deliver = Players[i].PartyId == senderParty
+            } else if scope == QuaxelChatScope.Hub {
+                deliver = Players[i].LayerId == senderLayer
+            } else {
+                deliver = HasVisibleEdge(Players[i].NetId, senderNetId)
+            }
+            if deliver {
+                Players[i].ChatsReceived++
+                outDeliveredCount++
+            }
+        }
+        return true
+    }
+
+    // Broadcasts a discrete emote event (with start tick) to every peer currently seeing the sender.
+    bool SendEmote(uint32 senderClientId, uint16 emoteId, uint32 startTick, int& outDeliveredCount)
+    {
+        outDeliveredCount = 0
+        int slot = FindPlayerByClient(senderClientId)
+        if slot < 0 { return false }
+        uint32 senderNetId = Players[slot].NetId
+
+        QuaxelEmoteEvent ev
+        ev.SenderNetId = senderNetId
+        ev.EmoteId = emoteId
+        ev.StartTick = startTick
+        uint8 [256] wire
+        int wireLen = 0
+        if !QuaxelHubCodec.EncodeEmote(ev, wire, wireLen) { return false }
+
+        int count = (int)Players.Len
+        for i : 0; i < count; i++ {
+            if !Players[i].Active { continue }
+            if i == slot || HasVisibleEdge(Players[i].NetId, senderNetId) {
+                Players[i].EmotesReceived++
+                outDeliveredCount++
+            }
+        }
+        return true
+    }
+
+    // Leader launches a party from a group circle or menu lobby into a co-op instance,
+    // bumping TeleportCounter on every party member so client reconciliation snaps cleanly.
+    bool LaunchParty(uint32 partyId, uint64 leaderCharId, QuaxelLedgerService& ledgerSvc, double nowSec, QuaxelInstanceHandoff& outHandoff)
+    {
+        if !Parties.StartPartyInstance(partyId, leaderCharId, ledgerSvc, nowSec, outHandoff) { return false }
+        int pIdx = Parties.FindPartyIndex(partyId)
+        if pIdx >= 0 {
+            for m : 0; m < Parties.Parties[pIdx].MemberCount; m++ {
+                uint64 charId = Parties.Parties[pIdx].Members[m].CharacterId
+                int pSlot = FindPlayerByCharacter(charId)
+                if pSlot >= 0 {
+                    Players[pSlot].TeleportCounter = (uint16)(Players[pSlot].TeleportCounter + (uint16)1)
+                }
+            }
+        }
+        return true
+    }
+
+    // Runs one 20 Hz hub snapshot pass across every active player:
+    // 1) updates per-observer interest sets & emits Spawn/Despawn transitions,
+    // 2) selects prioritized entities within SnapshotEntityBudget,
+    // 3) delta-encodes against each observer's acked baseline and records byte counts.
+    // When `autoAck` is true (load-test / ideal ack mode), immediately acks the emitted seq.
+    StepSnapshots(uint32 serverTick, bool autoAck)
+    {
+        vec3 origin = vec3(0.0, 0.0, 0.0)
+        int count = (int)Players.Len
+        uint32 [] selected
+        QuaxelEntitySnapshot [] batch
+        QuaxelNetBitWriter writer
+
+        for obs : 0; obs < count; obs++ {
+            if !Players[obs].Active { continue }
+            uint32 obsNetId = Players[obs].NetId
+            uint32 obsLayer = Players[obs].LayerId
+            vec3 obsPos = Players[obs].Position
+
+            // 1. Update interest and detect Spawn / Despawn transitions for same-layer peers.
+            for tgt : 0; tgt < count; tgt++ {
+                if tgt == obs || !Players[tgt].Active || Players[tgt].LayerId != obsLayer { continue }
+                uint32 tgtNetId = Players[tgt].NetId
+                bool inRange = Interests[obs].UpdateEntity(tgtNetId, obsPos, Players[tgt].Position)
+                bool wasVisible = HasVisibleEdge(obsNetId, tgtNetId)
+                if inRange && !wasVisible {
+                    AddVisibleEdge(obsNetId, tgtNetId)
+                    Players[obs].SpawnsReceived++
+                    TotalSpawnsEmitted++
+                } else if !inRange && wasVisible {
+                    RemoveVisibleEdge(obsNetId, tgtNetId)
+                    Players[obs].DespawnsReceived++
+                    TotalDespawnsEmitted++
+                }
+            }
+
+            // 2. Select prioritized entities within budget so nearby players update every snapshot
+            //    and distant ones never starve.
+            Interests[obs].SelectForSnapshot(SnapshotEntityBudget, selected)
+            while batch.Len > 0 { batch-- }
+            for k : 0; k < selected.Len; k++ {
+                int tgtSlot = FindPlayerByNetId(selected[k])
+                if tgtSlot < 0 { continue }
+                QuaxelEntitySnapshot snap
+                snap.NetId = Players[tgtSlot].NetId
+                snap.ArchetypeId = Players[tgtSlot].ArchetypeId
+                snap.Position = Players[tgtSlot].Position
+                snap.Velocity = Players[tgtSlot].Velocity
+                snap.Yaw = Players[tgtSlot].Yaw
+                snap.TeleportCounter = Players[tgtSlot].TeleportCounter
+                batch += snap
+            }
+
+            // 3. Delta-encode snapshot against this observer's last acked baseline.
+            uint32 seq = Snapshots[obs].EncodeDelta(serverTick, origin, batch, writer)
+            if autoAck { Snapshots[obs].AckSnapshot(seq) }
+
+            Players[obs].LastSnapshotBytes = writer.ByteLength
+            if writer.ByteLength > Players[obs].MaxSnapshotBytes {
+                Players[obs].MaxSnapshotBytes = writer.ByteLength
+            }
+            Players[obs].TotalSnapshotBytes += writer.ByteLength
+            Players[obs].SnapshotsSent++
+        }
+    }
+
+    bool IsVisibleTo(uint32 observerClientId, uint32 targetClientId)
+    {
+        int obs = FindPlayerByClient(observerClientId)
+        int tgt = FindPlayerByClient(targetClientId)
+        if obs < 0 || tgt < 0 { return false }
+        return HasVisibleEdge(Players[obs].NetId, Players[tgt].NetId)
+    }
+
+    -bool HasVisibleEdge(uint32 obsNetId, uint32 tgtNetId)
+    {
+        for i : 0; i < VisibleEdges.Len; i++ {
+            if VisibleEdges[i].ObserverNetId == obsNetId && VisibleEdges[i].TargetNetId == tgtNetId {
+                return true
+            }
+        }
+        return false
+    }
+
+    -AddVisibleEdge(uint32 obsNetId, uint32 tgtNetId)
+    {
+        QuaxelHubVisibleEdge edge
+        edge.ObserverNetId = obsNetId
+        edge.TargetNetId = tgtNetId
+        VisibleEdges += edge
+    }
+
+    -RemoveVisibleEdge(uint32 obsNetId, uint32 tgtNetId)
+    {
+        for i : 0; i < VisibleEdges.Len; i++ {
+            if VisibleEdges[i].ObserverNetId == obsNetId && VisibleEdges[i].TargetNetId == tgtNetId {
+                RemoveVisibleEdgeAt((int)i)
+                return
+            }
+        }
+    }
+
+    -RemoveVisibleEdgeAt(int idx)
+    {
+        int last = (int)VisibleEdges.Len - 1
+        if idx != last { VisibleEdges[idx] = VisibleEdges[last] }
+        VisibleEdges--
+    }
+}

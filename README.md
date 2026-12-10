@@ -128,8 +128,8 @@ prebuilt SDK distribution, DLL plugins and incremental builds are not yet suppor
 
 Core contains no Windows code. `Source/Platform/Api` is shared by all platforms;
 `Source/Platform/Windows` owns Win32 imports and `Source/Platform/Headless` is the
-portable fallback. A future Linux implementation plugs into the same build-time
-contract. See [platform architecture](Docs/Platform.md) for module boundaries,
+portable fallback, which also runs on Linux (the dedicated server builds from
+it). A windowed Linux backend would plug into the same build-time contract. See [platform architecture](Docs/Platform.md) for module boundaries,
 window API requirements, text encodings and backend implementation rules.
 
 Duck `string` is always UTF-16; Duck `name` is UTF-8. Native encoding conversion
@@ -142,6 +142,9 @@ belongs in the backend. Neither type is the bootstrap's native `cstring`.
 ../Duck/duck.cmd test Quaxel.Windows.dkp
 ../Duck/duck.cmd test Tests/Mock.dkp
 ```
+
+On Linux, use `../Duck/duck` the same way. `Source/Platform/Native/{system}/`
+holds the few system calls core and the engine make.
 
 ## Audio
 

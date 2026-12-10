@@ -11,7 +11,7 @@ depends = ["quaxel_platform_backend"]
 
 [modules.quaxel_engine]
 sources = ["Source/Engine/**/*.dk", "Source/Platform/Web/AudioThread.dk"]
-depends = ["quaxel_core", "quaxel_platform"]
+depends = ["quaxel_core", "quaxel_platform", "quaxel_net_shared"]
 
 [modules.quaxel_platform_backend]
 sources = ["Source/Platform/Web/Backend/*.dk"]
@@ -19,3 +19,11 @@ libraries = ["Source/Platform/Web/Browser.c"]
 
 [modules.quaxel_core]
 sources = ["Source/Core/**/*.dk", "Source/Platform/Web/Process.dk"]
+
+[modules.quaxel_net_shared]
+sources = ["Source/Net/Shared/**/*.dk"]
+depends = ["quaxel_core"]
+
+[modules.quaxel_net_client]
+sources = ["Source/Net/Client/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]

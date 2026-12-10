@@ -1,0 +1,11 @@
+version = 1
+references = ["Quaxel.Headless.dkp"]
+
+[project]
+name = "QuaxelServer"
+kind = "library"
+build_dir = ".duck/build/server"
+
+[modules.quaxel_net_server]
+sources = ["Source/Net/Server/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]

@@ -29,3 +29,35 @@ QuaxelPlatform
         QuaxelPlatformBackend.SetSyntheticMouse(active, x, y, leftDown, rightDown, wheel)
     }
 }
+QuaxelPlatform
+#{
+    // The clipboard's text, at most max UTF-16 units; "" when it holds none.
+    // In a browser this is what the last paste (Ctrl+V) brought, taken once.
+    string ReadClipboard(int max) { return QuaxelPlatformBackend.ReadClipboard(Math.Max(max, 0)) }
+
+    // Puts text on the clipboard. In a browser this needs the page focused.
+    bool WriteClipboard(string text) { return QuaxelPlatformBackend.WriteClipboard(text) }
+}
+
+// What text fields read: typed characters and editing keys, in the order they
+// came. TakeTextEvent gives 0 once none is left.
+//   > 0   a typed character, as a UTF-16 unit (never a control character)
+//   < 0   -key for Backspace, Tab, Enter, Escape, End, Home, the arrows and
+//         Delete (Windows virtual-key codes), repeating while held as the
+//         system repeats keys; or Copy, Cut or Paste below
+QuaxelTextInput
+#{
+    #int Copy = -1001
+    #int Cut = -1002
+    #int Paste = -1003
+}
+QuaxelPlatform
+#{
+    int TakeTextEvent() { return QuaxelPlatformBackend.TakeTextEvent() }
+
+    // Forgets what was typed, as when no text field is open.
+    ClearTextEvents() { QuaxelPlatformBackend.ClearTextEvents() }
+
+    // Adds an event as if typed: for tests and scripted runs.
+    PushTextEvent(int code) { QuaxelPlatformBackend.PushTextEvent(code) }
+}

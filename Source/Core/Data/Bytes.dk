@@ -182,7 +182,9 @@ T{
         string [] none = QuaxelFiles.List(".duck/no-such-folder", ".qshot")
         T.AreEqual(none.Len, 0)
         for fileName : names { QuaxelFiles.Remove(".duck/list-test/" + fileName) }
-        T.AreEqual(QuaxelProcess.Quote("a b"), "\"a b\"")
+        // Quoted for the shell it goes to: "a b" for cmd.exe, 'a b' for /bin/sh.
+        string quoted = QuaxelProcess.Quote("a b")
+        T.IsTrue(quoted == "\"a b\"" || quoted == "'a b'")
         T.AreEqual(QuaxelProcess.Quote("--live"), "--live")
     }
 
@@ -221,35 +223,19 @@ QuaxelProcess
     // else failure. Open files should be closed first. Does nothing on the web.
     Exit(int code) { QuaxelProcessNative.Exit(code) }
 
-    // Runs a command line through the shell, waiting for it, and gives its exit
-    // code (-1 where processes cannot be started). Its output shares this console.
+    // Runs a command line through the system's shell (cmd.exe, /bin/sh),
+    // waiting for it, and gives its exit code (-1 where processes cannot be
+    // started). Its output shares this console.
     int Run(string command)
     {
         // Our own pending output goes first, so the console reads in order.
         Print(null)
-        // cmd.exe drops the first and last quote of a line that starts with one,
-        // so the whole line goes in one more pair.
-        return QuaxelProcessNative.RunCommand("\"" + command + "\"")
+        return QuaxelProcessNative.RunCommand(command)
     }
 
     // The full path of the running program, or "" where there is none.
-    string ExecutablePath()
-    {
-        uint8 [2080] buffer
-        int length = QuaxelProcessNative.ModuleFileName(null, &buffer[0], 1040)
-        string path = ""
-        for i : 0; i < length; i++ { path = path + (string)char((int)buffer[i * 2] | ((int)buffer[i * 2 + 1] << 8)) }
-        return path
-    }
+    string ExecutablePath() { return QuaxelProcessNative.ExecutablePath() }
 
-    // One command-line argument, quoted when it has a space or is empty.
-    string Quote(string argument)
-    {
-        bool plain = Length(argument) > 0
-        for i : (long)0; i < Length(argument); i++ {
-            int c = (int)CodeUnitAt(argument, i)
-            if c == 32 || c == 9 || c == 34 { plain = false }
-        }
-        return plain ? argument | "\"" + argument + "\""
-    }
+    // One command-line argument, quoted for the system's shell when it needs it.
+    string Quote(string argument) { return QuaxelProcessNative.Quote(argument) }
 }

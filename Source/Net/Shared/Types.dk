@@ -1,0 +1,179 @@
+// Shared multiplayer identifiers, commands, endpoints and metrics.
+// Compiled into both client and server builds via `quaxel_net_shared`.
+// QuaxelNetRole and QuaxelTickContext live in Core/FixedStep.dk so engine hooks share them.
+
+// Delivery channel semantics (Multiplayer.md section 16).
+QuaxelNetChannel : uint8
+#@{
+    UnreliableSequenced,
+    ReliableOrdered,
+    ReliableUnordered
+}
+
+// Connection lifecycle state shared by client sessions and server peers.
+QuaxelNetConnectionState : int
+#@{
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting
+}
+
+// Bit flags packed into QuaxelPlayerCommand.Buttons.
+QuaxelCommandButtons : uint16
+#@{
+    None: 0,
+    Dash: 1 << 0,
+    Primary: 1 << 1,
+    Secondary: 1 << 2,
+    Interact: 1 << 3,
+    Ability1: 1 << 4,
+    Ability2: 1 << 5,
+    Ability3: 1 << 6,
+    Ability4: 1 << 7
+}
+
+// Portable network endpoint (IPv4 or IPv6 bytes plus UDP port).
+// Kept independent of platform socket types so core and shared net stay portable.
+QuaxelNetEndpoint
+{
+    // 0 = none, 4 = IPv4, 6 = IPv6.
+    uint8 Family
+    uint8 [16] Address
+    uint16 Port
+
+    bool IsValid() { return Family == (uint8)4 || Family == (uint8)6 }
+
+    bool Equals(QuaxelNetEndpoint other)
+    {
+        if Family != other.Family || Port != other.Port { return false }
+        int count = Family == (uint8)4 ? 4 | (Family == (uint8)6 ? 16 | 0)
+        for i : 0; i < count; i++ {
+            if Address[i] != other.Address[i] { return false }
+        }
+        return true
+    }
+}
+#{
+    QuaxelNetEndpoint LoopbackV4(uint16 port)
+    {
+        QuaxelNetEndpoint endpoint
+        endpoint.Family = (uint8)4
+        endpoint.Address[0] = (uint8)127
+        endpoint.Address[1] = (uint8)0
+        endpoint.Address[2] = (uint8)0
+        endpoint.Address[3] = (uint8)1
+        endpoint.Port = port
+        return endpoint
+    }
+}
+
+// World-space player input for a single 60 Hz simulation tick (Multiplayer.md section 5).
+// MoveX and MoveZ are quantized to [-32767, 32767] representing [-1.0, 1.0].
+// AimYaw maps [0, 65535] to [0, 2*pi). AimDistance is in centimetres (0 = none).
+QuaxelPlayerCommand
+{
+    uint32 Tick
+    int16 MoveX
+    int16 MoveZ
+    uint16 AimYaw
+    uint16 AimDistance
+    uint16 Buttons
+    // Increments on each new press edge so brief taps survive packet loss.
+    uint8 ActionSeq
+
+    bool HasButton(QuaxelCommandButtons button)
+    {
+        return (Buttons & (uint16)button) != (uint16)0
+    }
+
+    vec3 MoveDirection()
+    {
+        return vec3((float)MoveX / 32767.0, 0.0, (float)MoveZ / 32767.0)
+    }
+
+    // Returns a copy with edge-triggered press markers cleared for command repetition.
+    QuaxelPlayerCommand WithoutEdges()
+    {
+        QuaxelPlayerCommand copy = this
+        copy.Buttons = (uint16)0
+        return copy
+    }
+}
+#{
+    int16 QuantizeAxis(float value)
+    {
+        float clamped = Math.Clamp(value, -1.0, 1.0)
+        int scaled = (int)Math.Round(clamped * 32767.0)
+        if scaled < -32767 { scaled = -32767 }
+        if scaled > 32767 { scaled = 32767 }
+        return (int16)scaled
+    }
+
+    uint16 QuantizeYaw(float radians)
+    {
+        float twoPi = 6.2831853
+        float wrapped = Math.Mod(radians, twoPi)
+        if wrapped < 0.0 { wrapped += twoPi }
+        int scaled = (int)Math.Round((wrapped / twoPi) * 65536.0)
+        return (uint16)(scaled & 65535)
+    }
+
+    float UnquantizeYaw(uint16 encoded)
+    {
+        return ((float)encoded / 65536.0) * 6.2831853
+    }
+}
+
+// Minimal authoritative movement snapshot exchanged for prediction and reconciliation
+// (Multiplayer.md sections 6-7). Quantized on the wire to 1 mm position and 1 cm/s velocity.
+QuaxelNetMoveState
+{
+    vec3 Position
+    vec3 Velocity
+    uint16 Yaw
+    uint16 TeleportCounter
+}
+
+// Runtime telemetry matching Multiplayer.md section 17 metrics.
+QuaxelNetStats
+{
+    float RoundTripMs
+    float PacketLossPercent
+    int BytesSent
+    int BytesReceived
+    int PacketsSent
+    int PacketsReceived
+    int Corrections
+    float MaxCorrectionMeters
+    int TerrainReplayCorrections
+    int ServerBufferDepth
+    int ClientLeadTicks
+    float TimeDilation
+    float InterpDelayMs
+}
+T{
+    QuantizeMoveAndYawRoundTrips()
+    {
+        int16 pos = QuaxelPlayerCommand.QuantizeAxis(1.0)
+        int16 neg = QuaxelPlayerCommand.QuantizeAxis(-1.0)
+        int16 over = QuaxelPlayerCommand.QuantizeAxis(2.5)
+        T.AreEqual((int)pos, 32767)
+        T.AreEqual((int)neg, -32767)
+        T.AreEqual((int)over, 32767)
+
+        uint16 halfTurn = QuaxelPlayerCommand.QuantizeYaw(3.1415926)
+        float decoded = QuaxelPlayerCommand.UnquantizeYaw(halfTurn)
+        T.IsTrue(Math.Abs(decoded - 3.1415926) < 0.001)
+    }
+
+    LoopbackEndpointsCompareEqual()
+    {
+        QuaxelNetEndpoint a = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        QuaxelNetEndpoint b = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        QuaxelNetEndpoint c = QuaxelNetEndpoint.LoopbackV4((uint16)7778)
+        T.IsTrue(a.IsValid())
+        T.IsTrue(a.Equals(b))
+        T.IsFalse(a.Equals(c))
+    }
+}

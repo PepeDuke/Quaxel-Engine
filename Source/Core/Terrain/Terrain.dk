@@ -139,6 +139,9 @@ QuaxelTerrain
     // The chunk slot being loaded in, a row of columns at a time, else -1.
     -int LoadSlot = -1
     -int LoadRow
+    // When false (dedicated servers), ApplyBreak removes carved and detached voxels
+    // without spawning cosmetic rigid-body clumps or particles (Multiplayer.md section 10.3).
+    bool SpawnDebris = true
     // Owned nodes the terrain destroyed since the last DrainRemovedNodes.
     -int [] RemovedNodes
     // Chunks that left residency since the last physics sync, so sleeping
@@ -690,6 +693,18 @@ QuaxelTerrain
     // before it returns. False if no layout fits or a world call fails.
     bool Reconfigure(QuaxelWorld& world, QuaxelTerrainConfig config, vec3 focus)
     {
+        if !BeginReconfigure(world, config) { return false }
+        while !IsReady(focus) {
+            if !Stream(world, focus, 1000000) { return false }
+        }
+        return true
+    }
+
+    // The first half of Reconfigure: the old layout goes and the new one is
+    // set, with nothing built yet. Stream builds it, as much a call as its
+    // budget and ForceRadius allow, for a caller that can't wait for all of it.
+    bool BeginReconfigure(QuaxelWorld& world, QuaxelTerrainConfig config)
+    {
         // Everything on the old layout goes: its chunks, their placements and
         // the nodes the terrain owns on them.
         BuildSlot = -1
@@ -702,11 +717,7 @@ QuaxelTerrain
         Carves.Clear()
         BuildPhase = 0
         Placements.Clear()
-        if !Configure(config) { return false }
-        while !IsReady(focus) {
-            if !Stream(world, focus, 1000000) { return false }
-        }
-        return true
+        return Configure(config)
     }
 
     // Creates the render pool, enough for the load window, and the chunk
@@ -2655,6 +2666,321 @@ QuaxelTerrain
             BackfillColumnShell(world, wCol, wRow - 1)
             BackfillColumnShell(world, wCol, wRow + 1)
         }
+    }
+
+    // Converts a world X or Z coordinate to its terrain chunk index.
+    int ChunkCoordOf(float worldPosition) { return ChunkOf(worldPosition) }
+
+    -uint64 HashMixU32(uint64 hash, uint32 value)
+    {
+        uint64 h = hash
+        h = (h ^ (uint64)(value & (uint32)255)) * (uint64)1099511628211
+        h = (h ^ (uint64)((value >> (uint32)8) & (uint32)255)) * (uint64)1099511628211
+        h = (h ^ (uint64)((value >> (uint32)16) & (uint32)255)) * (uint64)1099511628211
+        h = (h ^ (uint64)((value >> (uint32)24) & (uint32)255)) * (uint64)1099511628211
+        return h
+    }
+
+    // Deterministic 64-bit content hash over a resident chunk's terrain heights and
+    // placement voxel occupancy (Multiplayer.md section 10.1). Excludes cosmetic debris.
+    // Returns 0 when the chunk is not currently resident.
+    uint64 HashChunk(QuaxelWorld& world, int cx, int cz)
+    {
+        int slot = FindChunk(cx, cz)
+        if slot < 0 || !Chunks[slot].Valid { return (uint64)0 }
+
+        uint64 hash = (uint64)14695981039346656037
+        hash = HashMixU32(hash, (uint32)cx)
+        hash = HashMixU32(hash, (uint32)cz)
+
+        int cols = ChunkColumns * ChunkColumns
+        for idx : 0; idx < cols; idx++ {
+            uint32 packed = ((uint32)Chunks[slot].PlayHeights[idx] & (uint32)65535) | (Chunks[slot].Carved[idx] ? (uint32)65536 | (uint32)0)
+            hash = HashMixU32(hash, packed)
+        }
+
+        int pCount = (int)Chunks[slot].PlacementIndexes.Len
+        hash = HashMixU32(hash, (uint32)pCount)
+        for i : 0; i < pCount; i++ {
+            int pIdx = Chunks[slot].PlacementIndexes[i]
+            hash = HashMixU32(hash, (uint32)pIdx)
+            bool destroyed = Placements[pIdx].Destroyed
+            hash = HashMixU32(hash, destroyed ? (uint32)1 | (uint32)0)
+            if destroyed { continue }
+
+            int vol = Placements[pIdx].ShownVolume >= 0 ? Placements[pIdx].ShownVolume | Placements[pIdx].Volume
+            ivec3 dims = world.VolumeCells(vol)
+            hash = HashMixU32(hash, (uint32)dims.X)
+            hash = HashMixU32(hash, (uint32)dims.Y)
+            hash = HashMixU32(hash, (uint32)dims.Z)
+            uint32 word = (uint32)0
+            int bit = 0
+            for z : 0; z < dims.Z; z++ | y : 0; y < dims.Y; y++ | x : 0; x < dims.X; x++ {
+                if world.GetVoxel(vol, x, y, z) >= 0 {
+                    word = word | ((uint32)1 << (uint32)bit)
+                }
+                bit++
+                if bit == 32 {
+                    hash = HashMixU32(hash, word)
+                    word = (uint32)0
+                    bit = 0
+                }
+            }
+            if bit > 0 { hash = HashMixU32(hash, word) }
+        }
+        return hash == (uint64)0 ? (uint64)1 | hash
+    }
+
+    -AppendDeltaU16(uint8 []& out, uint16 v)
+    {
+        out += (uint8)(v & (uint16)255)
+        out += (uint8)((v >> (uint16)8) & (uint16)255)
+    }
+
+    -AppendDeltaU32(uint8 []& out, uint32 v)
+    {
+        out += (uint8)(v & (uint32)255)
+        out += (uint8)((v >> (uint32)8) & (uint32)255)
+        out += (uint8)((v >> (uint32)16) & (uint32)255)
+        out += (uint8)((v >> (uint32)24) & (uint32)255)
+    }
+
+    -bool ReadDeltaU8(uint8 []& src, int& cursor, uint8& value)
+    {
+        if cursor + 1 > (int)src.Len { return false }
+        value = src[cursor]
+        cursor++
+        return true
+    }
+
+    -bool ReadDeltaU16(uint8 []& src, int& cursor, uint16& value)
+    {
+        if cursor + 2 > (int)src.Len { return false }
+        uint16 lo = (uint16)src[cursor]
+        uint16 hi = (uint16)src[cursor + 1]
+        cursor += 2
+        value = lo | (hi << (uint16)8)
+        return true
+    }
+
+    -bool ReadDeltaU32(uint8 []& src, int& cursor, uint32& value)
+    {
+        if cursor + 4 > (int)src.Len { return false }
+        uint32 b0 = (uint32)src[cursor]
+        uint32 b1 = (uint32)src[cursor + 1]
+        uint32 b2 = (uint32)src[cursor + 2]
+        uint32 b3 = (uint32)src[cursor + 3]
+        cursor += 4
+        value = b0 | (b1 << (uint32)8) | (b2 << (uint32)16) | (b3 << (uint32)24)
+        return true
+    }
+
+    // Exports a gzip-compressed authoritative delta for chunk (cx, cz): carved terrain
+    // columns relative to OriginalHeights and placement destruction/carve occupancy masks
+    // (Multiplayer.md sections 10.1 and 10.5).
+    bool ExportChunkDelta(QuaxelWorld& world, int cx, int cz, uint8 []& outGzipped)
+    {
+        while outGzipped.Len > 0 { outGzipped-- }
+        int slot = FindChunk(cx, cz)
+        if slot < 0 || !Chunks[slot].Valid { return false }
+
+        uint8 [] raw
+        raw += (uint8)0x51
+        raw += (uint8)0x43
+        raw += (uint8)0x01
+        AppendDeltaU32(raw, (uint32)cx)
+        AppendDeltaU32(raw, (uint32)cz)
+
+        int cols = ChunkColumns * ChunkColumns
+        int [] carvedIdx
+        for idx : 0; idx < cols; idx++ {
+            if Chunks[slot].Carved[idx] || Chunks[slot].PlayHeights[idx] != Chunks[slot].OriginalHeights[idx] {
+                carvedIdx += idx
+            }
+        }
+        AppendDeltaU16(raw, (uint16)carvedIdx.Len)
+        for i : 0; i < carvedIdx.Len; i++ {
+            int idx = carvedIdx[i]
+            AppendDeltaU16(raw, (uint16)idx)
+            AppendDeltaU16(raw, (uint16)Chunks[slot].PlayHeights[idx])
+        }
+
+        int pCount = (int)Chunks[slot].PlacementIndexes.Len
+        AppendDeltaU16(raw, (uint16)pCount)
+        for i : 0; i < pCount; i++ {
+            int pIdx = Chunks[slot].PlacementIndexes[i]
+            AppendDeltaU32(raw, (uint32)pIdx)
+            if Placements[pIdx].Destroyed {
+                raw += (uint8)1
+            } else if Placements[pIdx].ShownVolume < 0 {
+                raw += (uint8)0
+            } else {
+                raw += (uint8)2
+                int vol = Placements[pIdx].ShownVolume
+                ivec3 dims = world.VolumeCells(vol)
+                AppendDeltaU16(raw, (uint16)dims.X)
+                AppendDeltaU16(raw, (uint16)dims.Y)
+                AppendDeltaU16(raw, (uint16)dims.Z)
+                uint8 byteVal = (uint8)0
+                int bit = 0
+                for z : 0; z < dims.Z; z++ | y : 0; y < dims.Y; y++ | x : 0; x < dims.X; x++ {
+                    if world.GetVoxel(vol, x, y, z) >= 0 {
+                        byteVal = byteVal | ((uint8)1 << (uint8)bit)
+                    }
+                    bit++
+                    if bit == 8 {
+                        raw += byteVal
+                        byteVal = (uint8)0
+                        bit = 0
+                    }
+                }
+                if bit > 0 { raw += byteVal }
+            }
+        }
+
+        QuaxelGzip.Compress(raw, outGzipped)
+        return outGzipped.Len > 0
+    }
+
+    // Applies a gzipped chunk delta exported by the server, restoring terrain heights
+    // and placement voxel occupancy so HashChunk matches authoritatively.
+    bool ImportChunkDelta(QuaxelWorld& world, int cx, int cz, uint8 []& gzipped)
+    {
+        int slot = FindChunk(cx, cz)
+        if slot < 0 || !Chunks[slot].Valid { return false }
+
+        uint8 [] raw
+        if !QuaxelGzip.Decompress(gzipped, raw) { return false }
+        int cursor = 0
+        uint8 m0 = (uint8)0
+        uint8 m1 = (uint8)0
+        uint8 ver = (uint8)0
+        uint32 rcx = (uint32)0
+        uint32 rcz = (uint32)0
+        if !ReadDeltaU8(raw, cursor, m0) || !ReadDeltaU8(raw, cursor, m1) || !ReadDeltaU8(raw, cursor, ver) { return false }
+        if m0 != (uint8)0x51 || m1 != (uint8)0x43 || ver != (uint8)0x01 { return false }
+        if !ReadDeltaU32(raw, cursor, rcx) || !ReadDeltaU32(raw, cursor, rcz) { return false }
+        if (int)rcx != cx || (int)rcz != cz { return false }
+
+        // Reset any previous local carves in this chunk back to OriginalHeights first.
+        for i : (int)Carves.Len - 1; i >= 0; i-- {
+            if Carves[i].ChunkX == cx && Carves[i].ChunkZ == cz { Carves -= [i] }
+        }
+        int cols = ChunkColumns * ChunkColumns
+        int vol = Chunks[slot].Volume
+        for idx : 0; idx < cols; idx++ {
+            int origH = Chunks[slot].OriginalHeights[idx]
+            int curH = Chunks[slot].PlayHeights[idx]
+            if Chunks[slot].Carved[idx] || curH != origH {
+                int lx = idx / ChunkColumns
+                int lz = idx - lx * ChunkColumns
+                Chunks[slot].Heights[idx] = origH
+                Chunks[slot].PlayHeights[idx] = origH
+                Chunks[slot].Raw[idx] = origH
+                Chunks[slot].Carved[idx] = false
+                if vol >= 0 {
+                    int clampedOld = Math.Min(curH, ChunkCells)
+                    int clampedNew = Math.Min(origH, ChunkCells)
+                    for y : clampedNew; y < clampedOld; y++ { world.SetVoxel(vol, lx, y, lz, -1) }
+                }
+                BackfillColumnShell(world, cx * ChunkColumns + lx, cz * ChunkColumns + lz)
+            }
+        }
+
+        // Apply authoritative carved column deltas.
+        uint16 carveCount = (uint16)0
+        if !ReadDeltaU16(raw, cursor, carveCount) { return false }
+        for i : 0; i < (int)carveCount; i++ {
+            uint16 idxRaw = (uint16)0
+            uint16 hRaw = (uint16)0
+            if !ReadDeltaU16(raw, cursor, idxRaw) || !ReadDeltaU16(raw, cursor, hRaw) { return false }
+            int idx = (int)idxRaw
+            if idx < 0 || idx >= cols { return false }
+            int newH = Math.Min((int)hRaw, ChunkCells)
+            int oldH = Math.Min(Chunks[slot].Heights[idx], ChunkCells)
+            int lx = idx / ChunkColumns
+            int lz = idx - lx * ChunkColumns
+            if vol >= 0 {
+                for y : newH; y < oldH; y++ { world.SetVoxel(vol, lx, y, lz, -1) }
+            }
+            Chunks[slot].Heights[idx] = newH
+            Chunks[slot].PlayHeights[idx] = newH
+            Chunks[slot].Raw[idx] = newH
+            Chunks[slot].Carved[idx] = true
+            RecordCarve(cx, cz, lx, lz, newH)
+            int wCol = cx * ChunkColumns + lx
+            int wRow = cz * ChunkColumns + lz
+            BackfillColumnShell(world, wCol, wRow)
+            BackfillColumnShell(world, wCol - 1, wRow)
+            BackfillColumnShell(world, wCol + 1, wRow)
+            BackfillColumnShell(world, wCol, wRow - 1)
+            BackfillColumnShell(world, wCol, wRow + 1)
+        }
+
+        // Apply authoritative placement states and occupancy masks.
+        uint16 pCount = (uint16)0
+        if !ReadDeltaU16(raw, cursor, pCount) { return false }
+        for i : 0; i < (int)pCount; i++ {
+            uint32 pIdxRaw = (uint32)0
+            uint8 state = (uint8)0
+            if !ReadDeltaU32(raw, cursor, pIdxRaw) || !ReadDeltaU8(raw, cursor, state) { return false }
+            int pIdx = (int)pIdxRaw
+            if pIdx < 0 || pIdx >= (int)Placements.Len { return false }
+
+            int pNode = 0
+            for n : 0; n < Chunks[slot].PlacementIndexes.Len; n++ {
+                if Chunks[slot].PlacementIndexes[n] == pIdx {
+                    pNode = Chunks[slot].PlacementNodes[n]
+                    break
+                }
+            }
+
+            if state == (uint8)0 {
+                Placements[pIdx].Destroyed = false
+                if Placements[pIdx].ShownVolume >= 0 {
+                    ReplacePlacement(world, pIdx, Placements[pIdx].Volume)
+                    Placements[pIdx].ShownVolume = -1
+                }
+                if pNode > 0 { world.SetHidden(pNode, false) }
+                RefreshPlacementFootprint(world, pIdx)
+            } else if state == (uint8)1 {
+                Placements[pIdx].Destroyed = true
+                if pNode > 0 { world.SetHidden(pNode, true) }
+                RefreshPlacementFootprint(world, pIdx)
+            } else if state == (uint8)2 {
+                uint16 dx = (uint16)0
+                uint16 dy = (uint16)0
+                uint16 dz = (uint16)0
+                if !ReadDeltaU16(raw, cursor, dx) || !ReadDeltaU16(raw, cursor, dy) || !ReadDeltaU16(raw, cursor, dz) { return false }
+                int activeVol = EnsureEditablePlacement(world, pIdx)
+                if activeVol < 0 { return false }
+                int tmplVol = Placements[pIdx].Volume
+                ivec3 dims = world.VolumeCells(activeVol)
+                if dims.X != (int)dx || dims.Y != (int)dy || dims.Z != (int)dz { return false }
+                world.CopyVolumeVoxels(tmplVol, activeVol)
+                Placements[pIdx].Destroyed = false
+                if pNode > 0 { world.SetHidden(pNode, false) }
+
+                uint8 byteVal = (uint8)0
+                int bit = 8
+                for z : 0; z < dims.Z; z++ | y : 0; y < dims.Y; y++ | x : 0; x < dims.X; x++ {
+                    if bit == 8 {
+                        if !ReadDeltaU8(raw, cursor, byteVal) { return false }
+                        bit = 0
+                    }
+                    if (byteVal & ((uint8)1 << (uint8)bit)) == (uint8)0 {
+                        world.SetVoxel(activeVol, x, y, z, -1)
+                    }
+                    bit++
+                }
+                RefreshPlacementFootprint(world, pIdx)
+            } else {
+                return false
+            }
+        }
+
+        Chunks[slot].ChangeRevision++
+        return true
     }
 }
 @{

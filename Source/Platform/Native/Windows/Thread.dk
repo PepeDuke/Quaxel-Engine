@@ -1,0 +1,13 @@
+// Thread helpers for the engine's own threads, on Windows.
+QuaxelThreadNative
+#{
+    -extern "C" void* GetCurrentThread()
+    -extern "C" int SetThreadPriority(void* thread, int priority)
+
+    // Runs the calling thread above normal priority (THREAD_PRIORITY_HIGHEST),
+    // so a busy main thread does not starve it. False when the system refuses.
+    bool RaisePriority()
+    {
+        return SetThreadPriority(GetCurrentThread(), 2) != 0
+    }
+}

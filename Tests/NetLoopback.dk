@@ -1,0 +1,1092 @@
+// End-to-end loopback tests joining the split client (`quaxel_net_client`)
+// and server (`quaxel_net_server`) modules over QuaxelLoopbackLink.
+
+// Shared deterministic movement step run identically on client and server (section 6).
+QuaxelLoopbackMove
+#{
+    QuaxelNetMoveState Step(QuaxelNetMoveState state, QuaxelPlayerCommand cmd, float dt)
+    {
+        vec3 dir = cmd.MoveDirection()
+        float speed = cmd.HasButton(QuaxelCommandButtons.Dash) ? 10.0 | 5.0
+        state.Velocity = dir * speed
+        state.Position = state.Position + state.Velocity * dt
+        state.Yaw = cmd.AimYaw
+        return state
+    }
+}
+
+QuaxelNetLoopbackTests
+{
+}
+T{
+    ClientAndServerConnectAndExchangeCommandsOverSimulatedLatency()
+    {
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 75.0
+        sim.Seed = (uint32)11
+        link.Configure(sim)
+
+        QuaxelNetServer server
+        server.SnapshotIntervalTicks = 1
+        QuaxelNetClient client
+
+        QuaxelNetEndpoint endpoint = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        T.IsTrue(client.Connect((uint32)42, endpoint, link))
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connecting)
+
+        // Advance one way (75 ms) so server receives ConnectRequest and replies.
+        link.Advance(0.08)
+        T.AreEqual(server.PumpLoopback(link), 1)
+        T.AreEqual(server.ConnectedCount(), 1)
+
+        // Advance back (75 ms) so client receives ConnectAccept.
+        link.Advance(0.08)
+        T.AreEqual(client.PumpLoopback(link), 1)
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+        T.AreEqual(client.LocalNetId, (uint32)1)
+
+        // Client builds and sends commands for ticks 1..3.
+        uint16 dash = (uint16)QuaxelCommandButtons.Dash
+        QuaxelPlayerCommand c1 = client.Commands.Build((uint32)1, vec3(1.0, 0.0, 0.0), 0.5, 2.0, dash)
+        QuaxelPlayerCommand c2 = client.Commands.Build((uint32)2, vec3(0.0, 0.0, 1.0), 1.0, 0.0, (uint16)0)
+        QuaxelPlayerCommand c3 = client.Commands.Build((uint32)3, vec3(-1.0, 0.0, 0.0), 1.5, 0.0, (uint16)0)
+        T.IsTrue(client.SendCommand(c1, link))
+        T.IsTrue(client.SendCommand(c2, link))
+        T.IsTrue(client.SendCommand(c3, link))
+
+        // Deliver commands to server and step 3 authoritative ticks.
+        link.Advance(0.08)
+        T.IsTrue(server.PumpLoopback(link) >= 1)
+
+        server.StepTick(link)
+        QuaxelPlayerCommand executed
+        bool guessed = true
+        T.IsTrue(server.GetLastCommand((uint32)42, executed, guessed))
+        T.IsFalse(guessed)
+        T.AreEqual(executed.Tick, (uint32)1)
+        T.IsTrue(executed.HasButton(QuaxelCommandButtons.Dash))
+
+        server.StepTick(link)
+        server.StepTick(link)
+        T.IsTrue(server.GetLastCommand((uint32)42, executed, guessed))
+        T.IsFalse(guessed)
+        T.AreEqual(executed.Tick, (uint32)3)
+
+        // Deliver server snapshots back to client and confirm acked tick advances to 3.
+        link.Advance(0.08)
+        T.IsTrue(client.PumpLoopback(link) >= 1)
+        T.AreEqual(client.LastServerAckedTick, (uint32)3)
+    }
+
+    PredictionAndReliableDeliveryHoldUnder150MsRttJitterAndLoss()
+    {
+        // Multiplayer.md section 17 target: 150 ms RTT, 20 ms jitter, 2% packet loss.
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 75.0
+        sim.JitterMs = 10.0
+        sim.LossRate = 0.02
+        sim.Seed = (uint32)1337
+        link.Configure(sim)
+
+        QuaxelNetServer server
+        server.SnapshotIntervalTicks = 2
+        QuaxelNetClient client
+        QuaxelNetEndpoint endpoint = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+
+        // Handshake with retry until connected.
+        T.IsTrue(client.Connect((uint32)7, endpoint, link))
+        for step : 0; step < 30; step++ {
+            link.Advance(0.02)
+            server.PumpLoopback(link)
+            client.PumpLoopback(link)
+            if client.State == QuaxelNetConnectionState.Connected { break }
+        }
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        QuaxelNetMoveState clientState
+        QuaxelNetMoveState serverState
+        int corrections = 0
+        int reliableReceived = 0
+        int reliableSent = 0
+        uint32 clientTick = (uint32)0
+
+        // Client leads server by 7 ticks (~117 ms) to absorb 75 ms one-way + 10 ms jitter + 2% loss.
+        int leadTicks = 7
+        for frame : 0; frame < 150; frame++ {
+            link.Advance(Quaxel.FixedDeltaSeconds())
+
+            // Client predicts next tick and sends redundant commands.
+            clientTick++
+            float angle = (float)clientTick * 0.08
+            vec3 move = vec3(Math.Cos(angle), 0.0, Math.Sin(angle))
+            uint16 buttons = (clientTick % (uint32)20) == (uint32)0 ? (uint16)QuaxelCommandButtons.Dash | (uint16)0
+            QuaxelPlayerCommand cmd = client.Commands.Build(clientTick, move, angle, 0.0, buttons)
+            clientState = QuaxelLoopbackMove.Step(clientState, cmd, dt)
+            client.Prediction.Record(clientTick, cmd, clientState.Position, clientState.Velocity, clientState.TeleportCounter, (uint64)0)
+            client.SendCommand(cmd, link)
+
+            // Server pumps commands and steps once client lead buffer is established.
+            server.PumpLoopback(link)
+            if frame >= leadTicks {
+                server.BeginTick()
+                QuaxelPlayerCommand authCmd
+                bool wasGuessed = false
+                if server.GetLastCommand((uint32)7, authCmd, wasGuessed) {
+                    serverState = QuaxelLoopbackMove.Step(serverState, authCmd, dt)
+                    server.SetPeerMoveState((uint32)7, serverState)
+                }
+                // Queue 10 reliable ordered break events from server to client.
+                if reliableSent < 10 && (frame % 10) == 0 {
+                    reliableSent++
+                    uint8 [256] evData
+                    evData[0] = (uint8)reliableSent
+                    T.IsTrue(server.SendReliable((uint32)7, QuaxelPacketKind.BreakEvent, evData, 1) != (uint32)0)
+                }
+                server.EndTick(link)
+            }
+
+            // Client pumps snapshots & reliable frames, verifies prediction matches server.
+            client.PumpLoopback(link)
+            uint32 snapTick = (uint32)0
+            QuaxelNetMoveState snapState
+            if client.ConsumeSnapshot(snapTick, snapState) && snapTick > (uint32)0 {
+                if client.Prediction.NeedsCorrection(snapTick, snapState.Position, snapState.TeleportCounter) {
+                    corrections++
+                }
+            }
+            QuaxelReliableMessage rel
+            while client.PopReliable(rel) {
+                reliableReceived++
+                T.AreEqual(rel.Kind, QuaxelPacketKind.BreakEvent)
+                T.AreEqual((int)rel.Data[0], reliableReceived)
+            }
+        }
+
+        // Flush remaining in-flight reliable frames and acks.
+        for tail : 0; tail < 40; tail++ {
+            link.Advance(0.02)
+            server.PumpLoopback(link)
+            server.FlushReliable(link)
+            client.PumpLoopback(link)
+            QuaxelReliableMessage rel
+            while client.PopReliable(rel) {
+                reliableReceived++
+                T.AreEqual(rel.Kind, QuaxelPacketKind.BreakEvent)
+                T.AreEqual((int)rel.Data[0], reliableReceived)
+            }
+        }
+
+        T.AreEqual(corrections, 0)
+        T.AreEqual(reliableSent, 10)
+        T.AreEqual(reliableReceived, 10)
+        T.IsTrue(client.Stats.RoundTripMs >= 110.0 && client.Stats.RoundTripMs <= 210.0)
+    }
+
+    ReconciliationReplayDedupsEventsAndSmoothsVisualOffset()
+    {
+        QuaxelPredictionBuffer prediction
+        QuaxelSimEventDeduper deduper
+        QuaxelCommandBuilder builder
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+
+        // Client predicts ticks 1..12, emitting one footstep event per tick.
+        QuaxelNetMoveState clientState
+        int presentedFootsteps = 0
+        for t : 1; t <= 12; t++ {
+            QuaxelPlayerCommand cmd = builder.Build((uint32)t, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+            clientState = QuaxelLoopbackMove.Step(clientState, cmd, dt)
+            prediction.Record((uint32)t, cmd, clientState.Position, clientState.Velocity, clientState.TeleportCounter, (uint64)0)
+
+            QuaxelSimEvent ev
+            ev.Kind = QuaxelSimEventKind.Footstep
+            ev.Tick = (uint32)t
+            ev.SourceNetId = (uint32)1
+            ev.Sequence = (uint16)0
+            if deduper.ShouldPresent(ev) { presentedFootsteps++ }
+        }
+        T.AreEqual(presentedFootsteps, 12)
+
+        // Authoritative snapshot arrives for tick 6 with a +0.40 m server knockback divergence.
+        QuaxelPredictedTick snap6
+        T.IsTrue(prediction.TryGet((uint32)6, snap6))
+        vec3 authPos6 = snap6.Position + vec3(0.4, 0.0, 0.0)
+        T.IsTrue(prediction.NeedsCorrection((uint32)6, authPos6, (uint16)0))
+
+        // Reconcile: reset to authoritative tick 6 and replay stored commands 7..12 silently.
+        vec3 oldVisualPos = clientState.Position
+        QuaxelNetMoveState replayed
+        replayed.Position = authPos6
+        replayed.Velocity = snap6.Velocity
+        for t : 7; t <= 12; t++ {
+            QuaxelPredictedTick stored
+            T.IsTrue(prediction.TryGet((uint32)t, stored))
+            replayed = QuaxelLoopbackMove.Step(replayed, stored.Command, dt)
+            prediction.Record((uint32)t, stored.Command, replayed.Position, replayed.Velocity, replayed.TeleportCounter, (uint64)0)
+
+            QuaxelSimEvent ev
+            ev.Kind = QuaxelSimEventKind.Footstep
+            ev.Tick = (uint32)t
+            ev.SourceNetId = (uint32)1
+            ev.Sequence = (uint16)0
+            if deduper.ShouldPresent(ev) { presentedFootsteps++ }
+        }
+
+        // Silent replay must not duplicate footsteps; position reflects the +0.40 m knockback.
+        T.AreEqual(presentedFootsteps, 12)
+        T.IsTrue(Math.Abs((replayed.Position.X - oldVisualPos.X) - 0.4) < 0.002)
+
+        // Visual render offset absorbs the 0.40 m jump and decays smoothly over 150 ms.
+        prediction.ApplyVisualCorrection(oldVisualPos, replayed.Position, false)
+        float initialErr = prediction.RenderOffset.Length()
+        T.IsTrue(Math.Abs(initialErr - 0.4) < 0.002)
+        for frame : 0; frame < 10; frame++ {
+            prediction.DecayRenderOffset(0.01666667)
+        }
+        T.IsTrue(prediction.RenderOffset.Length() < initialErr * 0.2)
+
+        // Remote player interpolates smoothly between buffered server snapshots.
+        QuaxelRemoteInterpolator remote
+        remote.DelaySeconds = 0.1
+        remote.Push((uint32)6, 0.10, vec3(0.0, 0.0, 0.0), vec3(5.0, 0.0, 0.0), 0.0)
+        remote.Push((uint32)12, 0.20, vec3(0.5, 0.0, 0.0), vec3(5.0, 0.0, 0.0), 0.0)
+        QuaxelRemotePose pose = remote.Evaluate(0.25)
+        T.IsTrue(pose.Valid)
+        T.IsFalse(pose.Extrapolated)
+        T.IsTrue(Math.Abs(pose.Position.X - 0.25) < 0.001)
+    }
+
+    DestructionReplicationMatchesChunkHashAndResyncsMismatch()
+    {
+        QuaxelWorld serverWorld()
+        QuaxelTerrain serverTerrain()
+        serverTerrain.SpawnDebris = false
+        QuaxelWorld clientWorld()
+        QuaxelTerrain clientTerrain()
+        clientTerrain.SpawnDebris = true
+
+        QuaxelTerrainConfig cfg
+        cfg.Seed = (uint)17
+        T.IsTrue(serverTerrain.Configure(cfg))
+        T.IsTrue(serverTerrain.Start(serverWorld, vec3(0.0, 0.0, 0.0)))
+        T.IsTrue(clientTerrain.Configure(cfg))
+        T.IsTrue(clientTerrain.Start(clientWorld, vec3(0.0, 0.0, 0.0)))
+
+        int cx = serverTerrain.ChunkCoordOf(0.0)
+        int cz = serverTerrain.ChunkCoordOf(0.0)
+        uint64 initialServerHash = serverTerrain.HashChunk(serverWorld, cx, cz)
+        uint64 initialClientHash = clientTerrain.HashChunk(clientWorld, cx, cz)
+        T.IsTrue(initialServerHash != (uint64)0)
+        T.AreEqual(initialServerHash, initialClientHash)
+
+        // Connect loopback client and server.
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 40.0
+        link.Configure(sim)
+        QuaxelNetServer server
+        QuaxelNetClient client
+        T.IsTrue(client.Connect((uint32)9, QuaxelNetEndpoint.LoopbackV4((uint16)7777), link))
+        link.Advance(0.05)
+        server.PumpLoopback(link)
+        link.Advance(0.05)
+        client.PumpLoopback(link)
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+
+        float groundY = clientTerrain.TerrainHeightAt(0.0, 0.0)
+        QuaxelBreakRequest blast
+        blast.Shape = QuaxelBreakShape.Sphere
+        blast.Origin = vec3(0.0, groundY, 0.0)
+        blast.Radius = 0.85
+        blast.BreakPower = 55
+        blast.TargetFlags = QuaxelVoxelMaterial.All
+        blast.AllowTerrainCarve = true
+        blast.ImpulseMode = QuaxelImpulseMode.RadialOutward
+        blast.ImpulseStrength = 4.0
+        blast.UpwardLift = 3.0
+        blast.ClumpSize = 5
+
+        // Client predicts its own break (spawns cosmetic debris) and records (tick, actionSeq).
+        QuaxelPredictedBreakLog predictedBreaks
+        QuaxelBreakResult clientRes = clientTerrain.ApplyBreak(clientWorld, blast)
+        predictedBreaks.Record((uint32)20, (uint8)1)
+        T.IsTrue(clientRes.TerrainColumnsCarved > 0)
+        T.IsTrue(clientRes.ClumpsSpawned > 0)
+
+        // Server applies the same break with SpawnDebris = false (zero debris bodies spawned).
+        QuaxelBreakResult serverRes = serverTerrain.ApplyBreak(serverWorld, blast)
+        T.AreEqual(serverRes.TerrainColumnsCarved, clientRes.TerrainColumnsCarved)
+        T.AreEqual(serverRes.ClumpsSpawned, 0)
+
+        uint64 serverHashAfter = serverTerrain.HashChunk(serverWorld, cx, cz)
+        T.IsTrue(serverHashAfter != initialServerHash)
+
+        // Server broadcasts BreakEvent with ChunkHashAfter over the reliable ordered channel.
+        QuaxelBreakEvent outEv
+        outEv.BreakId = (uint32)1
+        outEv.Tick = (uint32)20
+        outEv.SourceNetId = client.LocalNetId
+        outEv.ActionSeq = (uint8)1
+        outEv.Request = blast
+        outEv.ChunkHashAfter = serverHashAfter
+        uint8 [256] encoded
+        int encodedLen = 0
+        T.IsTrue(QuaxelBreakEventCodec.Encode(outEv, encoded, encodedLen))
+        T.IsTrue(server.SendReliable((uint32)9, QuaxelPacketKind.BreakEvent, encoded, encodedLen) != (uint32)0)
+        server.FlushReliable(link)
+
+        // Client receives the BreakEvent, recognizes its predicted echo, and confirms matching chunk hash.
+        link.Advance(0.05)
+        client.PumpLoopback(link)
+        QuaxelReliableMessage rel
+        T.IsTrue(client.PopReliable(rel))
+        T.AreEqual(rel.Kind, QuaxelPacketKind.BreakEvent)
+        QuaxelBreakEvent inEv
+        T.IsTrue(QuaxelBreakEventCodec.Decode(rel.Data, rel.Length, inEv))
+        T.IsTrue(predictedBreaks.Consume(inEv.Tick, inEv.ActionSeq))
+        T.AreEqual(clientTerrain.HashChunk(clientWorld, cx, cz), inEv.ChunkHashAfter)
+
+        // Force a client-only divergence (e.g. a rejected predicted break at another spot),
+        // confirm the hash mismatches, then resync via gzipped ExportChunkDelta / ImportChunkDelta.
+        QuaxelBreakRequest bogus = blast
+        bogus.Origin = vec3(2.0, clientTerrain.TerrainHeightAt(2.0, 0.0), 0.0)
+        QuaxelBreakResult bogusRes = clientTerrain.ApplyBreak(clientWorld, bogus)
+        T.IsTrue(bogusRes.TerrainColumnsCarved > 0)
+        T.IsTrue(clientTerrain.HashChunk(clientWorld, cx, cz) != serverHashAfter)
+
+        uint8 [] gzippedDelta
+        T.IsTrue(serverTerrain.ExportChunkDelta(serverWorld, cx, cz, gzippedDelta))
+        T.IsTrue(gzippedDelta.Len > 0)
+        T.IsTrue(clientTerrain.ImportChunkDelta(clientWorld, cx, cz, gzippedDelta))
+        T.AreEqual(clientTerrain.HashChunk(clientWorld, cx, cz), serverHashAfter)
+    }
+
+    MultiEntityDeltaSnapshotsFitHubBudgetAndInterpolateRemotes()
+    {
+        vec3 origin = vec3(0.0, 0.0, 0.0)
+        QuaxelServerSnapshotHistory serverHistory
+        QuaxelClientSnapshotTracker clientTracker
+
+        // 20 hub players: NetId 1 is local, NetIds 2..20 are remote.
+        QuaxelEntitySnapshot [] entities
+        for i : 1; i <= 20; i++ {
+            QuaxelEntitySnapshot e
+            e.NetId = (uint32)i
+            e.ArchetypeId = (uint16)1
+            e.Position = vec3((float)i * 2.0, 0.0, (float)(i % 5) * 1.5)
+            e.Velocity = vec3(0.0, 0.0, 0.0)
+            e.Yaw = (uint16)(i * 1000)
+            entities += e
+        }
+
+        // Snapshot 1 (baseline full snapshot at t = 0.0 s).
+        QuaxelNetBitWriter w1
+        uint32 seq1 = serverHistory.EncodeDelta((uint32)1, origin, entities, w1)
+        T.IsFalse(w1.Overflow)
+
+        uint32 gotSeq = (uint32)0
+        uint32 gotTick = (uint32)0
+        T.IsTrue(clientTracker.ApplyDelta(w1.Data, w1.ByteLength, origin, (uint32)1, 0.0, gotSeq, gotTick))
+        T.AreEqual(gotSeq, seq1)
+        T.AreEqual(clientTracker.RemoteCount(), 19)
+
+        // Client acks snapshot 1; only remote entity 2 moves at 20 Hz (t = 0.05 s).
+        serverHistory.AckSnapshot(seq1)
+        entities[1].Position = entities[1].Position + vec3(0.5, 0.0, 0.0)
+        entities[1].Velocity = vec3(10.0, 0.0, 0.0)
+
+        QuaxelNetBitWriter w2
+        uint32 seq2 = serverHistory.EncodeDelta((uint32)4, origin, entities, w2)
+        T.IsFalse(w2.Overflow)
+        // At 20 Hz, 400 bytes/snapshot = 8 KB/s; 18 standing + 1 moving entity stays far under 100 bytes.
+        T.IsTrue(w2.ByteLength < 100)
+        T.IsTrue(w2.ByteLength * 3 < w1.ByteLength)
+
+        T.IsTrue(clientTracker.ApplyDelta(w2.Data, w2.ByteLength, origin, (uint32)1, 0.05, gotSeq, gotTick))
+        T.AreEqual(gotSeq, seq2)
+
+        // Default interpolation delay is 0.10 s, so at serverTime 0.125 s renderTime is 0.025 s (midpoint).
+        QuaxelRemotePose pose = clientTracker.EvaluateRemote((uint32)2, 0.125)
+        T.IsTrue(pose.Valid)
+        T.IsFalse(pose.Extrapolated)
+        T.IsTrue(Math.Abs(pose.Position.X - 4.25) < 0.005)
+    }
+
+    FragmentedChunkTransferSurvivesLossAndReordering()
+    {
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 75.0
+        sim.JitterMs = 10.0
+        sim.LossRate = 0.05
+        sim.Seed = (uint32)2026
+        link.Configure(sim)
+
+        QuaxelNetServer server
+        QuaxelNetClient client
+        T.IsTrue(client.Connect((uint32)33, QuaxelNetEndpoint.LoopbackV4((uint16)7777), link))
+        for i : 0; i < 40; i++ {
+            link.Advance(0.02)
+            server.PumpLoopback(link)
+            client.PumpLoopback(link)
+            if client.State == QuaxelNetConnectionState.Connected { break }
+        }
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+
+        // Build a 3200-byte payload spanning 4 MTU-safe fragments.
+        uint8 [] bigChunk
+        for i : 0; i < 3200; i++ { bigChunk += (uint8)((i * 53 + 7) & 255) }
+        T.IsTrue(server.StartChunkTransfer((uint32)33, (uint32)101, bigChunk))
+
+        for step : 0; step < 120; step++ {
+            link.Advance(0.02)
+            server.PumpLoopback(link)
+            server.FlushChunkTransfers(link)
+            client.PumpLoopback(link)
+            if client.HasCompletedChunk() && server.IsChunkTransferComplete((uint32)33) { break }
+        }
+
+        T.IsTrue(client.HasCompletedChunk())
+        T.IsTrue(server.IsChunkTransferComplete((uint32)33))
+
+        uint32 tid = (uint32)0
+        uint8 [] received
+        T.IsTrue(client.TakeCompletedChunk(tid, received))
+        T.AreEqual(tid, (uint32)101)
+        T.AreEqual((int)received.Len, (int)bigChunk.Len)
+        for i : 0; i < (int)bigChunk.Len; i++ {
+            if received[i] != bigChunk[i] { T.Fail("reassembled chunk byte mismatch") }
+        }
+    }
+
+    HubLoadTest100BotsMeetsBandwidthBudget()
+    {
+        // Phase 6 load test: 100 headless wander bots in one hub layer running 60 Hz sim
+        // and 20 Hz prioritized delta snapshots (Multiplayer.md sections 12, 16, 17).
+        QuaxelLedgerService ledger
+        QuaxelHubServer hub
+        hub.Layers.SoftCapPerLayer = 100
+        hub.Layers.HardCapPerLayer = 100
+        hub.InterestRadiusMeters = 60.0
+        hub.SnapshotEntityBudget = 24
+
+        QuaxelHubBot [] bots
+        for i : 1; i <= 100; i++ {
+            QuaxelHubBot bot
+            bot.Init((uint32)i, (uint64)(1000 + i), 55.0)
+            T.IsTrue(hub.JoinPlayer(bot.ClientId, bot.CharacterId, (uint64)0, bot.Position) != (uint32)0)
+            bots += bot
+        }
+        T.AreEqual(hub.ActivePlayerCount(), 100)
+        T.AreEqual(hub.Layers.LayerCount(), 1)
+
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        // Run 1 full second (60 sim ticks, 20 hub snapshots at 20 Hz).
+        for tick : 1; tick <= 60; tick++ {
+            for b : 0; b < 100; b++ {
+                QuaxelPlayerCommand cmd = bots[b].StepCommand((uint32)tick, dt)
+                hub.UpdatePlayerMotion(bots[b].ClientId, bots[b].Position, bots[b].Velocity, cmd.AimYaw, ledger)
+            }
+            if (tick % 3) == 0 {
+                hub.StepSnapshots((uint32)tick, true)
+            }
+        }
+
+        // Verify every bot received all 20 snapshots and downstream bandwidth stays under
+        // the 16 KB/s hub downstream budget (Multiplayer.md section 16: 8-16 KB/s).
+        int maxBytesPerSecond = 0
+        int totalBytesPerSecond = 0
+        for i : 0; i < hub.Players.Len; i++ {
+            T.AreEqual(hub.Players[i].SnapshotsSent, 20)
+            int bps = hub.Players[i].TotalSnapshotBytes
+            if bps > maxBytesPerSecond { maxBytesPerSecond = bps }
+            totalBytesPerSecond += bps
+        }
+        int avgBytesPerSecond = totalBytesPerSecond / 100
+        T.IsTrue(avgBytesPerSecond > 0)
+        T.IsTrue(avgBytesPerSecond <= 16384)
+        T.IsTrue(maxBytesPerSecond <= 16384)
+        T.IsTrue(hub.TotalSpawnsEmitted > 0)
+    }
+
+    CoopScheduledEnemyEffectsAndPredictedProjectilesAvoidRubberBanding()
+    {
+        // Phase 8 loopback: scheduled enemy hit (knockback + 40% slow) arrives before
+        // StartTick = serverTick + lead + 2 so client prediction and server authority
+        // match with ZERO corrections, and predicted player arrows merge seamlessly.
+        QuaxelCoopInstanceServer coop
+        coop.Reset((uint64)10, (uint32)2)
+        int leadTicks = 6
+        uint32 playerNetId = coop.AddMember((uint32)1, (uint64)701, vec3(0.0, 0.0, 0.0), leadTicks)
+
+        QuaxelCommandBuilder cmdBuilder
+        QuaxelPredictionBuffer prediction
+        QuaxelScheduledEffectQueue clientEffects
+        QuaxelScheduledEffectQueue serverEffects
+        QuaxelClientProjectileTracker clientProj
+
+        QuaxelPlayerCommand [64] wireCmds
+        QuaxelNetMoveState clientState
+        QuaxelNetMoveState serverState
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        int corrections = 0
+        uint32 clientTick = (uint32)0
+        bool scheduledHitSent = false
+        uint32 scheduledStartTick = (uint32)0
+        QuaxelProjectileSpawnEvent authArrow
+        bool arrowSpawned = false
+
+        for frame : 0; frame < 45; frame++ {
+            // Client predicts next tick (running `leadTicks` ahead of server).
+            clientTick++
+            QuaxelPlayerCommand cmd = cmdBuilder.Build(clientTick, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+            wireCmds[clientTick & (uint32)63] = cmd
+
+            float cSpeedMult = clientEffects.SpeedMultiplierAt(clientTick)
+            vec3 cKb = clientEffects.KnockbackImpulseAt(clientTick)
+            clientState.Velocity = cmd.MoveDirection() * (5.0 * cSpeedMult) + cKb
+            clientState.Position = clientState.Position + clientState.Velocity * dt
+            prediction.Record(clientTick, cmd, clientState.Position, clientState.Velocity, clientState.TeleportCounter, (uint64)0)
+
+            // Client predicts firing an arrow at tick 25.
+            if clientTick == (uint32)25 {
+                clientProj.SpawnPredicted(playerNetId, (uint32)25, (uint8)4, clientState.Position, vec3(0.0, 0.0, 1.0), 18.0, 0.25, 30.0)
+            }
+            clientProj.StepAll(dt)
+
+            // Server steps once client lead buffer is filled.
+            if frame >= leadTicks {
+                coop.StepTick(dt)
+                uint32 sTick = coop.ServerTick
+                QuaxelPlayerCommand sCmd = wireCmds[sTick & (uint32)63]
+
+                float sSpeedMult = serverEffects.SpeedMultiplierAt(sTick)
+                vec3 sKb = serverEffects.KnockbackImpulseAt(sTick)
+                serverState.Velocity = sCmd.MoveDirection() * (5.0 * sSpeedMult) + sKb
+                serverState.Position = serverState.Position + serverState.Velocity * dt
+                coop.UpdateMemberPose((uint32)1, serverState.Position, serverState.Velocity, leadTicks)
+
+                // At server tick 15, an enemy hits the player: schedule knockback + 40% slow
+                // for StartTick = 15 + 6 + 2 = 23 (client is only at tick 21, so it arrives in time!).
+                if sTick == (uint32)15 && !scheduledHitSent {
+                    scheduledHitSent = true
+                    QuaxelScheduledEffect kb
+                    QuaxelScheduledEffect slow
+                    T.IsTrue(coop.ScheduleEnemyHitOnPlayer((uint32)1, 15, vec3(0.0, 0.0, -1.0), 8.0, 40.0, 12, kb, slow))
+                    scheduledStartTick = kb.StartTick
+                    T.AreEqual(scheduledStartTick, (uint32)23)
+                    T.IsTrue(clientTick < scheduledStartTick)
+                    serverEffects.Add(kb)
+                    serverEffects.Add(slow)
+                    clientEffects.Add(kb)
+                    clientEffects.Add(slow)
+                }
+
+                // Server spawns authoritative arrow on tick 25 and delivers it to client (at tick 31).
+                if sTick == (uint32)25 && !arrowSpawned {
+                    arrowSpawned = true
+                    authArrow = coop.SpawnServerProjectile(playerNetId, (uint32)25, (uint8)4, false, serverState.Position, vec3(0.0, 0.0, 1.0), 18.0, 0.25, 30.0, 15)
+                    clientProj.OnAuthoritativeSpawn(authArrow, clientTick, dt)
+                }
+
+                // Reconcile server snapshot at sTick against client's stored prediction: must be 0 corrections!
+                if prediction.NeedsCorrection(sTick, serverState.Position, serverState.TeleportCounter) {
+                    corrections++
+                }
+            }
+        }
+
+        // Scheduled hit happened, player took damage + knockback (-Z), ZERO corrections,
+        // and predicted arrow merged cleanly into the authoritative one (count == 1).
+        T.AreEqual(corrections, 0)
+        T.AreEqual(coop.Members[0].Health, 85)
+        T.IsTrue(serverState.Position.Z < -0.1)
+        T.AreEqual(clientProj.ActiveCount(), 1)
+        T.AreEqual(clientProj.MergedCount, 1)
+    }
+
+    TwoClientsPushCrateWithSmoothOwnershipHandoverAndCheatRejection()
+    {
+        // Phase 10 loopback "Done when" criteria (Multiplayer.md section 19):
+        // two loopback clients push the same crate, ownership moves without visible snaps,
+        // and a client that sends impossible states is rejected, corrected, and flagged.
+        QuaxelServerGameplayBodies serverBodies
+        QuaxelClientGameplayBodies client1
+        QuaxelClientGameplayBodies client2
+
+        uint32 crateId = (uint32)77
+        QuaxelBodyNetState initial
+        initial.NetId = crateId
+        initial.Tick = (uint32)0
+        initial.Position = vec3(0.0, 0.5, 0.0)
+        initial.Sleeping = true
+
+        T.IsTrue(serverBodies.RegisterBody(crateId, initial, false))
+        client1.Register(crateId, initial, QuaxelBodyOwnerKind.None, (uint32)0)
+        client2.Register(crateId, initial, QuaxelBodyOwnerKind.None, (uint32)0)
+
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        QuaxelBodyOwnerChange change
+
+        // Tick 1: Client 1 touches and becomes owner of the crate.
+        T.IsTrue(serverBodies.UpdateOwnership(crateId, (uint32)1, (uint32)1, false, change))
+        client1.ApplyOwnerChange(change)
+        client2.ApplyOwnerChange(change)
+        T.IsTrue(client1.IsLocalOwner(crateId, (uint32)1))
+        T.IsFalse(client2.IsLocalOwner(crateId, (uint32)2))
+
+        // Ticks 1..15: Client 1 pushes crate along +X; server validates and relays to Client 2.
+        bool corr = false
+        bool fb = false
+        QuaxelBodyNetState lastValid
+        for t : 1; t <= 15; t++ {
+            vec3 push = t == 1 ? vec3(3.0, 0.0, 0.0) | vec3(0.2, 0.0, 0.0)
+            client1.StepBody(crateId, (uint32)t, push, dt)
+            client2.StepBody(crateId, (uint32)t, vec3(0.0, 0.0, 0.0), dt)
+            T.IsTrue(serverBodies.SubmitOwnerUpdate((uint32)1, client1.Bodies[0].LocalState, false, 0.0, true, corr, lastValid, fb))
+            if (t % 2) == 0 {
+                client2.ApplyRemoteState(serverBodies.Bodies[0].ValidatedState)
+            }
+        }
+        T.AreEqual(client1.SnapCount, 0)
+        T.AreEqual(client2.SnapCount, 0)
+        T.IsTrue(serverBodies.Bodies[0].ValidatedState.Position.X > 0.5)
+
+        // Ticks 16..25: Client 2 pushes the same crate for 10 ticks -> ownership hands over cleanly.
+        bool handedOver = false
+        for t : 16; t <= 25; t++ {
+            if serverBodies.UpdateOwnership(crateId, (uint32)t, (uint32)2, true, change) {
+                handedOver = true
+                client1.ApplyOwnerChange(change)
+                client2.ApplyOwnerChange(change)
+            }
+            if client1.IsLocalOwner(crateId, (uint32)1) {
+                client1.StepBody(crateId, (uint32)t, vec3(0.1, 0.0, 0.0), dt)
+                client2.StepBody(crateId, (uint32)t, vec3(0.0, 0.0, 0.0), dt)
+                T.IsTrue(serverBodies.SubmitOwnerUpdate((uint32)1, client1.Bodies[0].LocalState, false, 0.0, true, corr, lastValid, fb))
+                client2.ApplyRemoteState(serverBodies.Bodies[0].ValidatedState)
+            } else {
+                client2.StepBody(crateId, (uint32)t, vec3(-0.3, 0.0, 0.0), dt)
+                client1.StepBody(crateId, (uint32)t, vec3(0.0, 0.0, 0.0), dt)
+                T.IsTrue(serverBodies.SubmitOwnerUpdate((uint32)2, client2.Bodies[0].LocalState, false, 0.0, true, corr, lastValid, fb))
+                client1.ApplyRemoteState(serverBodies.Bodies[0].ValidatedState)
+            }
+        }
+        T.IsTrue(handedOver)
+        T.IsTrue(client2.IsLocalOwner(crateId, (uint32)2))
+        T.AreEqual(client1.SnapCount, 0)
+        T.AreEqual(client2.SnapCount, 0)
+
+        // Now Client 2 cheats by sending 3 impossible teleport states -> rejected, corrected, flagged, Server fallback.
+        for strike : 1; strike <= 3; strike++ {
+            QuaxelBodyNetState cheat = serverBodies.Bodies[0].ValidatedState
+            cheat.Tick = (uint32)(25 + strike)
+            cheat.Position = cheat.Position + vec3(25.0, 0.0, 0.0)
+            T.IsFalse(serverBodies.SubmitOwnerUpdate((uint32)2, cheat, false, 0.0, true, corr, lastValid, fb))
+            T.IsTrue(corr)
+        }
+        T.IsTrue(fb)
+        T.IsTrue(serverBodies.IsClientFlagged((uint32)2))
+        T.AreEqual(serverBodies.Bodies[0].OwnerKind, QuaxelBodyOwnerKind.Server)
+    }
+
+    QrecV2ReplayReproducesExactMoveStateHashAndFeedsReplayBot()
+    {
+        string path = ".duck/net-movement-audit-v2.qrec"
+        QuaxelCommandBuilder builder
+        QuaxelCommandRecorder rec
+        T.IsTrue(rec.Open(path, (uint32)1, (uint64)9001, true, (uint64)0))
+
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        QuaxelNetMoveState liveState
+        uint64 liveRunningHash = (uint64)0
+        for t : 1; t <= 120; t++ {
+            float angle = (float)t * 0.09
+            vec3 move = vec3(Math.Cos(angle), 0.0, Math.Sin(angle))
+            uint16 btns = (t % 25) == 0 ? (uint16)QuaxelCommandButtons.Dash | (uint16)0
+            QuaxelPlayerCommand cmd = builder.Build((uint32)t, move, angle, 2.5, btns)
+            liveState = QuaxelLoopbackMove.Step(liveState, cmd, dt)
+            uint64 tickHash = QuaxelMoveStateHash.Of(liveState)
+            liveRunningHash = QuaxelMoveStateHash.Chain(liveRunningHash, (uint32)t, liveState)
+            T.IsTrue(rec.WriteCommandWithHash(cmd, tickHash))
+        }
+        T.AreEqual(rec.Count(), 120)
+        rec.Close()
+
+        // Replay audit: re-simulate from .qrec v2 on a clean state and verify every tick hash + final hash.
+        QuaxelCommandReplayer rep
+        T.IsTrue(rep.Open(path))
+        T.AreEqual(rep.Header.AreaId, (uint32)1)
+        T.AreEqual(rep.Header.AreaSeed, (uint64)9001)
+        T.IsTrue(rep.Header.HasStateHashes())
+
+        QuaxelNetMoveState auditState
+        uint64 auditRunningHash = (uint64)0
+        int replayedTicks = 0
+        QuaxelPlayerCommand rCmd
+        uint64 recordedTickHash = (uint64)0
+        while rep.ReadCommandWithHash(rCmd, recordedTickHash) {
+            auditState = QuaxelLoopbackMove.Step(auditState, rCmd, dt)
+            uint64 gotHash = QuaxelMoveStateHash.Of(auditState)
+            T.AreEqual(gotHash, recordedTickHash)
+            auditRunningHash = QuaxelMoveStateHash.Chain(auditRunningHash, rCmd.Tick, auditState)
+            replayedTicks++
+        }
+        rep.Close()
+        T.AreEqual(replayedTicks, 120)
+        T.AreEqual(auditRunningHash, liveRunningHash)
+
+        // Feed the exact same .qrec v2 file to a headless QuaxelReplayBot (with wraparound).
+        QuaxelReplayBot bot
+        T.IsTrue(bot.Load((uint32)1, (uint64)1001, path))
+        T.AreEqual(bot.CommandCount(), 120)
+        QuaxelPlayerCommand botCmd
+        for t : 1; t <= 125; t++ {
+            T.IsTrue(bot.NextCommand((uint32)t, botCmd))
+            T.AreEqual(botCmd.Tick, (uint32)t)
+        }
+
+        T.IsTrue(QuaxelFiles.Remove(path))
+    }
+
+    FiftyHubBotsStayWithinBandwidthAndLayerCaps()
+    {
+        // Phase 6 stress/soak verification (Multiplayer.md section 12 & 17):
+        // 50 wandering QuaxelHubBot clients across multi-layer QuaxelHubServer,
+        // verifying layer spillover, interest culling, chat rate limits, MTU safety,
+        // and clean teardown with zero leaked visibility edges.
+        QuaxelHubServer hub
+        hub.Layers.SoftCapPerLayer = 30
+        hub.Layers.HardCapPerLayer = 40
+        hub.InterestRadiusMeters = 60.0
+        hub.SnapshotEntityBudget = 24
+        QuaxelLedgerService ledgerSvc
+
+        int botCount = 50
+        QuaxelHubBot [] bots
+        for i : 0; i < botCount; i++ {
+            QuaxelHubBot b
+            b.Init((uint32)(i + 1), (uint64)(1000 + i + 1), 65.0)
+            uint64 friendId = i == 35 ? (uint64)1001 | (uint64)0
+            uint32 netId = hub.JoinPlayer(b.ClientId, b.CharacterId, friendId, b.Position)
+            T.IsTrue(netId > (uint32)0)
+            bots += b
+        }
+
+        T.AreEqual(hub.ActivePlayerCount(), 50)
+        // SoftCapPerLayer 30 forces spillover into a 2nd layer while bot 35 co-locates with friend 1001 in layer 1.
+        T.AreEqual(hub.Layers.LayerCount(), 2)
+        T.IsTrue(hub.Layers.PlayerCountInLayer((uint32)1) <= 40)
+        T.IsTrue(hub.Layers.PlayerCountInLayer((uint32)2) <= 40)
+        int slot1 = hub.FindPlayerByClient((uint32)1)
+        int slot36 = hub.FindPlayerByClient((uint32)36)
+        T.IsTrue(slot1 >= 0 && slot36 >= 0)
+        T.AreEqual(hub.Players[slot1].LayerId, hub.Players[slot36].LayerId)
+
+        // Simulate 180 ticks (3 seconds at 60 Hz) with 20 Hz snapshots (every 3 ticks).
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        int chatsDelivered = 0
+        for tick : 1; tick <= 180; tick++ {
+            double nowSec = (double)tick * Quaxel.FixedDeltaSeconds()
+            for i : 0; i < botCount; i++ {
+                QuaxelPlayerCommand cmd = bots[i].StepCommand((uint32)tick, dt)
+                T.IsTrue(hub.UpdatePlayerMotion(bots[i].ClientId, bots[i].Position, bots[i].Velocity, cmd.AimYaw, ledgerSvc))
+            }
+
+            if (tick % 3) == 0 {
+                hub.StepSnapshots((uint32)tick, true)
+            }
+
+            // Periodic chat + rate-limit spam test.
+            if tick == 30 || tick == 90 {
+                int delivered = 0
+                T.IsTrue(hub.SendChat((uint32)1, QuaxelChatScope.Hub, "hello hub", (uint32)tick, nowSec, delivered))
+                T.IsTrue(delivered >= 20)
+                chatsDelivered += delivered
+                // Immediate second chat within 0.5 s cooldown must be rate-limited.
+                T.IsFalse(hub.SendChat((uint32)1, QuaxelChatScope.Hub, "spam", (uint32)tick, nowSec + 0.05, delivered))
+            }
+        }
+
+        T.IsTrue(hub.TotalSpawnsEmitted > 100)
+        T.IsTrue(hub.TotalChatsDroppedRateLimit == 2)
+        T.IsTrue(chatsDelivered >= 40)
+
+        int globalMaxSnapBytes = 0
+        int totalSnapBytes = 0
+        int totalSnaps = 0
+        for i : 0; i < hub.Players.Len; i++ {
+            if !hub.Players[i].Active { continue }
+            T.AreEqual(hub.Players[i].SnapshotsSent, 60)
+            if hub.Players[i].MaxSnapshotBytes > globalMaxSnapBytes {
+                globalMaxSnapBytes = hub.Players[i].MaxSnapshotBytes
+            }
+            totalSnapBytes += hub.Players[i].TotalSnapshotBytes
+            totalSnaps += hub.Players[i].SnapshotsSent
+        }
+
+        // Every delta snapshot stays comfortably below 1200-byte MTU, and average per-player
+        // snapshot bandwidth stays well under Multiplayer.md's 12 KB/s (~600 B/snap at 20 Hz).
+        T.IsTrue(globalMaxSnapBytes > 0)
+        T.IsTrue(globalMaxSnapBytes < 1200)
+        int avgSnapBytes = totalSnaps > 0 ? totalSnapBytes / totalSnaps | 0
+        T.IsTrue(avgSnapBytes < 500)
+
+        // Clean disconnect of all 50 bots leaves zero active players.
+        for i : 0; i < botCount; i++ {
+            T.IsTrue(hub.LeavePlayer(bots[i].ClientId))
+        }
+        T.AreEqual(hub.ActivePlayerCount(), 0)
+    }
+
+    EncryptedSessionWithEd25519TokenExchangesCommandsSnapshotsAndReliableEvents()
+    {
+        uint8 [64] authSign
+        uint8 [32] authPub
+        T.IsTrue(QuaxelNetSecurity.GenerateEd25519KeyPair(authSign, authPub))
+
+        QuaxelNetServer server
+        server.SnapshotIntervalTicks = 1
+        T.IsTrue(server.EnableSecurity())
+        server.SetTokenAuthorityPublicKey(authPub, true)
+
+        uint8 [32] srvPub
+        for i : 0; i < 32; i++ { srvPub[i] = server.ServerPublicKey[i] }
+
+        long nowUtc = QuaxelNetSecurity.UtcUnixSeconds()
+        QuaxelConnectToken token
+        T.IsTrue(QuaxelConnectToken.Issue((uint32)42, (uint64)7007, (uint32)1, (uint16)7777, srvPub, authSign, nowUtc, (long)120, token))
+
+        QuaxelNetClient client
+        T.IsTrue(client.EnableSecurity())
+        client.SetConnectToken(token)
+
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 40.0
+        sim.Seed = (uint32)77
+        link.Configure(sim)
+
+        QuaxelNetEndpoint ep = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        T.IsTrue(client.Connect((uint32)42, ep, link))
+        link.Advance(0.05)
+        T.AreEqual(server.PumpLoopback(link), 1)
+        T.AreEqual(server.ConnectedCount(), 1)
+        link.Advance(0.05)
+        T.AreEqual(client.PumpLoopback(link), 1)
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+        T.IsTrue(client.Cipher.Ready)
+
+        // Send encrypted commands + reliable event + fragmented chunk sync over the encrypted link.
+        QuaxelPlayerCommand c1 = client.Commands.Build((uint32)1, vec3(1.0, 0.0, 0.0), 0.5, 0.0, (uint16)QuaxelCommandButtons.Dash)
+        QuaxelPlayerCommand c2 = client.Commands.Build((uint32)2, vec3(0.0, 0.0, 1.0), 1.0, 0.0, (uint16)0)
+        T.IsTrue(client.SendCommand(c1, link))
+        T.IsTrue(client.SendCommand(c2, link))
+
+        uint8 [256] relPayload
+        relPayload[0] = (uint8)88
+        relPayload[1] = (uint8)99
+        T.IsTrue(server.SendReliable((uint32)42, QuaxelPacketKind.BreakEvent, relPayload, 2) > (uint32)0)
+
+        uint8 [] bigChunk
+        for i : 0; i < 2100; i++ { bigChunk += (uint8)((i * 7 + 3) & 255) }
+        T.IsTrue(server.StartChunkTransfer((uint32)42, (uint32)55, bigChunk))
+
+        for step : 0; step < 12; step++ {
+            link.Advance(0.05)
+            server.PumpLoopback(link)
+            server.StepTick(link)
+            link.Advance(0.05)
+            client.PumpLoopback(link)
+        }
+
+        T.IsTrue(client.LastServerAckedTick >= (uint32)2)
+        QuaxelReliableMessage gotRel
+        T.IsTrue(client.PopReliable(gotRel))
+        T.AreEqual(gotRel.Kind, QuaxelPacketKind.BreakEvent)
+        T.AreEqual((int)gotRel.Data[0], 88)
+        T.AreEqual((int)gotRel.Data[1], 99)
+
+        T.IsTrue(client.HasCompletedChunk())
+        uint32 tid = (uint32)0
+        uint8 [] outChunk
+        T.IsTrue(client.TakeCompletedChunk(tid, outChunk))
+        T.AreEqual(tid, (uint32)55)
+        T.AreEqual((int)outChunk.Len, 2100)
+        T.AreEqual((int)outChunk[2099], (int)bigChunk[2099])
+
+        T.AreEqual(server.RejectedInvalidTokenCount, 0)
+        T.AreEqual(server.RejectedUnencryptedCount, 0)
+        T.AreEqual(server.RejectedCryptoCount, 0)
+        T.AreEqual(client.RejectedUnencryptedCount, 0)
+        T.AreEqual(client.RejectedCryptoCount, 0)
+        QuaxelNetSecurity.Wipe64(authSign)
+    }
+
+    // A client pinned to the server's public key (as the game is, for logins)
+    // refuses a server with another key, and a server that only shows the
+    // right public key without its secret can't read what the client sends.
+    PinnedClientsRefuseOtherServersAndImpostorsCannotRead()
+    {
+        uint8 [32] realSecret
+        uint8 [32] realPublic
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(realSecret, realPublic))
+
+        // Another server altogether.
+        QuaxelNetServer other
+        T.IsTrue(other.EnableSecurity())
+        QuaxelNetClient wary
+        T.IsTrue(wary.EnableSecurity())
+        wary.SetExpectedServerPublicKey(realPublic)
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 10.0
+        link.Configure(sim)
+        QuaxelNetEndpoint ep = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        T.IsTrue(wary.Connect((uint32)5, ep, link))
+        for step : 0; step < 4; step++ {
+            link.Advance(0.05)
+            other.PumpLoopback(link)
+            link.Advance(0.05)
+            wary.PumpLoopback(link)
+        }
+        T.IsTrue(wary.State != QuaxelNetConnectionState.Connected)
+        T.IsTrue(wary.RejectedCryptoCount >= 1)
+
+        // An impostor showing the real public key, with a secret of its own.
+        uint8 [32] fakeSecret
+        uint8 [32] fakePublic
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(fakeSecret, fakePublic))
+        QuaxelNetServer impostor
+        T.IsTrue(impostor.EnableSecurityWithKeyPair(fakeSecret, realPublic))
+        QuaxelNetClient pinned
+        T.IsTrue(pinned.EnableSecurity())
+        pinned.SetExpectedServerPublicKey(realPublic)
+        QuaxelLoopbackLink link2
+        link2.Configure(sim)
+        T.IsTrue(pinned.Connect((uint32)6, ep, link2))
+        for step : 0; step < 4; step++ {
+            link2.Advance(0.05)
+            impostor.PumpLoopback(link2)
+            link2.Advance(0.05)
+            pinned.PumpLoopback(link2)
+        }
+        uint8 [256] secretBytes
+        for i : 0; i < 16; i++ { secretBytes[i] = (uint8)(65 + i) }
+        pinned.SendReliable(QuaxelPacketKind.Account, secretBytes, 16)
+        pinned.FlushReliable(link2)
+        for step : 0; step < 4; step++ {
+            link2.Advance(0.05)
+            impostor.PumpLoopback(link2)
+        }
+        QuaxelReliableMessage stolen
+        T.IsFalse(impostor.PopReliable((uint32)6, stolen))
+        QuaxelNetSecurity.Wipe32(realSecret)
+        QuaxelNetSecurity.Wipe32(fakeSecret)
+    }
+
+    SecurityRejectsForgedExpiredTokensTamperingReplaysAndDowngradeAttacks()
+    {
+        uint8 [64] authSign
+        uint8 [32] authPub
+        T.IsTrue(QuaxelNetSecurity.GenerateEd25519KeyPair(authSign, authPub))
+
+        QuaxelNetServer server
+        T.IsTrue(server.EnableSecurity())
+        server.SetTokenAuthorityPublicKey(authPub, true)
+        uint8 [32] srvPub
+        for i : 0; i < 32; i++ { srvPub[i] = server.ServerPublicKey[i] }
+
+        QuaxelNetEndpoint clientEp = QuaxelNetEndpoint.LoopbackV4((uint16)40001)
+        QuaxelNetEndpoint serverEp = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        QuaxelPacketOutbox cOut
+        QuaxelPacketOutbox sOut
+        long nowUtc = QuaxelNetSecurity.UtcUnixSeconds()
+
+        // 1. Missing token when RequireConnectToken == true -> rejected.
+        QuaxelNetClient noTokClient
+        T.IsTrue(noTokClient.EnableSecurity())
+        T.IsTrue(noTokClient.ConnectUdp((uint32)10, serverEp, 0.0, cOut))
+        QuaxelNetEndpoint to
+        uint8 [1200] pkt
+        int pktLen = 0
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+        T.IsFalse(server.OnDatagram(clientEp, pkt, pktLen, 0.01, sOut))
+        T.AreEqual(server.RejectedInvalidTokenCount, 1)
+        T.AreEqual(server.ConnectedCount(), 0)
+
+        // 2. Expired token -> rejected.
+        QuaxelConnectToken expiredTok
+        T.IsTrue(QuaxelConnectToken.Issue((uint32)11, (uint64)1, (uint32)1, (uint16)7777, srvPub, authSign, nowUtc - (long)120, (long)60, expiredTok))
+        QuaxelNetClient expClient
+        T.IsTrue(expClient.EnableSecurity())
+        expClient.SetConnectToken(expiredTok)
+        T.IsTrue(expClient.ConnectUdp((uint32)11, serverEp, 0.0, cOut))
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+        T.IsFalse(server.OnDatagram(clientEp, pkt, pktLen, 0.02, sOut))
+        T.AreEqual(server.RejectedInvalidTokenCount, 2)
+
+        // 3. Forged token signature -> rejected.
+        QuaxelConnectToken forgedTok
+        T.IsTrue(QuaxelConnectToken.Issue((uint32)12, (uint64)2, (uint32)1, (uint16)7777, srvPub, authSign, nowUtc, (long)60, forgedTok))
+        forgedTok.Signature[0] = forgedTok.Signature[0] ^ (uint8)0xFF
+        QuaxelNetClient forgedClient
+        T.IsTrue(forgedClient.EnableSecurity())
+        forgedClient.SetConnectToken(forgedTok)
+        T.IsTrue(forgedClient.ConnectUdp((uint32)12, serverEp, 0.0, cOut))
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+        T.IsFalse(server.OnDatagram(clientEp, pkt, pktLen, 0.03, sOut))
+        T.AreEqual(server.RejectedInvalidTokenCount, 3)
+
+        // 4. Valid signed token -> connects cleanly.
+        QuaxelConnectToken validTok
+        T.IsTrue(QuaxelConnectToken.Issue((uint32)13, (uint64)3, (uint32)1, (uint16)7777, srvPub, authSign, nowUtc, (long)60, validTok))
+        QuaxelNetClient goodClient
+        T.IsTrue(goodClient.EnableSecurity())
+        goodClient.SetConnectToken(validTok)
+        T.IsTrue(goodClient.ConnectUdp((uint32)13, serverEp, 0.0, cOut))
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+        T.IsTrue(server.OnDatagram(clientEp, pkt, pktLen, 0.04, sOut))
+        T.AreEqual(server.ConnectedCount(), 1)
+        T.IsTrue(sOut.Pop(to, pkt, pktLen))
+        T.IsTrue(goodClient.OnDatagram(serverEp, pkt, pktLen, 0.05, cOut))
+        T.AreEqual(goodClient.State, QuaxelNetConnectionState.Connected)
+
+        // 5. Tampered encrypted ClientCommands -> rejected without poisoning replay window;
+        //    authentic packet succeeds; exact replay of authentic packet -> rejected!
+        QuaxelPlayerCommand cmd = goodClient.Commands.Build((uint32)1, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+        T.IsTrue(goodClient.SendCommandUdp(cmd, 0.06, cOut))
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+
+        uint8 [1200] tampered
+        for i : 0; i < pktLen; i++ { tampered[i] = pkt[i] }
+        tampered[20] = tampered[20] ^ (uint8)0x55
+        T.IsFalse(server.OnDatagram(clientEp, tampered, pktLen, 0.07, sOut))
+        T.AreEqual(server.RejectedCryptoCount, 1)
+
+        // Authentic packet still accepted after tampered attempt at same sequence.
+        T.IsTrue(server.OnDatagram(clientEp, pkt, pktLen, 0.08, sOut))
+
+        // Exact replay of the accepted packet must be rejected.
+        T.IsFalse(server.OnDatagram(clientEp, pkt, pktLen, 0.09, sOut))
+        T.AreEqual(server.RejectedCryptoCount, 2)
+
+        // 6. Unencrypted downgrade packet to encrypted server -> rejected.
+        QuaxelPacketWriter plainW
+        QuaxelPacketHeader plainH
+        plainH.Protocol = QuaxelNetConstants.ProtocolVersion
+        plainH.Kind = QuaxelPacketKind.ClientCommands
+        plainH.Channel = QuaxelNetChannel.UnreliableSequenced
+        plainH.Sequence = (uint32)99
+        plainW.WriteHeader(plainH)
+        plainW.WriteU32((uint32)0)
+        plainW.WriteU32((uint32)0)
+        plainW.WriteU8((uint8)0)
+        T.IsFalse(server.OnDatagram(clientEp, plainW.Data, plainW.Length, 0.10, sOut))
+        T.AreEqual(server.RejectedUnencryptedCount, 1)
+
+        QuaxelNetSecurity.Wipe64(authSign)
+    }
+}

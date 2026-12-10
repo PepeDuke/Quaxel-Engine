@@ -1,0 +1,19 @@
+version = 1
+references = ["../Quaxel.dkp"]
+
+[project]
+name = "QuaxelNetLoopback"
+kind = "library"
+build_dir = "../.duck/build/net_loopback"
+
+[modules.quaxel_net_client]
+sources = ["../Source/Net/Client/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]
+
+[modules.quaxel_net_server]
+sources = ["../Source/Net/Server/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]
+
+[modules.quaxel_net_loopback]
+sources = ["NetLoopback.dk"]
+depends = ["quaxel_core", "quaxel_net_shared", "quaxel_net_client", "quaxel_net_server"]

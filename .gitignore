@@ -1,2 +1,6 @@
 .duck/
 *.qvoxc
+
+# Server secrets (key and password pepper): never commit
+.env
+*.env

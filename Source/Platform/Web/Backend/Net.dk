@@ -1,0 +1,182 @@
+// Web networking backend wired to Duck's built-in Standard/Net/WebTransport
+// (Multiplayer.md section 16 & Phase 9).
+// OpenHost(url, port) opens an unreliable WebTransport session to a gateway URL
+// (e.g. "https://gateway.example.com:4433/quaxel"). Datagrams flow over
+// transport.datagrams; a 32-slot outbound ring paces sends cleanly against
+// WebTransport's single in-flight async writer.
+
+QuaxelNetBackend
+#{
+    -int SessionId
+    -uint16 RemotePort
+    -bool Opened
+    -long DroppedCount
+    -long FailedSendCount
+    -int SendHead
+    -int SendCount
+    -int [32] SendLengths
+    -uint8 [38400] SendSlots
+
+    // Keeps Duck's WebTransport standard module and JS runtime auto-linked.
+    -WebTransportSession* TouchWebTransport(string url) { return Net.ConnectWebTransport(url) }
+    -extern "C" void* CopyBytes(void* dst, void* src, long count) = "memcpy"
+
+    bool SupportsNetworking() { return true }
+
+    // Raw IP sockets are unavailable in browsers; use OpenHost(httpsGatewayUrl, port).
+    bool Open(uint8 family, uint8 [16]& address, uint16 port) { return false }
+
+    bool OpenHost(string address, uint16 port)
+    {
+        Close()
+        if Length(address) == 0 { return false }
+        int id = DuckWebNative.Connect(address)
+        if id == 0 { return false }
+        SessionId = id
+        RemotePort = port > (uint16)0 ? port | (uint16)443
+        Opened = true
+        DroppedCount = (long)0
+        FailedSendCount = (long)0
+        SendHead = 0
+        SendCount = 0
+        return true
+    }
+
+    // WebTransport talks to a single gateway peer; map any gateway host string to a
+    // valid synthetic loopback address so QuaxelNetClient's endpoint checks work identically.
+    bool ResolveAddress(string address, uint16 port, uint8& outFamily, uint8 [16]& outBytes, uint16& outPort)
+    {
+        for i : 0; i < 16; i++ { outBytes[i] = (uint8)0 }
+        if Length(address) == 0 {
+            outFamily = (uint8)0
+            outPort = (uint16)0
+            return false
+        }
+        outFamily = (uint8)4
+        outBytes[0] = (uint8)127
+        outBytes[1] = (uint8)0
+        outBytes[2] = (uint8)0
+        outBytes[3] = (uint8)1
+        outPort = port > (uint16)0 ? port | (uint16)443
+        return true
+    }
+
+    bool IsOpen()
+    {
+        if !Opened || SessionId == 0 { return false }
+        return DuckWebNative.Status(SessionId) >= 0
+    }
+
+    uint16 LocalPort() { return Opened ? RemotePort | (uint16)0 }
+
+    long NowTicks() { return (long)(QuaxelBrowser.Now() * 1000.0) }
+
+    long ClockFrequency() { return (long)1000000 }
+
+    long DroppedPackets() { return DroppedCount }
+
+    int Send(uint8 family, uint8 [16]& address, uint16 port, uint8* data, int length)
+    {
+        if !Opened || SessionId == 0 || data == null || length <= 0 || length > 1200 { return -1 }
+        int status = DuckWebNative.Status(SessionId)
+        if status < 0 { return -1 }
+        if status == 0 { return -2 }
+        int limit = DuckWebNative.Limit(SessionId)
+        if limit > 0 && length > limit { return -3 }
+        return DuckWebNative.Transfer(SessionId, (byte*)data, length, 1)
+    }
+
+    bool QueueSend(uint8 family, uint8 [16]& address, uint16 port, uint8* data, int length)
+    {
+        if !Opened || SessionId == 0 || data == null || length <= 0 || length > 1200 { return false }
+        if SendCount >= 32 {
+            FlushSendBatch()
+            if SendCount >= 32 {
+                FailedSendCount++
+                return false
+            }
+        }
+        int slot = (SendHead + SendCount) % 32
+        int base = slot * 1200
+        CopyBytes(&SendSlots[base], data, (long)length)
+        SendLengths[slot] = length
+        SendCount++
+        return true
+    }
+
+    int FlushSendBatch()
+    {
+        if !Opened || SessionId == 0 { return -1 }
+        int status = DuckWebNative.Status(SessionId)
+        if status < 0 { return -1 }
+        if status == 0 || SendCount == 0 { return 0 }
+
+        int sent = 0
+        int limit = DuckWebNative.Limit(SessionId)
+        while SendCount > 0 {
+            int slot = SendHead
+            int len = SendLengths[slot]
+            if limit > 0 && len > limit {
+                FailedSendCount++
+                SendHead = (SendHead + 1) % 32
+                SendCount--
+                continue
+            }
+            int res = DuckWebNative.Transfer(SessionId, (byte*)&SendSlots[slot * 1200], len, 1)
+            if res == -2 {
+                // Browser writer still completing previous datagram; keep remaining slots for next frame.
+                break
+            }
+            SendHead = (SendHead + 1) % 32
+            SendCount--
+            if res < 0 {
+                FailedSendCount++
+                if res == -1 { return sent > 0 ? sent | -1 }
+            } else {
+                sent++
+            }
+        }
+        return sent
+    }
+
+    int QueuedSendCount() { return SendCount }
+
+    long FailedBatchSends() { return FailedSendCount }
+
+    int Receive(uint8& family, uint8 [16]& address, uint16& port, uint8* data, int capacity, long& arrivalTicks)
+    {
+        family = (uint8)0
+        port = (uint16)0
+        arrivalTicks = (long)0
+        if !Opened || SessionId == 0 || data == null || capacity <= 0 { return -1 }
+
+        int got = DuckWebNative.Transfer(SessionId, (byte*)data, capacity, 0)
+        if got == -2 { return 0 }
+        if got == -3 {
+            DroppedCount++
+            return 0
+        }
+        if got <= 0 { return got }
+
+        family = (uint8)4
+        for i : 0; i < 16; i++ { address[i] = (uint8)0 }
+        address[0] = (uint8)127
+        address[1] = (uint8)0
+        address[2] = (uint8)0
+        address[3] = (uint8)1
+        port = RemotePort
+        arrivalTicks = NowTicks()
+        return got
+    }
+
+    Close()
+    {
+        if SessionId != 0 {
+            DuckWebNative.Close(SessionId)
+            SessionId = 0
+        }
+        Opened = false
+        SendHead = 0
+        SendCount = 0
+    }
+}

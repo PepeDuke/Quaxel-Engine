@@ -9,13 +9,9 @@
 // Everything the two threads share is touched inside ${ } only: the effects
 // queue, DeviceFailed, and QuaxelMusicLink. The device itself is opened by the
 // main thread before Start and closed after Stop, so only one thread uses it
-// at a time.
+// at a time. The system's own calls are in Native/<system>/Thread.dk.
 QuaxelAudioThread
 #{
-    extern "C" void Sleep(int milliseconds)
-    extern "C" void* GetCurrentThread()
-    extern "C" int SetThreadPriority(void* thread, int priority)
-
     -task Worker
     -bool Running
     // Effects blocks mixed by the main thread and not yet played, in sample
@@ -99,7 +95,7 @@ QuaxelAudioThread
     -Run()
     {
         // Above normal, so a busy main thread does not starve the device.
-        SetThreadPriority(GetCurrentThread(), 2)
+        QuaxelThreadNative.RaisePriority()
         QuaxelMusicEngine music
         int16 [1600] block
         int blockLabel = -1
@@ -111,7 +107,7 @@ QuaxelAudioThread
         while !P.Stopping
         {
             if !QuaxelAudioOutput.Ready() {
-                Sleep(2)
+                Sleep(0.002)
                 continue
             }
             // Recorded as whole scopes, when a performance trace records.
@@ -155,7 +151,7 @@ T{
         T.IsTrue(QuaxelAudioThread.Start())
         int waited = 0
         while world.Music.SoundingVoices() == 0 && waited < 300 {
-            QuaxelAudioThread.Sleep(10)
+            Sleep(0.01)
             world.Music.Exchange()
             waited++
         }

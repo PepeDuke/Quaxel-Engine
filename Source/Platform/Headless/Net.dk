@@ -1,0 +1,197 @@
+// Headless UDP networking backend wired to Duck's built-in Standard/Net
+// (Winsock + NetChannel on Windows; poll + recvmmsg + sendmmsg on Linux).
+
+QuaxelNetBackend
+#{
+    -void* SocketHandle
+    -void* ChannelHandle
+    -void* BatchHandle
+    -bool Opened
+
+    -string ByteDecimal(uint8 value)
+    {
+        int v = (int)value
+        if v == 0 { return "0" }
+        string out = ""
+        int h = v / 100
+        int t = (v / 10) % 10
+        int o = v % 10
+        if h > 0 { out += (string)char(48 + h) }
+        if h > 0 || t > 0 { out += (string)char(48 + t) }
+        out += (string)char(48 + o)
+        return out
+    }
+
+    -string FormatAddress(uint8 family, uint8 [16]& address)
+    {
+        if family == (uint8)4 {
+            return ByteDecimal(address[0]) + "." + ByteDecimal(address[1]) + "." + ByteDecimal(address[2]) + "." + ByteDecimal(address[3])
+        }
+        if family == (uint8)6 {
+            bool allZero = true
+            bool loopback = true
+            for i : 0; i < 16; i++ {
+                if address[i] != (uint8)0 { allZero = false }
+                if i < 15 && address[i] != (uint8)0 { loopback = false }
+            }
+            if allZero { return "::" }
+            if loopback && address[15] == (uint8)1 { return "::1" }
+        }
+        return ""
+    }
+
+    bool SupportsNetworking() { return true }
+
+    bool Open(uint8 family, uint8 [16]& address, uint16 port)
+    {
+        string host = FormatAddress(family, address)
+        if Length(host) == 0 { return false }
+        return OpenHost(host, port)
+    }
+
+    bool OpenHost(string address, uint16 port)
+    {
+        Close()
+        void* sock = DuckNetNative.BindUdp(address, (int)port)
+        if !sock { return false }
+        DuckNetNative.Buffers(sock, 2097152, 2097152)
+
+        void* channel = DuckNetNative.ChannelCreate(2048, 1280)
+        if !channel {
+            DuckNetNative.Close(sock)
+            DuckNetNative.Release(sock)
+            return false
+        }
+        if DuckNetNative.Deliver(sock, channel) == 0 {
+            DuckNetNative.ChannelRelease(channel)
+            DuckNetNative.Close(sock)
+            DuckNetNative.Release(sock)
+            return false
+        }
+        void* batch = DuckNetNative.BatchCreate(256, 1280)
+        if !batch {
+            DuckNetNative.Close(sock)
+            DuckNetNative.Release(sock)
+            DuckNetNative.ChannelRelease(channel)
+            return false
+        }
+        SocketHandle = sock
+        ChannelHandle = channel
+        BatchHandle = batch
+        Opened = true
+        return true
+    }
+
+    bool ResolveAddress(string address, uint16 port, uint8& outFamily, uint8 [16]& outBytes, uint16& outPort)
+    {
+        UdpEndpoint ep = Net.UdpAddress(address, (int)port)
+        if ep.Family != 4 && ep.Family != 6 { return false }
+        outFamily = (uint8)ep.Family
+        for i : 0; i < 16; i++ { outBytes[i] = (uint8)ep.Address[i] }
+        outPort = (uint16)ep.Port
+        return true
+    }
+
+    bool IsOpen() { return Opened && SocketHandle != null }
+
+    uint16 LocalPort()
+    {
+        if !Opened || !SocketHandle { return (uint16)0 }
+        int p = DuckNetNative.Port(SocketHandle)
+        return p > 0 ? (uint16)p | (uint16)0
+    }
+
+    long NowTicks() { return Net.Ticks() }
+
+    long ClockFrequency() { return Net.ClockFrequency() }
+
+    long DroppedPackets()
+    {
+        if !ChannelHandle { return (long)0 }
+        return DuckNetNative.ChannelDropped(ChannelHandle)
+    }
+
+    int Send(uint8 family, uint8 [16]& address, uint16 port, uint8* data, int length)
+    {
+        if !Opened || !SocketHandle || data == null || length <= 0 { return -1 }
+        UdpEndpoint to
+        to.Family = (int)family
+        for i : 0; i < 16; i++ { to.Address[i] = (byte)address[i] }
+        to.Port = (int)port
+        return DuckNetNative.SendTo(SocketHandle, (byte*)data, length, &to)
+    }
+
+    bool QueueSend(uint8 family, uint8 [16]& address, uint16 port, uint8* data, int length)
+    {
+        if !Opened || !SocketHandle || !BatchHandle || data == null || length <= 0 { return false }
+        UdpEndpoint to
+        to.Family = (int)family
+        for i : 0; i < 16; i++ { to.Address[i] = (byte)address[i] }
+        to.Port = (int)port
+        if DuckNetNative.BatchAdd(BatchHandle, (byte*)data, length, &to) != 0 { return true }
+        if DuckNetNative.BatchCount(BatchHandle) >= DuckNetNative.BatchCapacity(BatchHandle) {
+            if DuckNetNative.SendBatch(SocketHandle, BatchHandle) < 0 { return false }
+            return DuckNetNative.BatchAdd(BatchHandle, (byte*)data, length, &to) != 0
+        }
+        return false
+    }
+
+    int FlushSendBatch()
+    {
+        if !Opened || !SocketHandle || !BatchHandle { return -1 }
+        if DuckNetNative.BatchCount(BatchHandle) == 0 { return 0 }
+        return DuckNetNative.SendBatch(SocketHandle, BatchHandle)
+    }
+
+    int QueuedSendCount()
+    {
+        if !BatchHandle { return 0 }
+        return DuckNetNative.BatchCount(BatchHandle)
+    }
+
+    long FailedBatchSends()
+    {
+        if !BatchHandle { return (long)0 }
+        return DuckNetNative.BatchFailed(BatchHandle)
+    }
+
+    int Receive(uint8& family, uint8 [16]& address, uint16& port, uint8* data, int capacity, long& arrivalTicks)
+    {
+        family = (uint8)0
+        port = (uint16)0
+        arrivalTicks = 0
+        if !Opened || !ChannelHandle || data == null || capacity <= 0 { return -1 }
+
+        int size = 0
+        UdpEndpoint sender
+        long ticks = 0
+        void* packetPtr = DuckNetNative.ChannelNext(ChannelHandle, size, &sender, ticks)
+        if !packetPtr { return 0 }
+
+        int count = size < capacity ? size | capacity
+        if count > 0 { DuckNetNative.Copy(packetPtr, 0, (byte*)data, count) }
+        family = (uint8)sender.Family
+        for i : 0; i < 16; i++ { address[i] = (uint8)sender.Address[i] }
+        port = (uint16)sender.Port
+        arrivalTicks = ticks
+        return count
+    }
+
+    Close()
+    {
+        if SocketHandle {
+            DuckNetNative.Close(SocketHandle)
+            DuckNetNative.Release(SocketHandle)
+            SocketHandle = null
+        }
+        if ChannelHandle {
+            DuckNetNative.ChannelRelease(ChannelHandle)
+            ChannelHandle = null
+        }
+        if BatchHandle {
+            DuckNetNative.BatchRelease(BatchHandle)
+            BatchHandle = null
+        }
+        Opened = false
+    }
+}

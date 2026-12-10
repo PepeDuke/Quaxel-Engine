@@ -1,0 +1,49 @@
+// With no system clipboard, a private one, so copying and pasting can be tested.
+QuaxelPlatformBackend
+#{
+    -string Clipboard = ""
+
+    string ReadClipboard(int max)
+    {
+        if (int)Length(Clipboard) <= max { return Clipboard }
+        string text = ""
+        for i : 0; i < max; i++ { text = text + (string)char((int)CodeUnitAt(Clipboard, (long)i)) }
+        return text
+    }
+
+    bool WriteClipboard(string text)
+    {
+        Clipboard = text
+        return true
+    }
+}
+
+// No keyboard: text events come only from PushTextEvent, as tests type.
+QuaxelPlatformBackend
+#{
+    -int [256] TextQueue
+    -int TextHead
+    -int TextCount
+
+    int TakeTextEvent()
+    {
+        if TextCount == 0 { return 0 }
+        int code = TextQueue[TextHead]
+        TextHead = (TextHead + 1) % 256
+        TextCount--
+        return code
+    }
+
+    ClearTextEvents()
+    {
+        TextHead = 0
+        TextCount = 0
+    }
+
+    PushTextEvent(int code)
+    {
+        if code == 0 || TextCount >= 256 { return }
+        TextQueue[(TextHead + TextCount) % 256] = code
+        TextCount++
+    }
+}

@@ -1,0 +1,219 @@
+// Shared co-op combat primitives: scheduled movement effect queue, deterministic
+// projectile simulation + spawn events, hit confirmations and positional crit hash
+// (Multiplayer.md sections 9, 11 and 15).
+
+// Positional simulation hash for predicted crits/rolls: derived from (tick, entity, actionSeq)
+// so client prediction and server authority produce the exact same roll (section 15).
+QuaxelCombatHash
+#{
+    uint32 RollU32(uint32 tick, uint32 entityNetId, uint8 actionSeq)
+    {
+        uint32 h = tick * (uint32)73856093 ^ entityNetId * (uint32)19349663 ^ (uint32)actionSeq * (uint32)83492791
+        h = (h ^ (h >> (uint32)16)) * (uint32)73244475
+        h = (h ^ (h >> (uint32)16)) * (uint32)73244475
+        return h ^ (h >> (uint32)16)
+    }
+
+    bool RollChance(uint32 tick, uint32 entityNetId, uint8 actionSeq, float probability)
+    {
+        if probability <= 0.0 { return false }
+        if probability >= 1.0 { return true }
+        float unit = (float)(RollU32(tick, entityNetId, actionSeq) & (uint32)65535) / 65536.0
+        return unit < probability
+    }
+}
+
+// Holds future and active movement-altering effects scheduled for a specific StartTick
+// (section 9). Evaluated identically by client prediction and server simulation.
+QuaxelScheduledEffectQueue
+{
+    -QuaxelScheduledEffect [] Effects
+
+    Reset()
+    {
+        while Effects.Len > 0 { Effects-- }
+    }
+
+    int Count() { return (int)Effects.Len }
+
+    Add(QuaxelScheduledEffect effect)
+    {
+        if effect.Kind == QuaxelScheduledEffectKind.None { return }
+        Effects += effect
+    }
+
+    // Removes effects whose EndTick has passed.
+    PruneBefore(uint32 tick)
+    {
+        for i : (int)Effects.Len - 1; i >= 0; i-- {
+            if Effects[i].EndTick <= tick { Effects -= [i] }
+        }
+    }
+
+    // Combined movement speed multiplier at `tick` (0.0 when stunned or rooted, else 1 - strongest slow).
+    float SpeedMultiplierAt(uint32 tick)
+    {
+        float strongestSlow = 0.0
+        for i : 0; i < Effects.Len; i++ {
+            if !Effects[i].ActiveAt(tick) { continue }
+            if Effects[i].Kind == QuaxelScheduledEffectKind.Stun || Effects[i].Kind == QuaxelScheduledEffectKind.Root {
+                return 0.0
+            }
+            if Effects[i].Kind == QuaxelScheduledEffectKind.Slow {
+                float pct = Math.Clamp(Effects[i].Amount * 0.01, 0.0, 0.95)
+                if pct > strongestSlow { strongestSlow = pct }
+            }
+        }
+        return 1.0 - strongestSlow
+    }
+
+    // Sums knockback velocity impulses whose StartTick matches `tick` (applied on their landing tick).
+    vec3 KnockbackImpulseAt(uint32 tick)
+    {
+        vec3 impulse = vec3(0.0, 0.0, 0.0)
+        for i : 0; i < Effects.Len; i++ {
+            if Effects[i].Kind == QuaxelScheduledEffectKind.Knockback && Effects[i].StartTick == tick {
+                impulse = impulse + Effects[i].Vector * Effects[i].Amount
+            }
+        }
+        return impulse
+    }
+}
+
+// Replicated projectile spawn event (section 11).
+// Player arrows match client prediction by (OwnerNetId, SpawnTick, ActionSeq).
+// Enemy projectiles simulate locally from this single event with no per-tick snapshots.
+QuaxelProjectileSpawnEvent
+{
+    uint32 ProjectileNetId
+    uint32 OwnerNetId
+    uint32 SpawnTick
+    uint8 ActionSeq
+    bool IsEnemyProjectile
+    vec3 Origin
+    vec3 Direction = vec3(0.0, 0.0, 1.0)
+    float Speed = 18.0
+    float Radius = 0.25
+    float MaxRange = 30.0
+    int Damage = 10
+}
+
+// Runtime projectile state stepped identically on client and server.
+QuaxelProjectileState
+{
+    bool Active
+    uint32 ProjectileNetId
+    uint32 OwnerNetId
+    uint32 SpawnTick
+    uint8 ActionSeq
+    bool IsEnemyProjectile
+    vec3 Position
+    vec3 Direction
+    float Speed
+    float Radius
+    float DistanceTraveled
+    float MaxRange
+    int Damage
+}
+
+QuaxelProjectileSim
+#{
+    QuaxelProjectileState FromSpawn(QuaxelProjectileSpawnEvent ev)
+    {
+        QuaxelProjectileState s
+        s.Active = true
+        s.ProjectileNetId = ev.ProjectileNetId
+        s.OwnerNetId = ev.OwnerNetId
+        s.SpawnTick = ev.SpawnTick
+        s.ActionSeq = ev.ActionSeq
+        s.IsEnemyProjectile = ev.IsEnemyProjectile
+        s.Position = ev.Origin
+        float len = ev.Direction.Length()
+        s.Direction = len > 0.0001 ? ev.Direction / len | vec3(0.0, 0.0, 1.0)
+        s.Speed = ev.Speed
+        s.Radius = ev.Radius
+        s.DistanceTraveled = 0.0
+        s.MaxRange = ev.MaxRange
+        s.Damage = ev.Damage
+        return s
+    }
+
+    // Advances one fixed step. Deactivates when MaxRange is exceeded.
+    QuaxelProjectileState Step(QuaxelProjectileState state, float dt)
+    {
+        if !state.Active || dt <= 0.0 { return state }
+        float dist = state.Speed * dt
+        state.Position = state.Position + state.Direction * dist
+        state.DistanceTraveled += dist
+        if state.DistanceTraveled >= state.MaxRange { state.Active = false }
+        return state
+    }
+
+    // Fast-forwards a projectile from its SpawnTick to `currentTick` (for late-arriving spawns).
+    QuaxelProjectileState FastForward(QuaxelProjectileSpawnEvent ev, uint32 currentTick, float dt)
+    {
+        QuaxelProjectileState state = FromSpawn(ev)
+        if currentTick <= ev.SpawnTick { return state }
+        int steps = (int)(currentTick - ev.SpawnTick)
+        if steps > 600 { steps = 600 }
+        for i : 0; i < steps; i++ {
+            state = Step(state, dt)
+            if !state.Active { break }
+        }
+        return state
+    }
+}
+
+QuaxelHitConfirmEvent
+{
+    bool Hit
+    uint32 AttackerNetId
+    uint32 TargetNetId
+    uint32 Tick
+    int Damage
+    bool Killed
+    bool Critical
+}
+T{
+    ScheduledEffectsAndProjectileSimAreDeterministic()
+    {
+        QuaxelScheduledEffectQueue q
+        QuaxelScheduledEffect slow
+        slow.Kind = QuaxelScheduledEffectKind.Slow
+        slow.StartTick = (uint32)50
+        slow.EndTick = (uint32)80
+        slow.Amount = 40.0
+        q.Add(slow)
+
+        QuaxelScheduledEffect kb
+        kb.Kind = QuaxelScheduledEffectKind.Knockback
+        kb.StartTick = (uint32)50
+        kb.EndTick = (uint32)51
+        kb.Amount = 6.0
+        kb.Vector = vec3(1.0, 0.0, 0.0)
+        q.Add(kb)
+
+        T.IsTrue(Math.Abs(q.SpeedMultiplierAt((uint32)49) - 1.0) < 0.001)
+        T.IsTrue(Math.Abs(q.SpeedMultiplierAt((uint32)50) - 0.6) < 0.001)
+        vec3 kb50 = q.KnockbackImpulseAt((uint32)50)
+        T.IsTrue(Math.Abs(kb50.X - 6.0) < 0.001)
+        vec3 kb51 = q.KnockbackImpulseAt((uint32)51)
+        T.AreEqual(kb51.Length(), 0.0)
+
+        q.PruneBefore((uint32)80)
+        T.AreEqual(q.Count(), 0)
+
+        QuaxelProjectileSpawnEvent sp
+        sp.SpawnTick = (uint32)10
+        sp.Origin = vec3(0.0, 1.0, 0.0)
+        sp.Direction = vec3(0.0, 0.0, 1.0)
+        sp.Speed = 12.0
+        sp.MaxRange = 20.0
+        QuaxelProjectileState ff = QuaxelProjectileSim.FastForward(sp, (uint32)40, 1.0 / 60.0)
+        T.IsTrue(ff.Active)
+        T.IsTrue(Math.Abs(ff.Position.Z - 6.0) < 0.01)
+
+        // Positional crit hash produces identical result on both sides.
+        T.AreEqual(QuaxelCombatHash.RollU32((uint32)42, (uint32)7, (uint8)3), QuaxelCombatHash.RollU32((uint32)42, (uint32)7, (uint8)3))
+    }
+}

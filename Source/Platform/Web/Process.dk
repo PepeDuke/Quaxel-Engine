@@ -4,5 +4,6 @@ QuaxelProcessNative
 #{
     Exit(int code) {}
     int RunCommand(string command) { return -1 }
-    int ModuleFileName(void* module, void* buffer, int size) { return 0 }
+    string ExecutablePath() { return "" }
+    string Quote(string argument) { return Length(argument) > 0 ? argument | "\"\"" }
 }

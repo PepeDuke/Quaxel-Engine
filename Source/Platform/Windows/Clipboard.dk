@@ -1,0 +1,64 @@
+// The system clipboard, as plain Unicode text (CF_UNICODETEXT).
+QuaxelWindowsNative
+#{
+    extern "C" int OpenClipboard(void* owner)
+    extern "C" int CloseClipboard()
+    extern "C" int EmptyClipboard()
+    extern "C" void* GetClipboardData(uint format)
+    extern "C" void* SetClipboardData(uint format, void* data)
+    extern "C" void* GlobalAlloc(uint flags, uint64 bytes)
+    extern "C" void* GlobalFree(void* memory)
+    extern "C" void* GlobalLock(void* memory)
+    extern "C" int GlobalUnlock(void* memory)
+    // lstrcpynW copies at most max - 1 units and always ends with a 0.
+    extern "C" void* CopyUnitsIn(void* destination, void* source, int max) = "lstrcpynW"
+    // lstrcpyW copies all of source and its 0; the target holds both.
+    extern "C" void* CopyTextOut(void* destination, string source) = "lstrcpyW"
+}
+
+QuaxelPlatformBackend
+#{
+    // At most max units of the clipboard's text; "" when it holds none.
+    string ReadClipboard(int max)
+    {
+        uint16 [1025] units
+        int cap = Math.Clamp(max, 0, 1024)
+        if cap == 0 || QuaxelWindowsNative.OpenClipboard(Window) == 0 { return "" }
+        void* handle = QuaxelWindowsNative.GetClipboardData(13)
+        if handle {
+            void* source = QuaxelWindowsNative.GlobalLock(handle)
+            if source {
+                QuaxelWindowsNative.CopyUnitsIn(&units[0], source, cap + 1)
+                QuaxelWindowsNative.GlobalUnlock(handle)
+            }
+        }
+        QuaxelWindowsNative.CloseClipboard()
+        string text = ""
+        for i : 0; i < cap; i++ {
+            if units[i] == (uint16)0 { break }
+            text = text + (string)char((int)units[i])
+        }
+        return text
+    }
+
+    bool WriteClipboard(string text)
+    {
+        int n = (int)Length(text)
+        if QuaxelWindowsNative.OpenClipboard(Window) == 0 { return false }
+        QuaxelWindowsNative.EmptyClipboard()
+        bool done = false
+        void* memory = QuaxelWindowsNative.GlobalAlloc(0x0002, (uint64)((n + 1) * 2)) // GMEM_MOVEABLE
+        if memory {
+            void* target = QuaxelWindowsNative.GlobalLock(memory)
+            if target {
+                QuaxelWindowsNative.CopyTextOut(target, text)
+                QuaxelWindowsNative.GlobalUnlock(memory)
+                // Once set, the clipboard owns the memory.
+                done = QuaxelWindowsNative.SetClipboardData(13, memory) != null
+            }
+            if !done { QuaxelWindowsNative.GlobalFree(memory) }
+        }
+        QuaxelWindowsNative.CloseClipboard()
+        return done
+    }
+}

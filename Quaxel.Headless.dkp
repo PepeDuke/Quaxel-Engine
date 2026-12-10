@@ -11,8 +11,8 @@ sources = ["Source/Platform/Api/**/*.dk", "Tests/Headless.dk"]
 depends = ["quaxel_platform_backend"]
 
 [modules.quaxel_engine]
-sources = ["Source/Engine/**/*.dk", "Source/Platform/Native/AudioThread.dk", "Tests/HeadlessEngine.dk", "Tests/Terrain.dk"]
-depends = ["quaxel_core", "quaxel_platform"]
+sources = ["Source/Engine/**/*.dk", "Source/Platform/Native/AudioThread.dk", "Source/Platform/Native/{system}/Thread.dk", "Tests/HeadlessEngine.dk", "Tests/Terrain.dk", "Tests/Determinism.dk"]
+depends = ["quaxel_core", "quaxel_platform", "quaxel_net_shared"]
 
 [modules.quaxel_platform_backend]
 sources = ["Source/Platform/Headless/**/*.dk"]

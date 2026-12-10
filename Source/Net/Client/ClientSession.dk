@@ -1,0 +1,756 @@
+// Client-only multiplayer session: handshake, redundant command sending,
+// snapshot reception with authoritative move state, reliable ordered messages,
+// RTT/loss tracking and clock time-dilation target.
+// Never imports server modules (`quaxel_net_server`).
+
+QuaxelNetClient
+{
+    QuaxelNetConnectionState State = QuaxelNetConnectionState.Disconnected
+    uint32 ClientId
+    uint32 LocalNetId
+    uint32 LocalTick
+    uint32 LastServerAckedTick
+    uint32 NextSequence = 1
+    uint32 LastRemoteSequence
+    uint32 RemoteAckBits
+    // Command buffer depth reported by the server; drives time dilation (Multiplayer.md section 7.2).
+    int ReportedServerBufferDepth
+    // Multiplier applied to local fixed-step rate (0.95..1.05, section 4).
+    float TimeDilation = 1.0
+    QuaxelNetEndpoint ServerEndpoint
+    QuaxelNetStats Stats
+    QuaxelCommandBuilder Commands
+    QuaxelPredictionBuffer Prediction
+    QuaxelNetEntityMap Entities
+    QuaxelAckTracker Acks
+    QuaxelReliableChannel Reliable
+    QuaxelFragmentReceiver ChunkReceiver
+    QuaxelClientSnapshotTracker RemoteEntities
+    // Security (X25519 key exchange, XChaCha20-Poly1305 AEAD, Ed25519 connect token).
+    bool SecurityEnabled
+    bool HasExpectedServerKey
+    bool HasConnectToken
+    -uint8 [32] ClientSecretKey
+    uint8 [32] ClientPublicKey
+    uint8 [8] ClientSalt
+    uint8 [32] ExpectedServerPublicKey
+    QuaxelConnectToken ConnectToken
+    QuaxelSessionCipher Cipher
+    int RejectedUnencryptedCount
+    int RejectedCryptoCount
+    -QuaxelPlayerCommand [8] RecentCommands
+    -int RecentCommandCount
+    -bool HasPendingSnapshot
+    -uint32 PendingSnapshotTick
+    -QuaxelNetMoveState PendingSnapshotState
+
+    Reset()
+    {
+        State = QuaxelNetConnectionState.Disconnected
+        ClientId = (uint32)0
+        LocalNetId = (uint32)0
+        LocalTick = (uint32)0
+        LastServerAckedTick = (uint32)0
+        NextSequence = (uint32)1
+        LastRemoteSequence = (uint32)0
+        RemoteAckBits = (uint32)0
+        ReportedServerBufferDepth = 0
+        TimeDilation = 1.0
+        RecentCommandCount = 0
+        HasPendingSnapshot = false
+        PendingSnapshotTick = (uint32)0
+        Commands.Reset()
+        Prediction.Reset()
+        Entities.Clear()
+        Acks.Reset()
+        Reliable.Reset()
+        ChunkReceiver.Reset()
+        RemoteEntities.Reset()
+        Cipher.Reset()
+    }
+
+    // Generates an ephemeral client X25519 keypair + random handshake salt and requires
+    // XChaCha20-Poly1305 encryption for all post-handshake packets (Multiplayer.md section 16).
+    bool EnableSecurity()
+    {
+        uint8 [32] sec
+        uint8 [32] pub
+        uint8 [8] salt
+        if !QuaxelNetSecurity.GenerateX25519KeyPair(sec, pub) { return false }
+        if !Crypto.Random((byte*)&salt[0], 8) {
+            QuaxelNetSecurity.Wipe32(sec)
+            return false
+        }
+        for i : 0; i < 32; i++ {
+            ClientSecretKey[i] = sec[i]
+            ClientPublicKey[i] = pub[i]
+        }
+        for i : 0; i < 8; i++ { ClientSalt[i] = salt[i] }
+        QuaxelNetSecurity.Wipe32(sec)
+        SecurityEnabled = true
+        Cipher.Reset()
+        return true
+    }
+
+    SetExpectedServerPublicKey(uint8 [32]& serverPublicKey)
+    {
+        for i : 0; i < 32; i++ { ExpectedServerPublicKey[i] = serverPublicKey[i] }
+        HasExpectedServerKey = true
+    }
+
+    SetConnectToken(QuaxelConnectToken token)
+    {
+        ConnectToken = token
+        HasConnectToken = true
+        uint8 [32] srvPub
+        for i : 0; i < 32; i++ { srvPub[i] = token.ServerPublicKey[i] }
+        if !QuaxelNetSecurity.IsZeroKey32(srvPub) {
+            SetExpectedServerPublicKey(srvPub)
+        }
+    }
+
+    ResetSecurity()
+    {
+        Cipher.Reset()
+        for i : 0; i < 32; i++ {
+            ClientSecretKey[i] = (uint8)0
+            ClientPublicKey[i] = (uint8)0
+            ExpectedServerPublicKey[i] = (uint8)0
+        }
+        for i : 0; i < 8; i++ { ClientSalt[i] = (uint8)0 }
+        SecurityEnabled = false
+        HasExpectedServerKey = false
+        HasConnectToken = false
+        RejectedUnencryptedCount = 0
+        RejectedCryptoCount = 0
+    }
+
+    // Begins connecting to a server (stub: connect token validation hooks in Phase 5).
+    bool Connect(uint32 clientId, QuaxelNetEndpoint serverEndpoint, QuaxelLoopbackLink& link)
+    {
+        Reset()
+        ClientId = clientId
+        ServerEndpoint = serverEndpoint
+        State = QuaxelNetConnectionState.Connecting
+
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.ConnectRequest
+        header.Channel = QuaxelNetChannel.ReliableOrdered
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        WriteConnectPayload(writer, clientId)
+        if writer.Overflow { return false }
+
+        Acks.RecordSent(header.Sequence, link.NowSeconds)
+        link.SendToServer(clientId, writer.Data, writer.Length)
+        Stats.PacketsSent++
+        Stats.BytesSent += writer.Length
+        return true
+    }
+
+    // Records a local predicted command and queues a redundant command bundle on the link.
+    bool SendCommand(QuaxelPlayerCommand command, QuaxelLoopbackLink& link)
+    {
+        if State != QuaxelNetConnectionState.Connected { return false }
+        PushRecentCommand(command)
+        LocalTick = command.Tick
+
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.ClientCommands
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        // Piggyback reliable receive acks on every command packet.
+        writer.WriteU32(Reliable.ReceiveAckId())
+        writer.WriteU32(Reliable.ReceiveAckBits())
+
+        int sendCount = RecentCommandCount
+        if sendCount > QuaxelNetConstants.CommandRedundancy + 1 {
+            sendCount = QuaxelNetConstants.CommandRedundancy + 1
+        }
+        writer.WriteU8((uint8)sendCount)
+        int start = RecentCommandCount - sendCount
+        for i : start; i < RecentCommandCount; i++ {
+            writer.WriteCommand(RecentCommands[i])
+        }
+        if writer.Overflow { return false }
+
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { return false }
+        Acks.RecordSent(header.Sequence, link.NowSeconds)
+        link.SendToServer(ClientId, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
+        return true
+    }
+
+    // Transport-agnostic UDP connect: queues ConnectRequest into `outbox` for QuaxelNet.Send.
+    bool ConnectUdp(uint32 clientId, QuaxelNetEndpoint serverEndpoint, double nowSeconds, QuaxelPacketOutbox& outbox)
+    {
+        Reset()
+        ClientId = clientId
+        ServerEndpoint = serverEndpoint
+        State = QuaxelNetConnectionState.Connecting
+
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.ConnectRequest
+        header.Channel = QuaxelNetChannel.ReliableOrdered
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        WriteConnectPayload(writer, clientId)
+        if writer.Overflow { return false }
+
+        Acks.RecordSent(header.Sequence, nowSeconds)
+        outbox.Push(ServerEndpoint, writer.Data, writer.Length)
+        Stats.PacketsSent++
+        Stats.BytesSent += writer.Length
+        return true
+    }
+
+    // Sends a graceful Disconnect packet to the server and transitions to Disconnected.
+    DisconnectUdp(double nowSeconds, QuaxelPacketOutbox& outbox)
+    {
+        if State == QuaxelNetConnectionState.Connected || State == QuaxelNetConnectionState.Connecting {
+            QuaxelPacketWriter writer
+            QuaxelPacketHeader header
+            header.Protocol = QuaxelNetConstants.ProtocolVersion
+            header.Kind = QuaxelPacketKind.Disconnect
+            header.Channel = QuaxelNetChannel.ReliableOrdered
+            header.Sequence = TakeSequence()
+            header.Ack = LastRemoteSequence
+            header.AckBits = RemoteAckBits
+            writer.WriteHeader(header)
+            if !writer.Overflow && ServerEndpoint.IsValid() {
+                uint8 [1200] wireBuf
+                int wireLen = 0
+                if SealOutgoing(writer, header.Sequence, wireBuf, wireLen) {
+                    Acks.RecordSent(header.Sequence, nowSeconds)
+                    outbox.Push(ServerEndpoint, wireBuf, wireLen)
+                    Stats.PacketsSent++
+                    Stats.BytesSent += wireLen
+                }
+            }
+        }
+        State = QuaxelNetConnectionState.Disconnected
+    }
+
+    // Transport-agnostic UDP command send: queues redundant command bundle into `outbox`.
+    bool SendCommandUdp(QuaxelPlayerCommand command, double nowSeconds, QuaxelPacketOutbox& outbox)
+    {
+        if State != QuaxelNetConnectionState.Connected { return false }
+        PushRecentCommand(command)
+        LocalTick = command.Tick
+
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.ClientCommands
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        writer.WriteU32(Reliable.ReceiveAckId())
+        writer.WriteU32(Reliable.ReceiveAckBits())
+
+        int sendCount = RecentCommandCount
+        if sendCount > QuaxelNetConstants.CommandRedundancy + 1 {
+            sendCount = QuaxelNetConstants.CommandRedundancy + 1
+        }
+        writer.WriteU8((uint8)sendCount)
+        int start = RecentCommandCount - sendCount
+        for i : start; i < RecentCommandCount; i++ {
+            writer.WriteCommand(RecentCommands[i])
+        }
+        if writer.Overflow { return false }
+
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { return false }
+        Acks.RecordSent(header.Sequence, nowSeconds)
+        outbox.Push(ServerEndpoint, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
+        return true
+    }
+
+    // Transport-agnostic UDP reliable flush: pushes due reliable frames into `outbox`.
+    int FlushReliableUdp(double nowSeconds, QuaxelPacketOutbox& outbox)
+    {
+        if State != QuaxelNetConnectionState.Connected { return 0 }
+        double resendInterval = Acks.HasRtt ? Math.Max(0.1, (double)Acks.RoundTripMs * 0.0015) | 0.15
+        int sent = 0
+        QuaxelReliableMessage msg
+        while sent < 8 && Reliable.NextDueToSend(nowSeconds, resendInterval, msg) {
+            QuaxelPacketWriter writer
+            QuaxelPacketHeader header
+            header.Protocol = QuaxelNetConstants.ProtocolVersion
+            header.Kind = QuaxelPacketKind.ReliableFrame
+            header.Channel = QuaxelNetChannel.ReliableOrdered
+            header.Sequence = TakeSequence()
+            header.Ack = LastRemoteSequence
+            header.AckBits = RemoteAckBits
+            writer.WriteHeader(header)
+            writer.WriteReliableFrame(msg, Reliable.ReceiveAckId(), Reliable.ReceiveAckBits())
+            if writer.Overflow { break }
+
+            uint8 [1200] wireBuf
+            int wireLen = 0
+            if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { break }
+            Acks.RecordSent(header.Sequence, nowSeconds)
+            outbox.Push(ServerEndpoint, wireBuf, wireLen)
+            Stats.PacketsSent++
+            Stats.BytesSent += wireLen
+            sent++
+        }
+        return sent
+    }
+
+    // Processes one incoming UDP datagram from `from` with its network-thread arrival timestamp.
+    bool OnDatagram(QuaxelNetEndpoint from, uint8 [1200]& payload, int length, double arrivalSeconds, QuaxelPacketOutbox& outbox)
+    {
+        if !from.Equals(ServerEndpoint) { return false }
+        QuaxelPacketReader reader
+        reader.Begin(length)
+        QuaxelPacketHeader header = reader.ReadHeader(payload)
+        if reader.Failed || header.Protocol != QuaxelNetConstants.ProtocolVersion { return false }
+
+        uint8 [1200] openBuf
+        int openLen = length
+        if header.Kind != QuaxelPacketKind.ConnectAccept {
+            if !OpenIncoming(payload, length, header.Sequence, openBuf, openLen) { return false }
+            reader.Begin(openLen)
+            header = reader.ReadHeader(openBuf)
+            if reader.Failed { return false }
+        } else {
+            for i : 0; i < length; i++ { openBuf[i] = payload[i] }
+        }
+
+        RecordRemoteSequence(header.Sequence)
+        Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds)
+        Stats.RoundTripMs = Acks.RoundTripMs
+        Stats.PacketLossPercent = Acks.PacketLossPercent
+        Stats.PacketsReceived++
+        Stats.BytesReceived += length
+
+        Switch (header.Kind)
+        {
+            case QuaxelPacketKind.ConnectAccept:
+                return FinishConnectAccept(reader, openBuf)
+
+            case QuaxelPacketKind.ServerSnapshot:
+                uint32 lastProcessedTick = reader.ReadU32(openBuf)
+                uint8 depth = reader.ReadU8(openBuf)
+                uint32 relAckId = reader.ReadU32(openBuf)
+                uint32 relAckBits = reader.ReadU32(openBuf)
+                QuaxelNetMoveState authState = reader.ReadMoveState(openBuf)
+                if reader.Failed { return false }
+                if reader.Remaining() > 0 {
+                    uint8 remoteCount = reader.ReadU8(openBuf)
+                    for r : 0; r < (int)remoteCount; r++ {
+                        uint32 remoteNetId = reader.ReadU32(openBuf)
+                        QuaxelNetMoveState remoteState = reader.ReadMoveState(openBuf)
+                        if reader.Failed { break }
+                        if remoteNetId != LocalNetId {
+                            RemoteEntities.PushRemoteMoveState(remoteNetId, lastProcessedTick, arrivalSeconds, remoteState)
+                        }
+                    }
+                    if RemoteEntities.RemoteCount() > 0 {
+                        Stats.InterpDelayMs = RemoteEntities.RemoteInterpDelayMsAt(0)
+                    }
+                }
+                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                if lastProcessedTick >= LastServerAckedTick {
+                    LastServerAckedTick = lastProcessedTick
+                    PendingSnapshotTick = lastProcessedTick
+                    PendingSnapshotState = authState
+                    HasPendingSnapshot = true
+                }
+                ReportedServerBufferDepth = (int)depth
+                UpdateTimeDilation()
+                return true
+
+            case QuaxelPacketKind.ReliableFrame:
+                uint32 relAckId = (uint32)0
+                uint32 relAckBits = (uint32)0
+                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits)
+                if reader.Failed { return false }
+                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Reliable.OnReceive(msg)
+                return true
+
+            case QuaxelPacketKind.ChunkSync:
+                uint32 tid = (uint32)0
+                uint16 fIdx = (uint16)0
+                if !ChunkReceiver.ReadFragment(reader, openBuf, tid, fIdx) { return false }
+                QuaxelPacketWriter ackW
+                QuaxelPacketHeader ackH
+                ackH.Protocol = QuaxelNetConstants.ProtocolVersion
+                ackH.Kind = QuaxelPacketKind.ChunkSyncAck
+                ackH.Channel = QuaxelNetChannel.UnreliableSequenced
+                ackH.Sequence = TakeSequence()
+                ackH.Ack = LastRemoteSequence
+                ackH.AckBits = RemoteAckBits
+                ackW.WriteHeader(ackH)
+                ackW.WriteU32(tid)
+                ackW.WriteU16(fIdx)
+                if !ackW.Overflow {
+                    uint8 [1200] wireBuf
+                    int wireLen = 0
+                    if SealOutgoing(ackW, ackH.Sequence, wireBuf, wireLen) {
+                        Acks.RecordSent(ackH.Sequence, arrivalSeconds)
+                        outbox.Push(ServerEndpoint, wireBuf, wireLen)
+                        Stats.PacketsSent++
+                        Stats.BytesSent += wireLen
+                    }
+                }
+                return true
+
+            case QuaxelPacketKind.Disconnect:
+                State = QuaxelNetConnectionState.Disconnected
+                return true
+
+            default:
+                return false
+        }
+    }
+
+    // Queues a reliable ordered message to the server. Returns its MessageId or 0 if full.
+    uint32 SendReliable(QuaxelPacketKind kind, uint8 [256]& data, int length)
+    {
+        if State != QuaxelNetConnectionState.Connected { return (uint32)0 }
+        return Reliable.Enqueue(kind, data, length)
+    }
+
+    // Sends or resends any due reliable messages over the loopback link.
+    int FlushReliable(QuaxelLoopbackLink& link)
+    {
+        if State != QuaxelNetConnectionState.Connected { return 0 }
+        double resendInterval = Acks.HasRtt ? Math.Max(0.1, (double)Acks.RoundTripMs * 0.0015) | 0.15
+        int sent = 0
+        QuaxelReliableMessage msg
+        while sent < 8 && Reliable.NextDueToSend(link.NowSeconds, resendInterval, msg) {
+            QuaxelPacketWriter writer
+            QuaxelPacketHeader header
+            header.Protocol = QuaxelNetConstants.ProtocolVersion
+            header.Kind = QuaxelPacketKind.ReliableFrame
+            header.Channel = QuaxelNetChannel.ReliableOrdered
+            header.Sequence = TakeSequence()
+            header.Ack = LastRemoteSequence
+            header.AckBits = RemoteAckBits
+            writer.WriteHeader(header)
+            writer.WriteReliableFrame(msg, Reliable.ReceiveAckId(), Reliable.ReceiveAckBits())
+            if writer.Overflow { break }
+
+            uint8 [1200] wireBuf
+            int wireLen = 0
+            if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { break }
+            Acks.RecordSent(header.Sequence, link.NowSeconds)
+            link.SendToServer(ClientId, wireBuf, wireLen)
+            Stats.PacketsSent++
+            Stats.BytesSent += wireLen
+            sent++
+        }
+        return sent
+    }
+
+    bool PopReliable(QuaxelReliableMessage& outMsg)
+    {
+        return Reliable.PopOrdered(outMsg)
+    }
+
+    bool HasCompletedChunk() { return ChunkReceiver.IsComplete() }
+
+    // Copies the reassembled gzipped chunk delta out and resets the receiver for the next transfer.
+    bool TakeCompletedChunk(uint32& outTransferId, uint8 []& outGzipped)
+    {
+        if !ChunkReceiver.IsComplete() { return false }
+        outTransferId = ChunkReceiver.TransferId
+        bool ok = ChunkReceiver.TakePayload(outGzipped)
+        if ok { ChunkReceiver.Reset() }
+        return ok
+    }
+
+    // Consumes the newest authoritative server snapshot for local prediction reconciliation.
+    bool ConsumeSnapshot(uint32& outTick, QuaxelNetMoveState& outState)
+    {
+        if !HasPendingSnapshot { return false }
+        outTick = PendingSnapshotTick
+        outState = PendingSnapshotState
+        HasPendingSnapshot = false
+        return true
+    }
+
+    // Pumps all packets currently ready for this client from a loopback link.
+    int PumpLoopback(QuaxelLoopbackLink& link)
+    {
+        int processed = 0
+        uint32 targetId = (uint32)0
+        uint8 [1200] payload
+        int length = 0
+        while link.ReceiveAtClient(targetId, payload, length) {
+            if targetId == ClientId {
+                HandlePacket(payload, length, link)
+                processed++
+            }
+        }
+        return processed
+    }
+
+    // Parses one incoming server packet.
+    bool HandlePacket(uint8 [1200]& payload, int length, QuaxelLoopbackLink& link)
+    {
+        QuaxelPacketReader reader
+        reader.Begin(length)
+        QuaxelPacketHeader header = reader.ReadHeader(payload)
+        if reader.Failed || header.Protocol != QuaxelNetConstants.ProtocolVersion { return false }
+
+        uint8 [1200] openBuf
+        int openLen = length
+        if header.Kind != QuaxelPacketKind.ConnectAccept {
+            if !OpenIncoming(payload, length, header.Sequence, openBuf, openLen) { return false }
+            reader.Begin(openLen)
+            header = reader.ReadHeader(openBuf)
+            if reader.Failed { return false }
+        } else {
+            for i : 0; i < length; i++ { openBuf[i] = payload[i] }
+        }
+
+        RecordRemoteSequence(header.Sequence)
+        Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds)
+        Stats.RoundTripMs = Acks.RoundTripMs
+        Stats.PacketLossPercent = Acks.PacketLossPercent
+        Stats.PacketsReceived++
+        Stats.BytesReceived += length
+
+        Switch (header.Kind)
+        {
+            case QuaxelPacketKind.ConnectAccept:
+                return FinishConnectAccept(reader, openBuf)
+
+            case QuaxelPacketKind.ServerSnapshot:
+                uint32 lastProcessedTick = reader.ReadU32(openBuf)
+                uint8 depth = reader.ReadU8(openBuf)
+                uint32 relAckId = reader.ReadU32(openBuf)
+                uint32 relAckBits = reader.ReadU32(openBuf)
+                QuaxelNetMoveState authState = reader.ReadMoveState(openBuf)
+                if reader.Failed { return false }
+                if reader.Remaining() > 0 {
+                    uint8 remoteCount = reader.ReadU8(openBuf)
+                    for r : 0; r < (int)remoteCount; r++ {
+                        uint32 remoteNetId = reader.ReadU32(openBuf)
+                        QuaxelNetMoveState remoteState = reader.ReadMoveState(openBuf)
+                        if reader.Failed { break }
+                        if remoteNetId != LocalNetId {
+                            RemoteEntities.PushRemoteMoveState(remoteNetId, lastProcessedTick, link.NowSeconds, remoteState)
+                        }
+                    }
+                    if RemoteEntities.RemoteCount() > 0 {
+                        Stats.InterpDelayMs = RemoteEntities.RemoteInterpDelayMsAt(0)
+                    }
+                }
+                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                if lastProcessedTick >= LastServerAckedTick {
+                    LastServerAckedTick = lastProcessedTick
+                    PendingSnapshotTick = lastProcessedTick
+                    PendingSnapshotState = authState
+                    HasPendingSnapshot = true
+                }
+                ReportedServerBufferDepth = (int)depth
+                UpdateTimeDilation()
+                return true
+
+            case QuaxelPacketKind.ReliableFrame:
+                uint32 relAckId = (uint32)0
+                uint32 relAckBits = (uint32)0
+                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits)
+                if reader.Failed { return false }
+                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Reliable.OnReceive(msg)
+                return true
+
+            case QuaxelPacketKind.ChunkSync:
+                uint32 tid = (uint32)0
+                uint16 fIdx = (uint16)0
+                if !ChunkReceiver.ReadFragment(reader, openBuf, tid, fIdx) { return false }
+                SendChunkAck(tid, fIdx, link)
+                return true
+
+            case QuaxelPacketKind.Disconnect:
+                State = QuaxelNetConnectionState.Disconnected
+                return true
+
+            default:
+                return false
+        }
+    }
+
+    -WriteConnectPayload(QuaxelPacketWriter& writer, uint32 clientId)
+    {
+        writer.WriteU32(clientId)
+        if SecurityEnabled {
+            for i : 0; i < 32; i++ { writer.WriteU8(ClientPublicKey[i]) }
+            for i : 0; i < 8; i++ { writer.WriteU8(ClientSalt[i]) }
+            if HasConnectToken {
+                writer.WriteU8((uint8)1)
+                ConnectToken.WriteTo(writer)
+            } else {
+                writer.WriteU8((uint8)0)
+            }
+        }
+    }
+
+    -bool FinishConnectAccept(QuaxelPacketReader& reader, uint8 [1200]& payload)
+    {
+        uint32 assignedNetId = reader.ReadU32(payload)
+        uint32 serverTick = reader.ReadU32(payload)
+        if reader.Failed { return false }
+        if SecurityEnabled {
+            uint8 hasSrvPub = reader.ReadU8(payload)
+            if reader.Failed || hasSrvPub == (uint8)0 || reader.Remaining() < 32 {
+                RejectedCryptoCount++
+                return false
+            }
+            uint8 [32] srvPub
+            for i : 0; i < 32; i++ { srvPub[i] = reader.ReadU8(payload) }
+            if reader.Failed { return false }
+            if HasExpectedServerKey {
+                uint8 [32] expected
+                for i : 0; i < 32; i++ { expected[i] = ExpectedServerPublicKey[i] }
+                if !QuaxelNetSecurity.KeysEqual32(srvPub, expected) {
+                    RejectedCryptoCount++
+                    return false
+                }
+            }
+            uint8 [32] cliSec
+            uint8 [32] cliPub
+            uint8 [8] salt
+            for i : 0; i < 32; i++ {
+                cliSec[i] = ClientSecretKey[i]
+                cliPub[i] = ClientPublicKey[i]
+            }
+            for i : 0; i < 8; i++ { salt[i] = ClientSalt[i] }
+            bool ok = Cipher.InitClient(cliSec, cliPub, srvPub, salt)
+            QuaxelNetSecurity.Wipe32(cliSec)
+            if !ok {
+                RejectedCryptoCount++
+                return false
+            }
+        }
+        LocalNetId = assignedNetId
+        LocalTick = serverTick
+        LastServerAckedTick = serverTick
+        State = QuaxelNetConnectionState.Connected
+        return true
+    }
+
+    -bool SealOutgoing(QuaxelPacketWriter& writer, uint32 seq, uint8 [1200]& outBuf, int& outLen)
+    {
+        outLen = writer.Length
+        for i : 0; i < outLen; i++ { outBuf[i] = writer.Data[i] }
+        if !SecurityEnabled { return true }
+        if !Cipher.Ready { return false }
+        return Cipher.SealPacket(outBuf, outLen, seq)
+    }
+
+    -bool OpenIncoming(uint8 [1200]& inPayload, int inLen, uint32 seq, uint8 [1200]& outBuf, int& outLen)
+    {
+        outLen = inLen
+        for i : 0; i < inLen; i++ { outBuf[i] = inPayload[i] }
+        if !SecurityEnabled { return true }
+        if !Cipher.Ready || (outBuf[3] & QuaxelNetSecurity.SealedChannelFlag) == (uint8)0 {
+            RejectedUnencryptedCount++
+            return false
+        }
+        if !Cipher.OpenPacket(outBuf, outLen, seq) {
+            RejectedCryptoCount++
+            return false
+        }
+        return true
+    }
+
+    -uint32 TakeSequence()
+    {
+        uint32 seq = NextSequence
+        NextSequence++
+        return seq
+    }
+
+    -SendChunkAck(uint32 transferId, uint16 fragmentIndex, QuaxelLoopbackLink& link)
+    {
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.ChunkSyncAck
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        writer.WriteU32(transferId)
+        writer.WriteU16(fragmentIndex)
+        if writer.Overflow { return }
+
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { return }
+        Acks.RecordSent(header.Sequence, link.NowSeconds)
+        link.SendToServer(ClientId, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
+    }
+
+    -PushRecentCommand(QuaxelPlayerCommand command)
+    {
+        if RecentCommandCount >= RecentCommands.Len {
+            for i : 1; i < RecentCommands.Len; i++ { RecentCommands[i - 1] = RecentCommands[i] }
+            RecentCommandCount = (int)RecentCommands.Len - 1
+        }
+        RecentCommands[RecentCommandCount] = command
+        RecentCommandCount++
+    }
+
+    -RecordRemoteSequence(uint32 seq)
+    {
+        if seq == (uint32)0 { return }
+        if seq > LastRemoteSequence {
+            uint32 diff = seq - LastRemoteSequence
+            if diff >= (uint32)32 {
+                RemoteAckBits = (uint32)0
+            } else {
+                RemoteAckBits = (RemoteAckBits << diff) | ((uint32)1 << (diff - (uint32)1))
+            }
+            LastRemoteSequence = seq
+        } else if seq < LastRemoteSequence {
+            uint32 diff = LastRemoteSequence - seq
+            if diff <= (uint32)32 { RemoteAckBits = RemoteAckBits | ((uint32)1 << (diff - (uint32)1)) }
+        }
+    }
+
+    // Aims for 1-2 commands buffered on the server by gently dilating client time +/-5% (section 7.2).
+    -UpdateTimeDilation()
+    {
+        if ReportedServerBufferDepth < 1 {
+            TimeDilation = 1.03
+        } else if ReportedServerBufferDepth > 3 {
+            TimeDilation = 0.97
+        } else {
+            TimeDilation = 1.0
+        }
+        Stats.ServerBufferDepth = ReportedServerBufferDepth
+        Stats.TimeDilation = TimeDilation
+    }
+}

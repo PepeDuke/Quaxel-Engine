@@ -1,0 +1,280 @@
+// Server-only online solo flow, server-side loot rolls, 5-minute disconnect
+// voiding, plausibility flagging and prerequisite-gated quest credit
+// (Multiplayer.md sections 1 and 13).
+
+QuaxelSoloInstance
+{
+    uint64 InstanceId
+    uint64 CharacterId
+    uint32 AreaId
+    uint64 AreaSeed
+    int MonsterCount
+    int KillsReported
+    double CreatedSeconds
+    double LastEventSeconds
+    // 5-minute disconnect grace window (Multiplayer.md section 13 "Solo flow").
+    double DisconnectWindowSeconds = 300.0
+    double MinPlausibleClearSeconds = 10.0
+    bool Voided
+    bool Closed
+}
+
+// An area the ledger lets characters enter: how many monsters it holds, the
+// quickest believable clear, and the quest that unlocks it (0: open from the
+// start). Only the server defines these; a request names an area, nothing else.
+QuaxelAreaRule
+{
+    uint32 AreaId
+    int MonsterCount
+    double MinClearSeconds
+    uint32 UnlockQuestId
+}
+
+QuaxelPlausibilityFlag
+{
+    uint64 CharacterId
+    uint64 InstanceId
+    int ReasonCode
+    double FlaggedAtSeconds
+}
+
+QuaxelQuestProgress
+{
+    uint64 CharacterId
+    uint32 QuestId
+    // The quest's record: which steps are done, a bit for each, and the
+    // progress toward each step not done yet (kills so far).
+    uint32 StepsDone
+    int [16] Counts
+    bool Completed
+}
+
+// High-level ledger service coordinating QuaxelLedger with online solo instances,
+// server-rolled loot provenance, quest eligibility and plausibility flagging.
+QuaxelLedgerService
+{
+    QuaxelLedger Ledger
+    QuaxelSoloInstance [] Instances
+    -uint64 [] KilledInstanceIds
+    -uint32 [] KilledMonsterIds
+    QuaxelPlausibilityFlag [] Flags
+    QuaxelQuestProgress [] Quests
+    // The areas that exist, defined by the server. Reset keeps them: they are
+    // the game's rules, not ledger state.
+    QuaxelAreaRule [] Areas
+    -uint64 NextInstanceId = 1
+    -uint64 LedgerRngState = 88172645463325252
+
+    Reset()
+    {
+        Ledger.Reset()
+        while Instances.Len > 0 { Instances-- }
+        while KilledInstanceIds.Len > 0 { KilledInstanceIds-- }
+        while KilledMonsterIds.Len > 0 { KilledMonsterIds-- }
+        while Flags.Len > 0 { Flags-- }
+        while Quests.Len > 0 { Quests-- }
+        while QuestUpdates.Len > 0 { QuestUpdates-- }
+        NextInstanceId = (uint64)1
+        LedgerRngState = (uint64)88172645463325252
+    }
+
+    int FlagCountFor(uint64 characterId)
+    {
+        int total = 0
+        for i : 0; i < Flags.Len; i++ {
+            if Flags[i].CharacterId == characterId { total++ }
+        }
+        return total
+    }
+
+    -uint64 NextLedgerRand()
+    {
+        uint64 x = LedgerRngState
+        x = x ^ (x << (uint64)13)
+        x = x ^ (x >> (uint64)7)
+        x = x ^ (x << (uint64)17)
+        LedgerRngState = x == (uint64)0 ? (uint64)1 | x
+        return LedgerRngState
+    }
+
+    int FindInstanceIndex(uint64 instanceId)
+    {
+        for i : 0; i < Instances.Len; i++ {
+            if Instances[i].InstanceId == instanceId { return (int)i }
+        }
+        return -1
+    }
+
+    -bool WasMonsterKilled(uint64 instanceId, uint32 monsterId)
+    {
+        for i : 0; i < KilledInstanceIds.Len; i++ {
+            if KilledInstanceIds[i] == instanceId && KilledMonsterIds[i] == monsterId { return true }
+        }
+        return false
+    }
+
+    // Defines an area, or redefines one already defined. False for area 0 or
+    // an area with no monsters.
+    bool DefineArea(uint32 areaId, int monsterCount, double minClearSeconds, uint32 unlockQuestId)
+    {
+        if areaId == (uint32)0 || monsterCount <= 0 { return false }
+        QuaxelAreaRule rule
+        rule.AreaId = areaId
+        rule.MonsterCount = monsterCount
+        rule.MinClearSeconds = Math.Max(0.0, minClearSeconds)
+        rule.UnlockQuestId = unlockQuestId
+        int at = FindAreaIndex(areaId)
+        if at >= 0 { Areas[at] = rule }
+        else { Areas += rule }
+        return true
+    }
+
+    int FindAreaIndex(uint32 areaId)
+    {
+        for i : 0; i < Areas.Len; i++ {
+            if Areas[i].AreaId == areaId { return (int)i }
+        }
+        return -1
+    }
+
+    // Whether a character may enter an area: it exists and its unlock quest is done.
+    bool CanEnterArea(uint64 characterId, uint32 areaId)
+    {
+        if characterId == (uint64)0 { return false }
+        int at = FindAreaIndex(areaId)
+        if at < 0 { return false }
+        uint32 unlock = Areas[at].UnlockQuestId
+        return unlock == (uint32)0 || HasCompletedQuest(characterId, unlock)
+    }
+
+    // The character's instance still open, or -1.
+    int OpenInstanceIndexFor(uint64 characterId)
+    {
+        for i : 0; i < Instances.Len; i++ {
+            if Instances[i].CharacterId == characterId && !Instances[i].Closed && !Instances[i].Voided { return (int)i }
+        }
+        return -1
+    }
+
+    // Registers a new online area instance and returns its ledger-issued seed and
+    // id. The area's size and quickest believable clear come from its rule, never
+    // from the request. Refused for an area that does not exist or that the
+    // character has not unlocked. A character holds one open instance at a time:
+    // entering closes the one before, and whatever it left on the ground goes.
+    QuaxelAreaTicket EnterArea(uint64 characterId, uint32 areaId, double nowSec)
+    {
+        QuaxelAreaTicket ticket
+        if !CanEnterArea(characterId, areaId) { return ticket }
+        QuaxelAreaRule rule = Areas[FindAreaIndex(areaId)]
+        int open = OpenInstanceIndexFor(characterId)
+        if open >= 0 {
+            uint64 closeTx = (uint64)0
+            uint64 previous = Instances[open].InstanceId
+            CloseInstance(characterId, NextLedgerRand(), nowSec, previous, closeTx)
+        }
+        int monsterCount = rule.MonsterCount
+        double minClearSeconds = rule.MinClearSeconds
+
+        uint64 instId = NextInstanceId
+        NextInstanceId = NextInstanceId + (uint64)1
+        uint64 seed = NextLedgerRand()
+
+        QuaxelSoloInstance inst
+        inst.InstanceId = instId
+        inst.CharacterId = characterId
+        inst.AreaId = areaId
+        inst.AreaSeed = seed
+        inst.MonsterCount = monsterCount
+        inst.CreatedSeconds = nowSec
+        inst.LastEventSeconds = nowSec
+        inst.MinPlausibleClearSeconds = minClearSeconds
+        Instances += inst
+
+        ticket.Accepted = true
+        ticket.AreaId = areaId
+        ticket.InstanceId = instId
+        ticket.AreaSeed = seed
+        return ticket
+    }
+
+    // A kill the server's own simulation of the instance decided (online areas
+    // run on the server, solo or co-op; no client reports kills). Checks the
+    // monster exists and isn't already dead, enforces the 5-minute disconnect
+    // window, rolls the loot on the ledger, and flags implausibly fast clears
+    // without blocking play.
+    bool RecordKill(uint64 characterId, uint64 instanceId, uint32 monsterId, uint32 tick, uint64 requestId, double nowSec, uint64& outLootTxId, QuaxelItemId& outItemId)
+    {
+        int prev = Ledger.FindIdempotentTx(characterId, requestId)
+        if prev >= 0 {
+            outLootTxId = Ledger.Transactions[prev].TxId
+            outItemId = Ledger.Transactions[prev].ResultItemId
+            return true
+        }
+
+        int idx = FindInstanceIndex(instanceId)
+        if idx < 0 || Instances[idx].CharacterId != characterId { return false }
+        if Instances[idx].Closed || Instances[idx].Voided { return false }
+
+        // Past the 5-minute disconnect window: void the instance (no XP or loot).
+        if nowSec - Instances[idx].LastEventSeconds > Instances[idx].DisconnectWindowSeconds {
+            Instances[idx].Voided = true
+            return false
+        }
+        if monsterId == (uint32)0 || (int)monsterId > Instances[idx].MonsterCount { return false }
+        if WasMonsterKilled(instanceId, monsterId) { return false }
+
+        KilledInstanceIds += instanceId
+        KilledMonsterIds += monsterId
+        Instances[idx].KillsReported++
+        Instances[idx].LastEventSeconds = nowSec
+
+        // Plausibility check: flag impossibly fast full-area clears for later wave review.
+        if Instances[idx].KillsReported >= Instances[idx].MonsterCount {
+            double clearTime = nowSec - Instances[idx].CreatedSeconds
+            if clearTime < Instances[idx].MinPlausibleClearSeconds {
+                QuaxelPlausibilityFlag flag
+                flag.CharacterId = characterId
+                flag.InstanceId = instanceId
+                flag.ReasonCode = 1
+                flag.FlaggedAtSeconds = nowSec
+                Flags += flag
+            }
+        }
+
+        // Server-side loot roll (client never chooses template or rolls).
+        uint64 roll = NextLedgerRand()
+        uint32 templateId = Instances[idx].AreaId * (uint32)100 + (uint32)(roll % (uint64)10) + (uint32)1
+        return Ledger.MintItem(
+            characterId,
+            requestId,
+            nowSec,
+            QuaxelTxKind.LootDrop,
+            QuaxelItemOwnerKind.Ground,
+            instanceId,
+            (int)monsterId,
+            templateId,
+            roll,
+            Instances[idx].AreaId,
+            instanceId,
+            outLootTxId,
+            outItemId)
+    }
+
+    bool CloseInstance(uint64 actorId, uint64 requestId, double nowSec, uint64 instanceId, uint64& outTxId)
+    {
+        int idx = FindInstanceIndex(instanceId)
+        if idx >= 0 { Instances[idx].Closed = true }
+        return Ledger.CloseInstanceGround(actorId, requestId, nowSec, instanceId, outTxId)
+    }
+
+    bool HasCompletedQuest(uint64 characterId, uint32 questId)
+    {
+        for i : 0; i < Quests.Len; i++ {
+            if Quests[i].CharacterId == characterId && Quests[i].QuestId == questId && Quests[i].Completed {
+                return true
+            }
+        }
+        return false
+    }
+
+}

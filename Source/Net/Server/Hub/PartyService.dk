@@ -1,0 +1,294 @@
+// Server-only party lobby service and physical hub group circles
+// (Multiplayer.md sections 1 and 12). Menu group finder and hub group circles
+// share the exact same party lobby model and quest eligibility check.
+
+QuaxelHubParty
+{
+    uint32 PartyId
+    uint32 GroupCircleId
+    uint32 ActNumber
+    uint32 AreaId
+    uint32 QuestId
+    uint32 PrereqQuestId
+    int MaxMembers = 4
+    int MemberCount
+    QuaxelPartyMemberView [4] Members
+    bool Launching
+    uint64 LaunchedInstanceId
+    bool Active
+}
+
+QuaxelGroupCircle
+{
+    uint32 CircleId
+    uint32 PartyId
+    vec3 Center
+    float Radius = 3.0
+    uint32 ActNumber
+    uint32 AreaId
+    uint32 QuestId
+    uint32 PrereqQuestId
+}
+
+QuaxelHubPartyService
+{
+    QuaxelHubParty [] Parties
+    QuaxelGroupCircle [] Circles
+    -uint32 NextPartyId = 1
+    -uint32 NextCircleId = 1
+    -uint64 NextConnectTokenId = 1
+
+    Reset()
+    {
+        while Parties.Len > 0 { Parties-- }
+        while Circles.Len > 0 { Circles-- }
+        NextPartyId = (uint32)1
+        NextCircleId = (uint32)1
+        NextConnectTokenId = (uint64)1
+    }
+
+    // Registers a physical group circle trigger volume in the hub.
+    uint32 CreateGroupCircle(vec3 center, float radius, uint32 actNumber, uint32 areaId, uint32 questId, uint32 prereqQuestId)
+    {
+        QuaxelGroupCircle c
+        c.CircleId = NextCircleId
+        NextCircleId++
+        c.Center = center
+        c.Radius = radius > 0.5 ? radius | 0.5
+        c.ActNumber = actNumber
+        c.AreaId = areaId
+        c.QuestId = questId
+        c.PrereqQuestId = prereqQuestId
+        Circles += c
+        return c.CircleId
+    }
+
+    int FindPartyIndex(uint32 partyId)
+    {
+        for i : 0; i < Parties.Len; i++ {
+            if Parties[i].Active && Parties[i].PartyId == partyId { return (int)i }
+        }
+        return -1
+    }
+
+    uint32 PartyOf(uint64 characterId)
+    {
+        for i : 0; i < Parties.Len; i++ {
+            if !Parties[i].Active { continue }
+            for m : 0; m < Parties[i].MemberCount; m++ {
+                if Parties[i].Members[m].CharacterId == characterId { return Parties[i].PartyId }
+            }
+        }
+        return (uint32)0
+    }
+
+    // Evaluates quest credit eligibility ("Counts" vs "Help only") from ledger progression.
+    QuaxelQuestCreditStatus EvaluateQuestStatus(uint64 characterId, uint32 prereqQuestId, QuaxelLedgerService& ledgerSvc)
+    {
+        if prereqQuestId == (uint32)0 || ledgerSvc.HasCompletedQuest(characterId, prereqQuestId) {
+            return QuaxelQuestCreditStatus.Counts
+        }
+        return QuaxelQuestCreditStatus.HelpOnly
+    }
+
+    // Creates a new party lobby (menu group finder or first player stepping into a circle).
+    uint32 CreateParty(uint64 leaderCharId, uint32 leaderNetId, uint32 circleId, uint32 actNumber, uint32 areaId, uint32 questId, uint32 prereqQuestId, QuaxelLedgerService& ledgerSvc)
+    {
+        if leaderCharId == (uint64)0 { return (uint32)0 }
+        LeaveParty(leaderCharId)
+
+        QuaxelHubParty p
+        p.PartyId = NextPartyId
+        NextPartyId++
+        p.GroupCircleId = circleId
+        p.ActNumber = actNumber
+        p.AreaId = areaId
+        p.QuestId = questId
+        p.PrereqQuestId = prereqQuestId
+        p.MaxMembers = 4
+        p.MemberCount = 1
+        p.Members[0].CharacterId = leaderCharId
+        p.Members[0].NetId = leaderNetId
+        p.Members[0].QuestStatus = EvaluateQuestStatus(leaderCharId, prereqQuestId, ledgerSvc)
+        p.Members[0].IsLeader = true
+        p.Active = true
+        Parties += p
+        return p.PartyId
+    }
+
+    // Joins an existing open party (anyone can join any act; quest status shows Counts/HelpOnly).
+    bool JoinParty(uint32 partyId, uint64 characterId, uint32 netId, QuaxelLedgerService& ledgerSvc)
+    {
+        int idx = FindPartyIndex(partyId)
+        if idx < 0 || Parties[idx].Launching { return false }
+        for m : 0; m < Parties[idx].MemberCount; m++ {
+            if Parties[idx].Members[m].CharacterId == characterId { return true }
+        }
+        if Parties[idx].MemberCount >= Parties[idx].MaxMembers { return false }
+
+        uint32 existing = PartyOf(characterId)
+        if existing != (uint32)0 && existing != partyId { LeaveParty(characterId) }
+
+        // Re-find after potential LeaveParty.
+        idx = FindPartyIndex(partyId)
+        if idx < 0 || Parties[idx].MemberCount >= Parties[idx].MaxMembers { return false }
+
+        int slot = Parties[idx].MemberCount
+        Parties[idx].Members[slot].CharacterId = characterId
+        Parties[idx].Members[slot].NetId = netId
+        Parties[idx].Members[slot].QuestStatus = EvaluateQuestStatus(characterId, Parties[idx].PrereqQuestId, ledgerSvc)
+        Parties[idx].Members[slot].IsLeader = false
+        Parties[idx].MemberCount++
+        return true
+    }
+
+    bool LeaveParty(uint64 characterId)
+    {
+        uint32 pid = PartyOf(characterId)
+        if pid == (uint32)0 { return false }
+        int idx = FindPartyIndex(pid)
+        if idx < 0 { return false }
+
+        int pos = -1
+        for m : 0; m < Parties[idx].MemberCount; m++ {
+            if Parties[idx].Members[m].CharacterId == characterId {
+                pos = m
+                break
+            }
+        }
+        if pos < 0 { return false }
+        bool wasLeader = Parties[idx].Members[pos].IsLeader
+        for m : pos + 1; m < Parties[idx].MemberCount; m++ {
+            Parties[idx].Members[m - 1] = Parties[idx].Members[m]
+        }
+        Parties[idx].MemberCount--
+
+        if Parties[idx].MemberCount <= 0 {
+            uint32 cid = Parties[idx].GroupCircleId
+            Parties[idx].Active = false
+            if cid != (uint32)0 {
+                for c : 0; c < Circles.Len; c++ {
+                    if Circles[c].CircleId == cid && Circles[c].PartyId == pid {
+                        Circles[c].PartyId = (uint32)0
+                    }
+                }
+            }
+        } else if wasLeader {
+            Parties[idx].Members[0].IsLeader = true
+        }
+        return true
+    }
+
+    // Updates a hub player's membership in physical group circles based on their XZ position.
+    // Stepping into a circle auto-joins its lobby; stepping out auto-leaves.
+    uint32 UpdateCircleMembership(uint64 characterId, uint32 netId, vec3 position, QuaxelLedgerService& ledgerSvc)
+    {
+        int insideCircle = -1
+        for i : 0; i < Circles.Len; i++ {
+            vec3 d = vec3(position.X - Circles[i].Center.X, 0.0, position.Z - Circles[i].Center.Z)
+            if d.Length() <= Circles[i].Radius {
+                insideCircle = (int)i
+                break
+            }
+        }
+
+        uint32 currentParty = PartyOf(characterId)
+        if insideCircle < 0 {
+            if currentParty != (uint32)0 {
+                int pIdx = FindPartyIndex(currentParty)
+                if pIdx >= 0 && Parties[pIdx].GroupCircleId != (uint32)0 && !Parties[pIdx].Launching {
+                    LeaveParty(characterId)
+                    return (uint32)0
+                }
+            }
+            return currentParty
+        }
+
+        uint32 circleParty = Circles[insideCircle].PartyId
+        if circleParty == (uint32)0 || FindPartyIndex(circleParty) < 0 {
+            uint32 newParty = CreateParty(
+                characterId,
+                netId,
+                Circles[insideCircle].CircleId,
+                Circles[insideCircle].ActNumber,
+                Circles[insideCircle].AreaId,
+                Circles[insideCircle].QuestId,
+                Circles[insideCircle].PrereqQuestId,
+                ledgerSvc)
+            Circles[insideCircle].PartyId = newParty
+            return newParty
+        }
+
+        if currentParty != circleParty {
+            JoinParty(circleParty, characterId, netId, ledgerSvc)
+        }
+        return PartyOf(characterId)
+    }
+
+    bool GetCircleView(uint32 circleId, QuaxelGroupCircleView& outView)
+    {
+        for i : 0; i < Circles.Len; i++ {
+            if Circles[i].CircleId != circleId { continue }
+            outView.CircleId = Circles[i].CircleId
+            outView.PartyId = Circles[i].PartyId
+            outView.ActNumber = Circles[i].ActNumber
+            outView.QuestId = Circles[i].QuestId
+            outView.Center = Circles[i].Center
+            outView.Radius = Circles[i].Radius
+            outView.MaxMembers = 4
+            outView.MemberCount = 0
+            outView.Launching = false
+            int pIdx = FindPartyIndex(Circles[i].PartyId)
+            if pIdx >= 0 {
+                outView.MemberCount = Parties[pIdx].MemberCount
+                outView.MaxMembers = Parties[pIdx].MaxMembers
+                outView.Launching = Parties[pIdx].Launching
+            }
+            return true
+        }
+        return false
+    }
+
+    bool GetPartyMemberView(uint32 partyId, int memberIndex, QuaxelPartyMemberView& outMember)
+    {
+        int idx = FindPartyIndex(partyId)
+        if idx < 0 || memberIndex < 0 || memberIndex >= Parties[idx].MemberCount { return false }
+        outMember = Parties[idx].Members[memberIndex]
+        return true
+    }
+
+    // Leader launches the party into a co-op instance: allocates an instance ticket from the
+    // ledger and produces a connect handoff + teleport counter bump for all members.
+    bool StartPartyInstance(uint32 partyId, uint64 requesterCharId, QuaxelLedgerService& ledgerSvc, double nowSec, QuaxelInstanceHandoff& outHandoff)
+    {
+        outHandoff.Valid = false
+        int idx = FindPartyIndex(partyId)
+        if idx < 0 || Parties[idx].Launching || Parties[idx].MemberCount <= 0 { return false }
+
+        bool isLeader = false
+        for m : 0; m < Parties[idx].MemberCount; m++ {
+            if Parties[idx].Members[m].CharacterId == requesterCharId && Parties[idx].Members[m].IsLeader {
+                isLeader = true
+                break
+            }
+        }
+        if !isLeader { return false }
+
+        // The ledger's area rule decides size and pace, and whether the leader may go.
+        QuaxelAreaTicket ticket = ledgerSvc.EnterArea(requesterCharId, Parties[idx].AreaId, nowSec)
+        if !ticket.Accepted { return false }
+
+        Parties[idx].Launching = true
+        Parties[idx].LaunchedInstanceId = ticket.InstanceId
+
+        outHandoff.Valid = true
+        outHandoff.PartyId = partyId
+        outHandoff.AreaId = ticket.AreaId
+        outHandoff.InstanceId = ticket.InstanceId
+        outHandoff.AreaSeed = ticket.AreaSeed
+        outHandoff.ConnectTokenId = NextConnectTokenId
+        NextConnectTokenId = NextConnectTokenId + (uint64)1
+        outHandoff.TeleportCounter = (uint16)1
+        return true
+    }
+}

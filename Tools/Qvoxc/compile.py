@@ -59,9 +59,10 @@ def main():
     parser.add_argument("assets", type=Path)
     parser.add_argument("--duck-root", type=Path, default=ROOT.parent / "Duck")
     args = parser.parse_args()
-    builder = args.duck_root.resolve() / "duck.cmd"
+    windows = os.name == "nt"
+    builder = args.duck_root.resolve() / ("duck.cmd" if windows else "duck")
     subprocess.run([builder, "build", ROOT / "Tools/Qvoxc/Qvoxc.dkp", "--profile", "release"], check=True)
-    compiler = ROOT / ".duck/qvoxc/release/Qvoxc.exe"
+    compiler = ROOT / (".duck/qvoxc/release/Qvoxc.exe" if windows else ".duck/qvoxc/release/Qvoxc")
     files = sorted(args.assets.rglob("*.qvox")) if args.assets.is_dir() else [args.assets]
     changed = sum(compile_model(path, compiler) for path in files)
     print(f"QVOXC: {changed} compiled, {len(files)-changed} current")

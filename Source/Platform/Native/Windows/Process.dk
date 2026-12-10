@@ -1,0 +1,38 @@
+// The process calls behind QuaxelProcess, on Windows. Files and folders use
+// Duck's own `file` type and file.Remove, file.MakeFolder and file.List instead.
+QuaxelProcessNative
+#{
+    extern "C" Exit(int code) = "exit"
+    -extern "C" int WideSystem(string command) = "_wsystem"
+    -extern "C" int ModuleFileName(void* module, void* buffer, int size) = "GetModuleFileNameW"
+
+    // Runs a command line through cmd.exe and gives its exit code. cmd.exe
+    // drops the first and last quote of a line that starts with one, so the
+    // whole line goes in one more pair.
+    int RunCommand(string command)
+    {
+        return WideSystem("\"" + command + "\"")
+    }
+
+    // The full path of the running program, or "".
+    string ExecutablePath()
+    {
+        uint8 [2080] buffer
+        int length = ModuleFileName(null, &buffer[0], 1040)
+        string path = ""
+        for i : 0; i < length; i++ { path = path + (string)char((int)buffer[i * 2] | ((int)buffer[i * 2 + 1] << 8)) }
+        return path
+    }
+
+    // One argument for cmd.exe, in double quotes when it has a space, a tab
+    // or a quote, or is empty.
+    string Quote(string argument)
+    {
+        bool plain = Length(argument) > 0
+        for i : (long)0; i < Length(argument); i++ {
+            int c = (int)CodeUnitAt(argument, i)
+            if c == 32 || c == 9 || c == 34 { plain = false }
+        }
+        return plain ? argument | "\"" + argument + "\""
+    }
+}

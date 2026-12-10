@@ -1,0 +1,273 @@
+// Phase 7 stress tests covering idempotent retries, simultaneous trade conflicts,
+// mid-trade crash/timeout recovery, cascade unwind + buyer refund + cheater debt,
+// quarantine, closed-instance ground cleanup, solo disconnect voiding, plausibility
+// flags, quest prerequisite gating and full journal-rebuild invariant audits.
+
+QuaxelLedgerStressTests
+{
+}
+T{
+    IdempotentRetriesAndSimultaneousTradeConflictPreventDuplication()
+    {
+        QuaxelLedger ledger
+        uint64 alice = (uint64)101
+        uint64 bob = (uint64)102
+        uint64 carol = (uint64)103
+        uint32 gold = (uint32)1
+
+        // Mint sword for Alice; duplicate RequestId must return original item without duping.
+        uint64 tx1 = (uint64)0
+        QuaxelItemId sword
+        T.IsTrue(ledger.MintItem(alice, (uint64)10, 1.0, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, alice, 0, (uint32)500, (uint64)77, (uint32)1, (uint64)1, tx1, sword))
+        uint64 tx1Retry = (uint64)0
+        QuaxelItemId swordRetry
+        T.IsTrue(ledger.MintItem(alice, (uint64)10, 1.5, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, alice, 0, (uint32)500, (uint64)77, (uint32)1, (uint64)1, tx1Retry, swordRetry))
+        T.AreEqual(tx1Retry, tx1)
+        T.IsTrue(swordRetry.Equals(sword))
+        T.AreEqual(ledger.ItemCount(), 1)
+
+        // Credit gold to Bob and Carol; duplicate credit RequestId must not double-credit.
+        uint64 gTx = (uint64)0
+        T.IsTrue(ledger.CreditCurrency(bob, (uint64)1, 1.0, bob, gold, 300, gTx))
+        T.IsTrue(ledger.CreditCurrency(bob, (uint64)1, 1.1, bob, gold, 300, gTx))
+        T.AreEqual(ledger.GetBalance(bob, gold), 300)
+        T.IsTrue(ledger.CreditCurrency(carol, (uint64)1, 1.0, carol, gold, 300, gTx))
+
+        // Simultaneous conflicting trade locks of Alice's same sword (Version 1):
+        // First lock with Bob succeeds; second lock with Carol must abort cleanly.
+        QuaxelItemId noItem
+        uint64 trade1 = (uint64)0
+        uint64 lockTx1 = (uint64)0
+        T.IsTrue(ledger.LockTrade((uint64)20, 2.0, alice, bob, gold, sword, (uint64)1, 0, noItem, (uint64)0, 200, trade1, lockTx1))
+
+        uint64 trade2 = (uint64)0
+        uint64 lockTx2 = (uint64)0
+        T.IsFalse(ledger.LockTrade((uint64)21, 2.0, alice, carol, gold, sword, (uint64)1, 0, noItem, (uint64)0, 250, trade2, lockTx2))
+
+        // While locked in escrow, Alice cannot move/drop/sell the sword and Bob's 200 gold is held in escrow.
+        uint64 badMove = (uint64)0
+        T.IsFalse(ledger.MoveItem(alice, (uint64)22, 2.5, QuaxelTxKind.MoveItem, sword, QuaxelItemOwnerKind.Character, alice, (uint64)2, QuaxelItemOwnerKind.AccountStash, alice, 0, badMove))
+        T.AreEqual(ledger.GetBalance(bob, gold), 100)
+
+        // Simulate crash mid-trade: neither confirms; after 60 s timeout, SweepExpiredEscrows recovers cleanly.
+        T.AreEqual(ledger.SweepExpiredEscrows(65.0), 1)
+        QuaxelLedgerItem recovered
+        T.IsTrue(ledger.GetItem(sword, recovered))
+        T.AreEqual(recovered.OwnerKind, QuaxelItemOwnerKind.Character)
+        T.AreEqual(recovered.OwnerId, alice)
+        T.AreEqual(ledger.GetBalance(bob, gold), 300)
+
+        QuaxelLedgerAuditReport audit
+        ledger.RunInvariantAudit(66.0, audit)
+        T.IsTrue(audit.IsClean())
+    }
+
+    CascadeUnwindRevertsCheaterRefundsBuyerTracksDebtAndPassesAudit()
+    {
+        QuaxelLedger ledger
+        uint64 cheater = (uint64)201
+        uint64 buyer = (uint64)202
+        uint64 gm = (uint64)999
+        uint32 gold = (uint32)1
+
+        // Innocent buyer starts with 500 legitimate gold.
+        uint64 t0 = (uint64)0
+        T.IsTrue(ledger.CreditCurrency(buyer, (uint64)1, 1.0, buyer, gold, 500, t0))
+
+        // Cheater obtains a tainted item from a faked session (badTxId).
+        uint64 badTxId = (uint64)0
+        QuaxelItemId tainted
+        T.IsTrue(ledger.MintItem(cheater, (uint64)1, 2.0, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, cheater, 3, (uint32)777, (uint64)999, (uint32)4, (uint64)55, badTxId, tainted))
+
+        // Cheater trades tainted item to innocent buyer for 500 gold (two-step escrow).
+        QuaxelItemId noItem
+        uint64 tradeId = (uint64)0
+        uint64 lockTx = (uint64)0
+        T.IsTrue(ledger.LockTrade((uint64)2, 3.0, cheater, buyer, gold, tainted, (uint64)1, 0, noItem, (uint64)0, 500, tradeId, lockTx))
+        uint64 commitTx = (uint64)0
+        T.IsTrue(ledger.ConfirmTrade(tradeId, cheater, (uint64)3, 3.5, commitTx))
+        T.AreEqual(commitTx, (uint64)0)
+        T.IsTrue(ledger.ConfirmTrade(tradeId, buyer, (uint64)4, 3.6, commitTx))
+        T.IsTrue(commitTx != (uint64)0)
+
+        // Buyer holds the item, Cheater holds 500 gold and immediately sinks 400 gold at a vendor.
+        uint64 spendTx = (uint64)0
+        T.IsTrue(ledger.DebitCurrency(cheater, (uint64)5, 4.0, cheater, gold, 400, spendTx))
+        T.AreEqual(ledger.GetBalance(cheater, gold), 100)
+        T.AreEqual(ledger.GetBalance(buyer, gold), 0)
+
+        // Dry-run preview first: must report affected tx, tainted item and 500 gold buyer refund without mutating state.
+        QuaxelUnwindPreview preview
+        T.IsTrue(ledger.PreviewCascadeUnwind(badTxId, preview))
+        T.AreEqual(preview.TaintedItemCount, 1)
+        T.AreEqual(preview.RefundCount, 1)
+        T.AreEqual(preview.TotalInnocentRefunds, 500)
+        T.AreEqual(ledger.GetBalance(buyer, gold), 0)
+
+        // GM commits cascade unwind (destroy mode).
+        uint64 revertTx = (uint64)0
+        T.IsTrue(ledger.CommitCascadeUnwind(gm, (uint64)100, 10.0, badTxId, false, revertTx))
+        T.IsTrue(revertTx != (uint64)0)
+
+        // Tainted item is destroyed; innocent buyer gets all 500 gold back; cheater has 0 gold and 400 Debt.
+        QuaxelLedgerItem itemAfter
+        T.IsTrue(ledger.GetItem(tainted, itemAfter))
+        T.AreEqual(itemAfter.Status, QuaxelItemStatus.Destroyed)
+        T.AreEqual(ledger.GetBalance(buyer, gold), 500)
+        T.AreEqual(ledger.GetBalance(cheater, gold), 0)
+        T.AreEqual(ledger.GetDebt(cheater, gold), 400)
+
+        // Audit must pass cleanly while cheater is in debt.
+        QuaxelLedgerAuditReport midAudit
+        ledger.RunInvariantAudit(11.0, midAudit)
+        T.IsTrue(midAudit.IsClean())
+
+        // Cheater's future income settles debt first: earning 600 pays 400 debt + leaves 200 spendable gold.
+        uint64 earnTx = (uint64)0
+        T.IsTrue(ledger.CreditCurrency(cheater, (uint64)6, 12.0, cheater, gold, 600, earnTx))
+        T.AreEqual(ledger.GetDebt(cheater, gold), 0)
+        T.AreEqual(ledger.GetBalance(cheater, gold), 200)
+
+        QuaxelLedgerAuditReport finalAudit
+        ledger.RunInvariantAudit(13.0, finalAudit)
+        T.IsTrue(finalAudit.IsClean())
+    }
+
+    QuarantineKeepsItemVisibleButBlocksMoveAndTrade()
+    {
+        QuaxelLedger ledger
+        uint64 owner = (uint64)301
+        uint64 other = (uint64)302
+        uint64 gm = (uint64)999
+
+        uint64 badTx = (uint64)0
+        QuaxelItemId suspect
+        T.IsTrue(ledger.MintItem(owner, (uint64)1, 1.0, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, owner, 0, (uint32)88, (uint64)12, (uint32)2, (uint64)9, badTx, suspect))
+
+        uint64 revertTx = (uint64)0
+        T.IsTrue(ledger.CommitCascadeUnwind(gm, (uint64)1, 2.0, badTx, true, revertTx))
+
+        QuaxelLedgerItem state
+        T.IsTrue(ledger.GetItem(suspect, state))
+        T.AreEqual(state.Status, QuaxelItemStatus.Quarantined)
+        T.AreEqual(state.OwnerId, owner)
+
+        uint64 tx = (uint64)0
+        T.IsFalse(ledger.MoveItem(owner, (uint64)2, 3.0, QuaxelTxKind.MoveItem, suspect, QuaxelItemOwnerKind.Character, owner, state.Version, QuaxelItemOwnerKind.AccountStash, owner, 0, tx))
+
+        QuaxelLedgerAuditReport audit
+        ledger.RunInvariantAudit(4.0, audit)
+        T.IsTrue(audit.IsClean())
+    }
+
+    SoloFlowDisconnectVoidingPlausibilityFlagsAndQuestGating()
+    {
+        QuaxelLedgerService svc
+        uint64 act1Char = (uint64)401
+        uint64 act2Char = (uint64)402
+
+        T.IsTrue(svc.DefineArea((uint32)1, 2, 10.0, (uint32)0))
+
+        // 1. Solo area entry, kill dedupe, loot provenance, pickup and closed-instance ground cleanup.
+        QuaxelAreaTicket area = svc.EnterArea(act1Char, (uint32)1, 0.0)
+        T.IsTrue(area.Accepted)
+
+        uint64 lootTx1 = (uint64)0
+        QuaxelItemId drop1
+        T.IsTrue(svc.RecordKill(act1Char, area.InstanceId, (uint32)1, (uint32)100, (uint64)1, 5.0, lootTx1, drop1))
+        // Re-reporting the same monster with a new RequestId must be rejected.
+        uint64 dupTx = (uint64)0
+        QuaxelItemId dupItem
+        T.IsFalse(svc.RecordKill(act1Char, area.InstanceId, (uint32)1, (uint32)101, (uint64)2, 5.5, dupTx, dupItem))
+
+        // Kill monster 2 after 12 s (plausible clear time -> 0 flags).
+        uint64 lootTx2 = (uint64)0
+        QuaxelItemId drop2
+        T.IsTrue(svc.RecordKill(act1Char, area.InstanceId, (uint32)2, (uint32)720, (uint64)3, 12.0, lootTx2, drop2))
+        T.AreEqual(svc.FlagCountFor(act1Char), 0)
+
+        // Pick up drop1 (Ground -> Character), leave drop2 unclaimed, then close instance.
+        uint64 pickTx = (uint64)0
+        T.IsTrue(svc.Ledger.MoveItem(act1Char, (uint64)4, 13.0, QuaxelTxKind.Pickup, drop1, QuaxelItemOwnerKind.Ground, area.InstanceId, (uint64)1, QuaxelItemOwnerKind.Character, act1Char, 0, pickTx))
+        uint64 closeTx = (uint64)0
+        T.IsTrue(svc.CloseInstance(act1Char, (uint64)5, 14.0, area.InstanceId, closeTx))
+
+        // Unclaimed drop2 is destroyed and cannot be picked up from the closed instance.
+        T.IsFalse(svc.Ledger.MoveItem(act1Char, (uint64)6, 15.0, QuaxelTxKind.Pickup, drop2, QuaxelItemOwnerKind.Ground, area.InstanceId, (uint64)1, QuaxelItemOwnerKind.Character, act1Char, 1, pickTx))
+
+        // 2. Implausibly fast clear flags the character without blocking gameplay.
+        QuaxelAreaTicket fastArea = svc.EnterArea(act1Char, (uint32)1, 20.0)
+        uint64 ftx = (uint64)0
+        QuaxelItemId fdrop
+        T.IsTrue(svc.RecordKill(act1Char, fastArea.InstanceId, (uint32)1, (uint32)10, (uint64)10, 20.5, ftx, fdrop))
+        T.IsTrue(svc.RecordKill(act1Char, fastArea.InstanceId, (uint32)2, (uint32)20, (uint64)11, 21.0, ftx, fdrop))
+        T.AreEqual(svc.FlagCountFor(act1Char), 1)
+        T.IsTrue(svc.CloseInstance(act1Char, (uint64)12, 22.0, fastArea.InstanceId, closeTx))
+
+        // 3. Past 5-minute disconnect window: instance is voided (no loot/XP).
+        QuaxelAreaTicket dcArea = svc.EnterArea(act1Char, (uint32)1, 30.0)
+        T.IsFalse(svc.RecordKill(act1Char, dcArea.InstanceId, (uint32)1, (uint32)50, (uint64)20, 340.0, ftx, fdrop))
+
+        // 4. Quest prerequisite gating (section 1 & 13): Act 1 character gets NO Act 2 quest credit.
+        T.IsTrue(svc.DefineQuest((uint32)10, (uint32)0))
+        T.IsTrue(svc.AddNextQuestStep((uint32)10, QuaxelQuestTrigger.Talk, (uint32)1, 1) >= 0)
+        T.IsTrue(svc.DefineQuest((uint32)20, (uint32)10))
+        T.IsTrue(svc.AddNextQuestStep((uint32)20, QuaxelQuestTrigger.Kill, (uint32)99, 1) >= 0)
+        T.AreEqual(svc.OnKill(act1Char, (uint32)99, (uint32)0), 0)
+        T.AreEqual(svc.OnTalk(act2Char, (uint32)1, (uint32)0), 1)
+        T.AreEqual(svc.OnKill(act2Char, (uint32)99, (uint32)0), 1)
+        T.IsTrue(svc.HasCompletedQuest(act2Char, (uint32)20))
+        T.IsFalse(svc.HasCompletedQuest(act1Char, (uint32)20))
+
+        // Full ledger invariant audit must stay clean.
+        QuaxelLedgerAuditReport audit
+        svc.Ledger.RunInvariantAudit(341.0, audit)
+        T.IsTrue(audit.IsClean())
+    }
+
+    // A request names only an area: one that does not exist or is still locked
+    // is refused, and its size and pace come from the server's rule.
+    EnterAreaIsGatedByTheServersAreaRules()
+    {
+        QuaxelLedgerService svc
+        uint64 hero = (uint64)601
+        T.IsFalse(svc.DefineArea((uint32)0, 4, 10.0, (uint32)0))
+        T.IsFalse(svc.DefineArea((uint32)5, 0, 10.0, (uint32)0))
+        T.IsTrue(svc.DefineArea((uint32)1, 3, 20.0, (uint32)0))
+        T.IsTrue(svc.DefineArea((uint32)2, 5, 40.0, (uint32)10))
+
+        // No such area.
+        QuaxelAreaTicket missing = svc.EnterArea(hero, (uint32)9, 0.0)
+        T.IsFalse(missing.Accepted)
+        // Locked until quest 10 is done.
+        QuaxelAreaTicket locked = svc.EnterArea(hero, (uint32)2, 0.0)
+        T.IsFalse(locked.Accepted)
+        T.IsTrue(svc.DefineQuest((uint32)10, (uint32)0))
+        T.IsTrue(svc.AddNextQuestStep((uint32)10, QuaxelQuestTrigger.Talk, (uint32)1, 1) >= 0)
+        T.AreEqual(svc.OnTalk(hero, (uint32)1, (uint32)0), 1)
+        QuaxelAreaTicket two = svc.EnterArea(hero, (uint32)2, 1.0)
+        T.IsTrue(two.Accepted)
+        int at = svc.FindInstanceIndex(two.InstanceId)
+        T.AreEqual(svc.Instances[at].MonsterCount, 5)
+        T.IsTrue(svc.Instances[at].MinPlausibleClearSeconds (0.0)== 40.0)
+        // Monsters past the rule's count do not exist.
+        uint64 tx = (uint64)0
+        QuaxelItemId drop
+        T.IsFalse(svc.RecordKill(hero, two.InstanceId, (uint32)6, (uint32)1, (uint64)1, 2.0, tx, drop))
+        T.IsTrue(svc.RecordKill(hero, two.InstanceId, (uint32)5, (uint32)1, (uint64)2, 2.0, tx, drop))
+
+        // One open instance at a time: entering again closes the last, and the
+        // drop it left on the ground goes with it.
+        QuaxelAreaTicket one = svc.EnterArea(hero, (uint32)1, 3.0)
+        T.IsTrue(one.Accepted)
+        T.IsTrue(svc.Instances[at].Closed)
+        T.IsFalse(svc.RecordKill(hero, two.InstanceId, (uint32)4, (uint32)2, (uint64)3, 4.0, tx, drop))
+        QuaxelLedgerItem left
+        T.IsTrue(svc.Ledger.GetItem(drop, left))
+        T.IsFalse(left.Status == QuaxelItemStatus.Live)
+
+        QuaxelLedgerAuditReport audit
+        svc.Ledger.RunInvariantAudit(5.0, audit)
+        T.IsTrue(audit.IsClean())
+    }
+}

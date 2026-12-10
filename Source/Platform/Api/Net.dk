@@ -1,0 +1,140 @@
+// Platform-neutral socket/datagram contract (Multiplayer.md section 16).
+// Backends implement QuaxelNetBackend using Duck Standard/Net (Winsock + NetChannel
+// on Windows, epoll + recvmmsg on Linux) or WebTransport datagrams on Web.
+
+QuaxelNetAddress
+{
+    // 0 = none, 4 = IPv4, 6 = IPv6.
+    uint8 Family
+    uint8 [16] Bytes
+    uint16 Port
+
+    bool IsValid() { return Family == (uint8)4 || Family == (uint8)6 }
+}
+#{
+    QuaxelNetAddress AnyV4(uint16 port)
+    {
+        QuaxelNetAddress addr
+        addr.Family = (uint8)4
+        addr.Port = port
+        return addr
+    }
+
+    QuaxelNetAddress LocalhostV4(uint16 port)
+    {
+        QuaxelNetAddress addr
+        addr.Family = (uint8)4
+        addr.Bytes[0] = (uint8)127
+        addr.Bytes[1] = (uint8)0
+        addr.Bytes[2] = (uint8)0
+        addr.Bytes[3] = (uint8)1
+        addr.Port = port
+        return addr
+    }
+}
+
+QuaxelNet
+#{
+    bool SupportsNetworking()
+    {
+        return QuaxelNetBackend.SupportsNetworking()
+    }
+
+    // Opens a UDP socket bound to `local`. Pass Port = 0 for an OS-assigned ephemeral port.
+    bool Open(QuaxelNetAddress local)
+    {
+        if !local.IsValid() { return false }
+        return QuaxelNetBackend.Open(local.Family, local.Bytes, local.Port)
+    }
+
+    // Opens a UDP socket bound to a text IP address ("0.0.0.0", "127.0.0.1", "::") and port.
+    bool OpenHost(string address, uint16 port)
+    {
+        if Length(address) == 0 { return false }
+        return QuaxelNetBackend.OpenHost(address, port)
+    }
+
+    // Parses a numeric IPv4/IPv6 text address and port into a QuaxelNetAddress.
+    bool ResolveAddress(string address, uint16 port, QuaxelNetAddress& outAddr)
+    {
+        outAddr.Family = (uint8)0
+        outAddr.Port = (uint16)0
+        if Length(address) == 0 { return false }
+        uint8 family = (uint8)0
+        uint16 resolvedPort = (uint16)0
+        if !QuaxelNetBackend.ResolveAddress(address, port, family, outAddr.Bytes, resolvedPort) { return false }
+        outAddr.Family = family
+        outAddr.Port = resolvedPort
+        return outAddr.IsValid()
+    }
+
+    bool IsOpen()
+    {
+        return QuaxelNetBackend.IsOpen()
+    }
+
+    // Returns the actual bound local port (useful when opened with Port = 0).
+    uint16 LocalPort()
+    {
+        return QuaxelNetBackend.LocalPort()
+    }
+
+    // High-resolution monotonic clock ticks and frequency matching arrivalTicks from Receive.
+    long NowTicks() { return QuaxelNetBackend.NowTicks() }
+
+    long ClockFrequency() { return QuaxelNetBackend.ClockFrequency() }
+
+    long DroppedPackets() { return QuaxelNetBackend.DroppedPackets() }
+
+    // Sends one datagram without copying. Returns bytes sent, or negative on failure.
+    int Send(QuaxelNetAddress to, uint8* data, int length)
+    {
+        if !to.IsValid() || data == null || length <= 0 { return -1 }
+        return QuaxelNetBackend.Send(to.Family, to.Bytes, to.Port, data, length)
+    }
+
+    // Appends a datagram to the reusable outbound batch (flushed via FlushSendBatch,
+    // using sendmmsg on Linux and a sendto loop on Windows). Auto-flushes if the
+    // batch buffer fills mid-tick so busy ticks never drop outbound packets.
+    bool QueueSend(QuaxelNetAddress to, uint8* data, int length)
+    {
+        if !to.IsValid() || data == null || length <= 0 { return false }
+        return QuaxelNetBackend.QueueSend(to.Family, to.Bytes, to.Port, data, length)
+    }
+
+    // Sends all datagrams currently queued via QueueSend. Returns datagrams sent,
+    // or -1 on fatal socket failure.
+    int FlushSendBatch()
+    {
+        return QuaxelNetBackend.FlushSendBatch()
+    }
+
+    int QueuedSendCount() { return QuaxelNetBackend.QueuedSendCount() }
+
+    long FailedBatchSends() { return QuaxelNetBackend.FailedBatchSends() }
+
+    // Non-blocking receive from the background receive thread's lock-free ring.
+    // Returns bytes written into `data`, 0 when no packet is ready, or -1 on error.
+    // `arrivalTicks` receives the high-resolution timestamp taken on arrival.
+    int Receive(QuaxelNetAddress& from, uint8* data, int capacity, long& arrivalTicks)
+    {
+        arrivalTicks = 0
+        if data == null || capacity <= 0 { return -1 }
+        uint8 family = (uint8)0
+        uint16 port = (uint16)0
+        int received = QuaxelNetBackend.Receive(family, from.Bytes, port, data, capacity, arrivalTicks)
+        if received > 0 {
+            from.Family = family
+            from.Port = port
+        } else {
+            from.Family = (uint8)0
+            from.Port = (uint16)0
+        }
+        return received
+    }
+
+    Close()
+    {
+        QuaxelNetBackend.Close()
+    }
+}
