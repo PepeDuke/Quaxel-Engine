@@ -10,7 +10,8 @@ QuaxelSentPacketRecord
     double SentAtSeconds
 }
 
-// Tracks outgoing packet sequences, smoothed RTT and rolling packet loss from incoming acks.
+// Tracks outgoing packet sequences, smoothed RTT and packet loss over the
+// last 64 packets from incoming acks.
 QuaxelAckTracker
 {
     -QuaxelSentPacketRecord [] Sent
@@ -28,7 +29,11 @@ QuaxelAckTracker
         HasRtt = false
         RoundTripMs = 0.0
         PacketLossPercent = 0.0
-        OutlierRun = 0
+        OutlierSince = -1.0
+        OutlierLowest = 0.0
+        MinNow = -1.0
+        MinBefore = -1.0
+        MinWindowStart = 0.0
     }
 
     -EnsureSlots()
@@ -54,32 +59,38 @@ QuaxelAckTracker
         Sent[slot].SentAtSeconds = nowSeconds
     }
 
-    // Marks sequences confirmed by (ack, ackBits), updates EWMA RTT and expires old unacked packets.
+    // Marks sequences confirmed by (ack, ackBits), updates the round trip and
+    // expires old unacked packets. Only the packet acked directly is a round
+    // trip sample: one confirmed by a bit was acked late (its own ack was
+    // lost, or two came in one server cycle) and would read at least a tick long.
     int ProcessAck(uint32 ack, uint32 ackBits, double nowSeconds)
     {
         int newlyAcked = 0
         if Sent.Len == 0 { return 0 }
         if ack != (uint32)0 {
-            if MarkAcked(ack, nowSeconds) { newlyAcked++ }
+            if MarkAcked(ack, nowSeconds, true) { newlyAcked++ }
             for bit : 0; bit < 32; bit++ {
                 if (ackBits & ((uint32)1 << (uint32)bit)) != (uint32)0 {
                     uint32 target = ack - (uint32)(bit + 1)
-                    if target != (uint32)0 && MarkAcked(target, nowSeconds) { newlyAcked++ }
+                    if target != (uint32)0 && MarkAcked(target, nowSeconds, false) { newlyAcked++ }
                 }
             }
         }
 
         double lossCutoff = HasRtt ? Math.Max(0.25, (double)RoundTripMs * 0.0025) | 0.5
+        int occupied = 0
+        int lost = 0
         for i : 0; i < Sent.Len; i++ {
-            if Sent[i].Occupied && !Sent[i].Acked && !Sent[i].CountedLost {
-                if nowSeconds - Sent[i].SentAtSeconds > lossCutoff {
-                    Sent[i].CountedLost = true
-                    LostTotal++
-                }
+            if !Sent[i].Occupied { continue }
+            occupied++
+            if !Sent[i].Acked && !Sent[i].CountedLost && nowSeconds - Sent[i].SentAtSeconds > lossCutoff {
+                Sent[i].CountedLost = true
+                LostTotal++
             }
+            if Sent[i].CountedLost { lost++ }
         }
-        int total = AckedTotal + LostTotal
-        PacketLossPercent = total > 0 ? ((float)LostTotal * 100.0) / (float)total | 0.0
+        // Over the last 64 packets, so a burst of loss passes.
+        PacketLossPercent = occupied > 0 ? ((float)lost * 100.0) / (float)occupied | 0.0
         return newlyAcked
     }
 
@@ -90,44 +101,85 @@ QuaxelAckTracker
         return Sent[slot].Occupied && Sent[slot].Sequence == sequence && Sent[slot].Acked
     }
 
-    -bool MarkAcked(uint32 sequence, double nowSeconds)
+    // The lowest round trip of the last one to two seconds, or the smoothed
+    // one before there is any: what a tick jump is sized from, since right
+    // after a stall the smoothed value is still high.
+    float RecentMinRttMs()
+    {
+        double best = -1.0
+        if MinNow >= 0.0 { best = MinNow }
+        if MinBefore >= 0.0 && (best < 0.0 || MinBefore < best) { best = MinBefore }
+        return best >= 0.0 ? (float)best | RoundTripMs
+    }
+
+    -bool MarkAcked(uint32 sequence, double nowSeconds, bool sample)
     {
         int slot = (int)(sequence & (uint32)63)
         if !Sent[slot].Occupied || Sent[slot].Sequence != sequence || Sent[slot].Acked { return false }
         Sent[slot].Acked = true
         AckedTotal++
-        double rttMs = (nowSeconds - Sent[slot].SentAtSeconds) * 1000.0
-        if rttMs >= 0.0 {
-            if !HasRtt {
-                RoundTripMs = (float)rttMs
-                HasRtt = true
-            } else if IsRttOutlier(rttMs) {
-                // A stall (a level load, a hitch) acks everything in flight at
-                // once, each looking as old as the stall. Those don't count, so
-                // round trip time and everything sized from it (resends, loss,
-                // the client's tick lead) stay right. A lasting change still
-                // gets through once it has been seen OutlierRunLimit times running.
-                OutlierRun++
-            } else {
-                OutlierRun = 0
-                RoundTripMs = RoundTripMs * 0.875 + (float)rttMs * 0.125
-            }
+        // Counted lost, then acked after all: it wasn't lost, and its age is
+        // the stall's, not the route's.
+        if Sent[slot].CountedLost {
+            Sent[slot].CountedLost = false
+            LostTotal--
+            return true
         }
+        if !sample { return true }
+        double rttMs = (nowSeconds - Sent[slot].SentAtSeconds) * 1000.0
+        if rttMs < 0.0 { return true }
+        if !HasRtt {
+            RoundTripMs = (float)rttMs
+            HasRtt = true
+            NoteMin(rttMs, nowSeconds)
+            return true
+        }
+        if rttMs > (double)RoundTripMs * 2.0 + 200.0 {
+            // A stall (a level load, a hitch) makes acks look as old as the
+            // stall. Those don't count, so round trip time and everything
+            // sized from it (resends, loss, the client's tick lead) stay
+            // right. Only a change that lasts OutlierSeconds is believed,
+            // from the lowest of its samples.
+            if OutlierSince < 0.0 {
+                OutlierSince = nowSeconds
+                OutlierLowest = rttMs
+            }
+            if rttMs < OutlierLowest { OutlierLowest = rttMs }
+            if nowSeconds - OutlierSince < QuaxelAckTracker.OutlierSeconds { return true }
+            RoundTripMs = (float)OutlierLowest
+            OutlierSince = -1.0
+            MinNow = -1.0
+            MinBefore = -1.0
+            NoteMin(OutlierLowest, nowSeconds)
+            return true
+        }
+        OutlierSince = -1.0
+        RoundTripMs = RoundTripMs * 0.875 + (float)rttMs * 0.125
+        NoteMin(rttMs, nowSeconds)
         return true
     }
 
-    // Consecutive round trip samples skipped as outliers.
-    -int OutlierRun
-
-    -bool IsRttOutlier(double rttMs)
+    // The lowest sample in this window and the one before it, a second each.
+    -NoteMin(double rttMs, double nowSeconds)
     {
-        if OutlierRun >= QuaxelAckTracker.OutlierRunLimit { return false }
-        return rttMs > (double)RoundTripMs * 2.0 + 200.0
+        if nowSeconds - MinWindowStart >= 1.0 {
+            MinBefore = MinNow
+            MinNow = -1.0
+            MinWindowStart = nowSeconds
+        }
+        if MinNow < 0.0 || rttMs < MinNow { MinNow = rttMs }
     }
+
+    // When samples far above the round trip began, or -1; and the lowest of them.
+    -double OutlierSince = -1.0
+    -double OutlierLowest
+    -double MinNow = -1.0
+    -double MinBefore = -1.0
+    -double MinWindowStart
 }
 #{
-    // Samples far above the round trip time skipped in a row before they are believed.
-    #int OutlierRunLimit = 24
+    // Seconds samples far above the round trip time must last before they are believed.
+    #double OutlierSeconds = 1.0
 }
 
 // One reliable ordered message payload (break events, spawns, despawns, scheduled effects).
@@ -347,6 +399,7 @@ T{
             tracker.RecordSent(seq, now)
             tracker.ProcessAck(seq, (uint32)0, now + 1.5)
         }
+        now += 1.5
         T.IsTrue(Math.Abs(tracker.RoundTripMs - 100.0) < 1.0)
         // The route really got slower: 600 ms from now on is believed.
         for i : 0; i < 60; i++ {
@@ -356,6 +409,29 @@ T{
             now += 0.02
         }
         T.IsTrue(tracker.RoundTripMs > 500.0)
+    }
+
+    // Only the packet acked directly is timed; one counted lost and then
+    // acked isn't lost; the recent minimum follows the lowest samples.
+    AckTrackerTimesDirectAcksAndUndoesLateLoss()
+    {
+        QuaxelAckTracker tracker
+        tracker.Reset()
+        tracker.RecordSent((uint32)1, 0.0)
+        tracker.RecordSent((uint32)2, 0.0)
+        tracker.ProcessAck((uint32)2, (uint32)0, 0.03)
+        T.IsTrue(Math.Abs(tracker.RoundTripMs - 30.0) < 0.5)
+        // Packet 1 is counted lost at 0.3 s, then acked by a bit at 0.4 s.
+        tracker.RecordSent((uint32)3, 0.29)
+        tracker.ProcessAck((uint32)3, (uint32)0, 0.3)
+        T.IsTrue(tracker.PacketLossPercent > 0.0)
+        tracker.RecordSent((uint32)4, 0.37)
+        tracker.ProcessAck((uint32)4, (uint32)7, 0.4)
+        T.IsTrue(tracker.WasAcked((uint32)1))
+        T.AreEqual(tracker.PacketLossPercent, 0.0)
+        // Its 400 ms age wasn't a sample.
+        T.IsTrue(tracker.RoundTripMs < 35.0)
+        T.IsTrue(tracker.RecentMinRttMs() < 31.0)
     }
 
     AckTrackerMeasuresRttAndLoss()

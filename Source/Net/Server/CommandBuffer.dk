@@ -7,6 +7,8 @@ QuaxelCommandSlot
 {
     bool Occupied
     QuaxelPlayerCommand Command
+    // The sequence of the packet it came in (0 when not known).
+    uint32 PacketSequence
 }
 
 QuaxelServerCommandBuffer
@@ -35,7 +37,14 @@ QuaxelServerCommandBuffer
     }
 
     // Inserts a received command. Returns true if stored in the jitter buffer.
-    bool Push(QuaxelPlayerCommand command)
+    bool Push(QuaxelPlayerCommand command) { return PushFrom(command, (uint32)0) }
+
+    // As Push, from the packet with this sequence. For a tick it already
+    // holds, the command from the newer packet wins: after the client's tick
+    // jumps back it sends new commands for ticks the old, too-far-ahead ones
+    // already took, and those are her latest input. Redundant copies of the
+    // same command change nothing.
+    bool PushFrom(QuaxelPlayerCommand command, uint32 packetSequence)
     {
         if command.Tick <= LastProcessedTick {
             DroppedStaleCount++
@@ -47,12 +56,25 @@ QuaxelServerCommandBuffer
             return false
         }
         int slot = (int)(command.Tick & (uint32)31)
-        if Slots[slot].Occupied && Slots[slot].Command.Tick == command.Tick {
+        if Slots[slot].Occupied && Slots[slot].Command.Tick == command.Tick && packetSequence <= Slots[slot].PacketSequence {
             return false
         }
         Slots[slot].Occupied = true
         Slots[slot].Command = command
+        Slots[slot].PacketSequence = packetSequence
         return true
+    }
+
+    // After a packet whose newest command is for newestTick: commands for
+    // later ticks from older packets were sent before the client's tick
+    // jumped back, and would wait in the buffer (and count in its depth)
+    // until their ticks came. They go.
+    DropAfter(uint32 newestTick, uint32 packetSequence)
+    {
+        if packetSequence == (uint32)0 { return }
+        for i : 0; i < Slots.Len; i++ {
+            if Slots[i].Occupied && Slots[i].Command.Tick > newestTick && Slots[i].PacketSequence < packetSequence { Slots[i].Occupied = false }
+        }
     }
 
     // Number of buffered future commands currently waiting to run.
@@ -99,6 +121,37 @@ QuaxelServerCommandBuffer
     }
 }
 T{
+    // After the client's tick jumps back, its newer packet replaces what an
+    // older one put in for the same tick, and older commands past it go.
+    ANewerPacketWinsAndDropsCommandsPastIt()
+    {
+        QuaxelServerCommandBuffer buffer
+        buffer.Reset((uint32)0)
+        for t : 1; t <= 20; t++ {
+            QuaxelPlayerCommand old
+            old.Tick = (uint32)t
+            old.MoveX = (int16)100
+            T.IsTrue(buffer.PushFrom(old, (uint32)t))
+        }
+        T.AreEqual(buffer.Depth(), 20)
+        QuaxelPlayerCommand fresh
+        fresh.Tick = (uint32)5
+        fresh.MoveX = (int16)-100
+        T.IsTrue(buffer.PushFrom(fresh, (uint32)30))
+        // The same command again from an older packet doesn't replace it.
+        QuaxelPlayerCommand stale
+        stale.Tick = (uint32)5
+        stale.MoveX = (int16)100
+        T.IsFalse(buffer.PushFrom(stale, (uint32)29))
+        buffer.DropAfter((uint32)5, (uint32)30)
+        T.AreEqual(buffer.Depth(), 5)
+        bool guessed = false
+        for t : 1; t <= 4; t++ { buffer.Consume((uint32)t, guessed) }
+        QuaxelPlayerCommand got = buffer.Consume((uint32)5, guessed)
+        T.IsFalse(guessed)
+        T.IsTrue(got.MoveX < (int16)0)
+    }
+
     JitterBufferConsumesInOrderAndRepeatsWithoutEdges()
     {
         QuaxelServerCommandBuffer buffer

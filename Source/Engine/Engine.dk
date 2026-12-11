@@ -177,7 +177,7 @@ QuaxelEngine
         if !QuaxelPlatform.IsWindowOpen() {
             int winWidth = capture.Enabled ? 640 | game.WindowWidth()
             int winHeight = capture.Enabled ? 360 | game.WindowHeight()
-            bool visible = !capture.Enabled || !capture.HiddenWindow
+            bool visible = !capture.ForceHidden && (!capture.Enabled || !capture.HiddenWindow)
             if !QuaxelPlatform.OpenWindow(game.WindowTitle(), winWidth, winHeight, visible) {
                 Print("Failed to open the window")
                 return false

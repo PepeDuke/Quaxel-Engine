@@ -107,6 +107,15 @@ QuaxelServerHost
 
     // Returns recommended sleep duration in milliseconds until the next 60 Hz tick,
     // or 0 if another tick is already due or nearly due (< 1.5 ms remaining).
+    // Seconds to sleep before the next tick is due, less 0.3 ms to wake in
+    // time; 0 when it is that close. Unlike RecommendedSleepMs it doesn't
+    // round down to whole milliseconds, which spun the loop 1-2 ms a tick.
+    double RecommendedSleepSeconds()
+    {
+        double remaining = StepSeconds * (1.0 - (double)Stepper.Alpha()) - 0.0003
+        return remaining > 0.0 ? remaining | 0.0
+    }
+
     int RecommendedSleepMs()
     {
         double remaining = StepSeconds * (1.0 - (double)Stepper.Alpha())

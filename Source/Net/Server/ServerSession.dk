@@ -505,11 +505,15 @@ QuaxelNetServer
                 uint8 cmdCount = reader.ReadU8(openBuf)
                 if reader.Failed { return false }
                 Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                uint32 newestTick = (uint32)0
                 for i : 0; i < (int)cmdCount; i++ {
                     QuaxelPlayerCommand cmd = reader.ReadCommand(openBuf)
                     if reader.Failed { return false }
-                    Peers[slot].Commands.Push(cmd)
+                    Peers[slot].Commands.PushFrom(cmd, header.Sequence)
+                    if cmd.Tick > newestTick { newestTick = cmd.Tick }
                 }
+                // Only the newest packet speaks for the client's tick now.
+                if cmdCount > (uint8)0 && header.Sequence == Peers[slot].LastRemoteSequence { Peers[slot].Commands.DropAfter(newestTick, header.Sequence) }
                 return true
 
             case QuaxelPacketKind.ReliableFrame:
@@ -764,11 +768,15 @@ QuaxelNetServer
                 uint8 cmdCount = reader.ReadU8(openBuf)
                 if reader.Failed { return false }
                 Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                uint32 newestTick = (uint32)0
                 for i : 0; i < (int)cmdCount; i++ {
                     QuaxelPlayerCommand cmd = reader.ReadCommand(openBuf)
                     if reader.Failed { return false }
-                    Peers[slot].Commands.Push(cmd)
+                    Peers[slot].Commands.PushFrom(cmd, header.Sequence)
+                    if cmd.Tick > newestTick { newestTick = cmd.Tick }
                 }
+                // Only the newest packet speaks for the client's tick now.
+                if cmdCount > (uint8)0 && header.Sequence == Peers[slot].LastRemoteSequence { Peers[slot].Commands.DropAfter(newestTick, header.Sequence) }
                 return true
 
             case QuaxelPacketKind.ReliableFrame:

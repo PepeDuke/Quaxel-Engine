@@ -3,6 +3,9 @@ QuaxelCaptureConfig
 {
     bool Enabled
     bool HiddenWindow = true
+    // Opens the window hidden even in a live run, as for a script run
+    // unattended (a test against a server): it runs and renders as usual.
+    bool ForceHidden
     int Width = 1920
     int Height = 1080
     // 60 steps 1 fixed step per frame; 30 steps 2 fixed steps per frame.
