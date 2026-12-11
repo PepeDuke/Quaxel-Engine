@@ -46,6 +46,18 @@ QuaxelTerrainPlacingModule : QuaxelTerrainModule
     }
 }
 
+// A clock for tests that moves one millisecond each time it is read.
+QuaxelTerrainTestClock
+#{
+    long Reads
+
+    long Read()
+    {
+        Reads++
+        return Reads * 1000
+    }
+}
+
 QuaxelTerrainTestRouter : QuaxelTerrain
 {
     int Selected
@@ -535,6 +547,91 @@ T{
             calls++
         }
         T.IsTrue(terrain.IsReady(far))
+    }
+
+    // StreamFor works by the clock: a short slice stops soon after its time,
+    // and repeated slices build the same ground unit streaming would, with
+    // the stage times counted in Stats. The clock here is a fake one that
+    // moves a millisecond each time it is read, so the test does not depend
+    // on how fast the machine is.
+    StreamingForATimeStopsOnTimeAndBuildsTheSameGround()
+    {
+        QuaxelClock.Attach(QuaxelTerrainTestClock.Read, 1000000)
+        QuaxelTerrainConfig config
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        T.IsTrue(terrain.Configure(config) && terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        terrain.ResetStats()
+        vec3 far = vec3(160.0, 0.0, 160.0)
+        // The forced ground first, so the slice below times queued work only.
+        T.IsTrue(terrain.Stream(world, far, 1))
+        long before = QuaxelTerrainTestClock.Reads
+        T.IsTrue(terrain.StreamFor(world, far, 0.020))
+        long reads = QuaxelTerrainTestClock.Reads - before
+        T.IsFalse(terrain.IsReady(far))
+        // About 20 reads of a millisecond: it stops once the time is up, a
+        // few reads past it at most (a row's stage time, a commit).
+        T.IsTrue(reads >= 20)
+        T.IsTrue(reads <= 40)
+        int slices = 0
+        while !terrain.IsReady(far) && slices < 100000 {
+            T.IsTrue(terrain.StreamFor(world, far, 0.01))
+            slices++
+        }
+        T.IsTrue(terrain.IsReady(far))
+        T.IsTrue(terrain.Stats.Generated >= 25)
+        T.IsTrue(terrain.Stats.Field > 0.0)
+        T.IsTrue(terrain.Stats.Total() > 0.0)
+        // The same ground as unit streaming builds.
+        QuaxelWorld other()
+        QuaxelTerrain reference()
+        T.IsTrue(reference.Configure(config) && reference.Start(other, vec3(0.0, 0.0, 0.0)))
+        int calls = 0
+        while !reference.IsReady(far) && calls < 100000 {
+            T.IsTrue(reference.Stream(other, far, 4000))
+            calls++
+        }
+        for z : 9 * 128; z < 12 * 128; z += 7 {
+            for x : 9 * 128; x < 12 * 128; x += 7 {
+                T.AreEqual(terrain.ColumnHeight(x, z), reference.ColumnHeight(x, z))
+            }
+        }
+        T.AreEqual(terrain.HashChunk(world, 10, 10), reference.HashChunk(other, 10, 10))
+        QuaxelClock.Detach()
+    }
+
+    // A terrain that draws nothing (a server's) creates no render volumes and
+    // writes no voxels, yet holds the same ground: the same heights and chunk
+    // hashes, before and after the same carve.
+    WithoutVoxelsTheGroundAndItsHashesAreTheSame()
+    {
+        QuaxelTerrainConfig config
+        QuaxelWorld drawnWorld()
+        QuaxelTerrain drawn()
+        T.IsTrue(drawn.Configure(config) && drawn.Start(drawnWorld, vec3(0.0, 0.0, 0.0)))
+        QuaxelWorld bareWorld()
+        QuaxelTerrain bare()
+        bare.DrawVoxels = false
+        T.IsTrue(bare.Configure(config) && bare.Start(bareWorld, vec3(0.0, 0.0, 0.0)))
+        T.IsTrue(bareWorld.VolumeCount < drawnWorld.VolumeCount)
+        for settle : 0; settle < 200; settle++ {
+            T.IsTrue(drawn.Stream(drawnWorld, vec3(0.0, 0.0, 0.0), 1000000))
+            T.IsTrue(bare.Stream(bareWorld, vec3(0.0, 0.0, 0.0), 1000000))
+        }
+        T.AreEqual(bare.ChunkState(0, 0), QuaxelTerrainChunkState.Shown)
+        T.AreEqual(bare.ChunkState(-3, 0), QuaxelTerrainChunkState.Loaded)
+        for cz : -1; cz <= 1; cz++ {
+            for cx : -1; cx <= 1; cx++ { T.AreEqual(bare.HashChunk(bareWorld, cx, cz), drawn.HashChunk(drawnWorld, cx, cz)) }
+        }
+        int [] drawnY
+        int [] drawnColor
+        int [] bareY
+        int [] bareColor
+        T.IsTrue(drawn.CarveTerrainColumn(drawnWorld, 3, 5, 4, 8, drawnY, drawnColor))
+        T.IsTrue(bare.CarveTerrainColumn(bareWorld, 3, 5, 4, 8, bareY, bareColor))
+        T.AreEqual(bareY.Len, drawnY.Len)
+        T.AreEqual(bare.ColumnHeight(3, 5), drawn.ColumnHeight(3, 5))
+        T.AreEqual(bare.HashChunk(bareWorld, 0, 0), drawn.HashChunk(drawnWorld, 0, 0))
     }
 
     // A node given to the terrain hangs under the chunk it stands on: shown

@@ -5,6 +5,8 @@
 // Engine commands; anything else goes to QuaxelGameInstance.ShotCommand:
 //   wait 2s                                 durations: 2s, 1.5, 500ms, 30f (steps)
 //   wait until <condition> [max 10s]
+//   expect <condition>                      fails the run at once unless it holds now
+//   check <condition>                       the same, but the script goes on; the run fails at its end
 //   mouse to <target> [over 0.4s]           glides there, then keeps following it
 //   mouse free                              stops following
 //   click [left|right] [twice] [on <target> [over 0.3s]]
@@ -53,6 +55,9 @@ QuaxelShotDirector
     -int FollowTo
     // Steps run in all, for the summary at the end.
     -int TotalSteps
+    // check lines that did not hold; the run fails at its end if any did not.
+    int ChecksFailed
+    int ChecksPassed
     // The script's capture settings (output, resolution, fps, audio).
     QuaxelShotSettings Settings
     // One fingerprint line per step, when the run asks for a trace.
@@ -200,6 +205,8 @@ QuaxelShotDirector
         RightDown = false
         QuaxelPlatform.SetSyntheticMouse(false, 0, 0, false, false, 0)
         if Trace.IsOpen { Trace.Close() }
+        if ChecksPassed + ChecksFailed > 0 { Print("Shot checks: " + QuaxelUi.FormatInt(ChecksPassed) + " passed, " + QuaxelUi.FormatInt(ChecksFailed) + " failed") }
+        if ChecksFailed > 0 { Failed = true }
         if Failed { return }
         // Game time as seconds with one decimal; the text helpers only format whole numbers.
         int tenths = (int)((double)TotalSteps * Quaxel.FixedDeltaSeconds() * 10.0 + 0.5)
@@ -272,6 +279,7 @@ QuaxelShotDirector
             if args.Count() != 2 { return args.Fail("expected wait <duration> or wait until <condition>") }
             return NeedSteps(args, 1, "wait")
         }
+        if command == "expect" || command == "check" { return CheckPart(game, args, 1, args.Count(), QuaxelShotPart.Condition) }
         if command == "mouse" {
             if args.Is(1, "free") { return args.Count() == 2 || args.Fail("expected mouse free") }
             if !args.Is(1, "to") { return args.Fail("expected mouse to <target> or mouse free") }
@@ -340,6 +348,29 @@ QuaxelShotDirector
     {
         string command = QuaxelShot.Lower(args.Word(0))
         if command == "wait" { return RunWait(game, world, args) }
+        if command == "expect" {
+            QuaxelShotArgs sub
+            args.Slice(1, args.Count(), sub)
+            bool held = game.ShotCheck(world, sub)
+            if Length(sub.Error) > 0 { return args.Fail(sub.Error) }
+            if !held { return args.Fail("expected " + sub.Join(0, sub.Count())) }
+            Print("ok: " + sub.Join(0, sub.Count()))
+            return true
+        }
+        if command == "check" {
+            QuaxelShotArgs sub
+            args.Slice(1, args.Count(), sub)
+            bool held = game.ShotCheck(world, sub)
+            if Length(sub.Error) > 0 { return args.Fail(sub.Error) }
+            if held {
+                ChecksPassed++
+                Print("ok: " + sub.Join(0, sub.Count()))
+            } else {
+                ChecksFailed++
+                Print(QuaxelShot.Where(Script.Path, args.Line) + "CHECK FAILED: " + sub.Join(0, sub.Count()))
+            }
+            return true
+        }
         if command == "mouse" { return RunMouse(game, world, args) }
         if command == "click" { return RunClick(game, world, args) }
         if command == "hold" { return RunHold(game, world, args) }

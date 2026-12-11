@@ -1516,6 +1516,11 @@ QuaxelGameInstance
     // Runs once per frame before stepping, to pump incoming packets and handle clock resyncs.
     PumpNetwork(QuaxelWorld& world, bool needsResync) {}
 
+    // True once after PumpNetwork jumped the game's tick to the server's clock
+    // (QuaxelNetClient.ResyncTick): the engine then drops the steps it still
+    // owed, which the jump already accounts for.
+    bool TakeNetClockResync() { return false }
+
     // Client/offline hook called before NetStep to turn raw input into a PlayerCommand.
     // Never called when NetRole() == QuaxelNetRole.Server.
     BuildCommand(QuaxelWorld& world, QuaxelInputState& input, uint32 tick) {}

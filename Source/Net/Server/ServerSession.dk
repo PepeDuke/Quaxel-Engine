@@ -23,6 +23,11 @@ QuaxelServerPeer
     QuaxelNetMoveState AuthState
     double LastHeardSeconds
     QuaxelSessionCipher Cipher
+    // The X25519 key and salt the peer's ConnectRequest carried. A later
+    // ConnectRequest for the same client id must carry the same pair (a retry
+    // of the same session), or it would take over this peer's slot.
+    uint8 [32] ClientPublicKey
+    uint8 [8] ClientSalt
     uint64 ConnectTokenNonce
     // The character the peer's signed connect token names; 0 without one.
     uint64 CharacterId
@@ -51,6 +56,9 @@ QuaxelNetServer
     int RejectedInvalidTokenCount
     int RejectedUnencryptedCount
     int RejectedCryptoCount
+    // ConnectRequests refused because they named a connected client id from
+    // another session (a different key, salt or address).
+    int RejectedTakeoverCount
     -uint64 [128] SeenTokenNonces
     -int SeenTokenCursor
 
@@ -108,6 +116,7 @@ QuaxelNetServer
         RejectedInvalidTokenCount = 0
         RejectedUnencryptedCount = 0
         RejectedCryptoCount = 0
+        RejectedTakeoverCount = 0
     }
 
     int ConnectedCount() { return PeerCount }
@@ -424,10 +433,29 @@ QuaxelNetServer
             if !ValidateConnectSecurity(requestedId, reader, payload, clientPub, clientSalt, tokenNonce, hasCrypto) {
                 return false
             }
+            // A client id that is already connected may only be asked for again by
+            // the same session (a retry after a lost ConnectAccept): same address,
+            // same key and salt. Anything else would take over a player's slot,
+            // login included, so it is refused until that peer leaves or times out.
+            int existing = FindPeerSlot(requestedId)
+            if existing >= 0 && !IsSameClientSession(existing, from, true, clientPub, clientSalt) {
+                RejectedTakeoverCount++
+                return false
+            }
             int slot = EnsurePeerSlot(requestedId, from)
             if slot < 0 { return false }
-            if hasCrypto {
-                if !InitPeerCipher(slot, clientPub, clientSalt, tokenNonce) { return false }
+            // A retry keeps its cipher, which is keyed the same, so the replay
+            // window isn't reset.
+            bool keyed = existing >= 0 && Peers[slot].Cipher.Ready
+            if hasCrypto && !keyed {
+                if !InitPeerCipher(slot, clientPub, clientSalt, tokenNonce) {
+                    if existing < 0 {
+                        Peers[slot].Active = false
+                        Peers[slot].State = QuaxelNetConnectionState.Disconnected
+                        PeerCount--
+                    }
+                    return false
+                }
             }
             Peers[slot].CharacterId = ValidatedCharacterId
             Peers[slot].State = QuaxelNetConnectionState.Connected
@@ -778,6 +806,14 @@ QuaxelNetServer
     -bool AcceptClient(uint32 clientId, uint32 remoteSeq, uint8 [32]& clientPub, uint8 [8]& clientSalt, uint64 tokenNonce, bool hasCrypto, QuaxelLoopbackLink& link)
     {
         int slot = FindPeerSlot(clientId)
+        bool existing = slot >= 0
+        if existing {
+            QuaxelNetEndpoint anyEndpoint
+            if !IsSameClientSession(slot, anyEndpoint, false, clientPub, clientSalt) {
+                RejectedTakeoverCount++
+                return false
+            }
+        }
         if slot < 0 {
             int count = (int)Peers.Len
             for i : 0; i < count; i++ {
@@ -805,10 +841,13 @@ QuaxelNetServer
             Peers[slot].ConnectTokenNonce = (uint64)0
             PeerCount++
         }
-        if hasCrypto {
+        bool keyed = existing && Peers[slot].Cipher.Ready
+        if hasCrypto && !keyed {
             if !InitPeerCipher(slot, clientPub, clientSalt, tokenNonce) {
-                Peers[slot].Active = false
-                PeerCount--
+                if !existing {
+                    Peers[slot].Active = false
+                    PeerCount--
+                }
                 return false
             }
         }
@@ -949,9 +988,28 @@ QuaxelNetServer
             RejectedCryptoCount++
             return false
         }
+        for i : 0; i < 32; i++ { Peers[slot].ClientPublicKey[i] = clientPub[i] }
+        for i : 0; i < 8; i++ { Peers[slot].ClientSalt[i] = clientSalt[i] }
         if tokenNonce != (uint64)0 && Peers[slot].ConnectTokenNonce != tokenNonce {
             Peers[slot].ConnectTokenNonce = tokenNonce
             RecordTokenNonce(tokenNonce)
+        }
+        return true
+    }
+
+    // True when a ConnectRequest for an already connected client id comes from
+    // the session that holds it: the same address (when checkEndpoint) and, with
+    // security on, the same client key and salt. A retry sends both unchanged.
+    -bool IsSameClientSession(int slot, QuaxelNetEndpoint from, bool checkEndpoint, uint8 [32]& clientPub, uint8 [8]& clientSalt)
+    {
+        if checkEndpoint && !Peers[slot].RemoteEndpoint.Equals(from) { return false }
+        if !SecurityEnabled { return true }
+        if !Peers[slot].Cipher.Ready { return false }
+        uint8 [32] known
+        for i : 0; i < 32; i++ { known[i] = Peers[slot].ClientPublicKey[i] }
+        if !QuaxelNetSecurity.KeysEqual32(known, clientPub) { return false }
+        for i : 0; i < 8; i++ {
+            if Peers[slot].ClientSalt[i] != clientSalt[i] { return false }
         }
         return true
     }

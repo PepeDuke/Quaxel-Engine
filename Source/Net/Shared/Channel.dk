@@ -28,6 +28,7 @@ QuaxelAckTracker
         HasRtt = false
         RoundTripMs = 0.0
         PacketLossPercent = 0.0
+        OutlierRun = 0
     }
 
     -EnsureSlots()
@@ -100,12 +101,33 @@ QuaxelAckTracker
             if !HasRtt {
                 RoundTripMs = (float)rttMs
                 HasRtt = true
+            } else if IsRttOutlier(rttMs) {
+                // A stall (a level load, a hitch) acks everything in flight at
+                // once, each looking as old as the stall. Those don't count, so
+                // round trip time and everything sized from it (resends, loss,
+                // the client's tick lead) stay right. A lasting change still
+                // gets through once it has been seen OutlierRunLimit times running.
+                OutlierRun++
             } else {
+                OutlierRun = 0
                 RoundTripMs = RoundTripMs * 0.875 + (float)rttMs * 0.125
             }
         }
         return true
     }
+
+    // Consecutive round trip samples skipped as outliers.
+    -int OutlierRun
+
+    -bool IsRttOutlier(double rttMs)
+    {
+        if OutlierRun >= QuaxelAckTracker.OutlierRunLimit { return false }
+        return rttMs > (double)RoundTripMs * 2.0 + 200.0
+    }
+}
+#{
+    // Samples far above the round trip time skipped in a row before they are believed.
+    #int OutlierRunLimit = 24
 }
 
 // One reliable ordered message payload (break events, spawns, despawns, scheduled effects).
@@ -305,6 +327,37 @@ QuaxelReliableChannel
     }
 }
 T{
+    AckTrackerIgnoresAStallsAcksButFollowsALastingChange()
+    {
+        QuaxelAckTracker tracker
+        tracker.Reset()
+        double now = 0.0
+        uint32 seq = (uint32)0
+        // Steady 100 ms round trips.
+        for i : 0; i < 40; i++ {
+            seq++
+            tracker.RecordSent(seq, now)
+            tracker.ProcessAck(seq, (uint32)0, now + 0.1)
+            now += 0.02
+        }
+        T.IsTrue(Math.Abs(tracker.RoundTripMs - 100.0) < 1.0)
+        // A 1.5 s stall: ten packets acked late at once.
+        for i : 0; i < 10; i++ {
+            seq++
+            tracker.RecordSent(seq, now)
+            tracker.ProcessAck(seq, (uint32)0, now + 1.5)
+        }
+        T.IsTrue(Math.Abs(tracker.RoundTripMs - 100.0) < 1.0)
+        // The route really got slower: 600 ms from now on is believed.
+        for i : 0; i < 60; i++ {
+            seq++
+            tracker.RecordSent(seq, now)
+            tracker.ProcessAck(seq, (uint32)0, now + 0.6)
+            now += 0.02
+        }
+        T.IsTrue(tracker.RoundTripMs > 500.0)
+    }
+
     AckTrackerMeasuresRttAndLoss()
     {
         QuaxelAckTracker tracker

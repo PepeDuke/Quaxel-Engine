@@ -740,6 +740,42 @@ QuaxelNetClient
         }
     }
 
+    // The round trip in 60 Hz ticks, rounded up and capped at 20 (333 ms):
+    // how much sooner than the server runs a tick its command has to leave.
+    int RoundTripTicks()
+    {
+        if !Acks.HasRtt || Acks.RoundTripMs <= 0.0 { return 0 }
+        float exact = Acks.RoundTripMs * 0.06
+        int ticks = (int)exact
+        if (float)ticks < exact { ticks++ }
+        return ticks > 20 ? 20 | ticks
+    }
+
+    // How far ahead of the server's last processed tick a resync puts the
+    // local tick: the round trip plus 3 ticks for jitter and loss, so commands
+    // land with a few ticks to spare and time dilation only fine-tunes it.
+    int TargetLeadTicks() { return RoundTripTicks() + 3 }
+
+    // Whether the local tick has to jump, and where to. After a hitch, a level
+    // load or a teleport the local tick falls behind: its commands would reach
+    // the server after it ran their ticks, be dropped, and the server would
+    // move her on guesses (one correction per snapshot) until time dilation's
+    // 3% caught up, for seconds. Too far ahead, they pass the server's 32-tick
+    // buffer and are dropped too. Either way the tick jumps to TargetLeadTicks
+    // past the server; the caller should also drop the stepper's owed steps.
+    bool ResyncTick(uint32 currentTick, uint32& outTick)
+    {
+        uint32 anchor = LastServerAckedTick != (uint32)0 ? LastServerAckedTick | LocalTick
+        if anchor == (uint32)0 { return false }
+        uint32 rtt = (uint32)RoundTripTicks()
+        // A tick or two late is time dilation's to fix; more is a resync.
+        bool late = currentTick <= anchor || currentTick + (uint32)2 <= anchor + rtt
+        bool tooFar = currentTick > anchor + rtt + (uint32)28
+        if !late && !tooFar { return false }
+        outTick = anchor + (uint32)TargetLeadTicks()
+        return true
+    }
+
     // Aims for 1-2 commands buffered on the server by gently dilating client time +/-5% (section 7.2).
     -UpdateTimeDilation()
     {

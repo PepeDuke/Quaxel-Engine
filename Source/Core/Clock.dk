@@ -1,0 +1,41 @@
+// The platform's clock, for core code that budgets work in time, such as
+// terrain streaming under a loading screen (QuaxelTerrain.StreamFor).
+// quaxel_core cannot reach the platform, so the engine attaches a reader
+// (QuaxelPlatformClock.Attach). Until it does, Seconds() reads 0 and
+// IsAttached() is false.
+QuaxelClockReader
+{
+    func long() Read
+}
+
+QuaxelClock
+#{
+    -QuaxelClockReader Reader
+    -long Frequency
+    -bool Attached
+
+    Attach(func long() read, long frequency)
+    {
+        Reader.Read = read
+        Frequency = frequency
+        Attached = read != null && frequency > 0
+    }
+
+    Detach()
+    {
+        Attached = false
+        Reader.Read = null
+        Frequency = 0
+    }
+
+    bool IsAttached() { return Attached }
+
+    // Seconds since some fixed point in the past; only differences mean
+    // anything. 0 while no clock is attached.
+    double Seconds()
+    {
+        if !Attached { return 0.0 }
+        long ticks = Reader.Read()
+        return (double)ticks / (double)Frequency
+    }
+}

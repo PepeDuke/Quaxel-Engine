@@ -213,6 +213,7 @@ QuaxelEngine
             Print("The platform clock is unavailable")
             return false
         }
+        QuaxelPlatformClock.Attach()
         QuaxelFixedStepper stepper
         bool netClient = game.NetRole() == QuaxelNetRole.Client
         stepper.NetMode = netClient
@@ -284,6 +285,10 @@ QuaxelEngine
             int steps = stepper.Advance(now, MaxStepsPerFrame())
             game.PumpNetwork(world, stepper.NeedsResync)
             if stepper.NeedsResync { stepper.Resync(now) }
+            if netClient && game.TakeNetClockResync() {
+                stepper.Resync(now)
+                steps = 0
+            }
             for i : 0; i < steps; i++ {
                 input = sampled
                 shot.Step(game, world, input, width, height)

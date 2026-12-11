@@ -100,6 +100,26 @@ QuaxelTerrainCarve
     int Height
 }
 
+// Seconds the terrain spent on each stage of building chunks since the last
+// ResetStats, counted only while QuaxelClock is attached; and how many chunks
+// finished each stage. For timing lines, such as a trip's.
+QuaxelTerrainStats
+{
+    double Field
+    double Core
+    double Rows
+    double Ceiling
+    double Commit
+    double Footprints
+    double VolumeReset
+    double Voxels
+    double Placements
+    int Generated
+    int Loaded
+
+    double Total() { return Field + Core + Rows + Ceiling + Commit + Footprints + VolumeReset + Voxels + Placements }
+}
+
 // Generates and streams terrain, and answers walkability queries. A game derives
 // from this to route clearings to its modules, as HellfeatherTerrain does.
 //
@@ -108,6 +128,10 @@ QuaxelTerrainCarve
 QuaxelTerrain
 {
     -QuaxelTerrainConfig Config
+    // Goes up each time a layout is configured, so a game can keep what it
+    // worked out from one layout (where a clearing lies in the world, say)
+    // and know when that has gone stale.
+    int LayoutVersion
     QuaxelTerrainLayout Layout
     QuaxelTerrainPlacement [] Placements
     // Props that move on their own, as trees in the wind: a placement of
@@ -131,6 +155,14 @@ QuaxelTerrain
     // At most this many chunks finish a stage (generated, loaded, shown) in
     // one Stream, besides those ForceRadius makes; hiding and letting go are free.
     int ChunkStepsPerStream = 2
+    // What building chunks has cost so far (see QuaxelTerrainStats).
+    QuaxelTerrainStats Stats
+    // While StreamFor runs: the clock time, in seconds, at which generating
+    // and loading stop for this call. 0 while no limit is set.
+    -double Deadline
+    // Rows of work done, generating or loading, ever. StreamFor stops when a
+    // pass makes none: everything wanted is built.
+    -long WorkDone
     // The render slots: a node and its volume each, and the chunk slot each
     // draws, or -1.
     -int [] RenderNodes
@@ -139,6 +171,11 @@ QuaxelTerrain
     // The chunk slot being loaded in, a row of columns at a time, else -1.
     -int LoadSlot = -1
     -int LoadRow
+    // When false, nothing is drawn, as on a dedicated server: a chunk is
+    // loaded in without writing its voxels (no render slots exist), its
+    // placements still stand, and carving changes only its heights. Set
+    // before Start.
+    bool DrawVoxels = true
     // When false (dedicated servers), ApplyBreak removes carved and detached voxels
     // without spawning cosmetic rigid-body clumps or particles (Multiplayer.md section 10.3).
     bool SpawnDebris = true
@@ -266,6 +303,7 @@ QuaxelTerrain
     bool Configure(QuaxelTerrainConfig config)
     {
         Config = config
+        LayoutVersion++
         Carves.Clear()
         if !Layout.Build(config) { return false }
         WarpSeedX = config.Seed * (uint)0x1B873593 + (uint)11
@@ -730,7 +768,7 @@ QuaxelTerrain
         LoadRadius = Math.Max(ShowRadius, LoadRadius)
         GenerateRadius = Math.Max(LoadRadius, GenerateRadius)
         // The terrain's volumes are the first it creates.
-        for r : 0; r < WindowChunks(LoadRadius); r++ {
+        for r : 0; r < (DrawVoxels ? WindowChunks(LoadRadius) | 0); r++ {
             int node = world.CreateNode()
             int volume = world.CreateVolume(ChunkColumns, ChunkCells, ChunkColumns)
             if volume < 0 || !world.AttachVoxels(node, volume) { return false }
@@ -849,24 +887,67 @@ QuaxelTerrain
         return true
     }
 
+    // Streams as Stream does, for about seconds of clock time instead of a
+    // budget of columns: for loading screens and other waits, where the work
+    // should take as little wall time as it needs. It goes on until the time
+    // is up or nothing wanted is left to build, and passes the time by at most
+    // one row, or one chunk's commit. ChunkStepsPerStream does not limit it.
+    // Without a clock (QuaxelClock) it spends UnitsPerSecond columns a second.
+    bool StreamFor(QuaxelWorld& world, vec3 focus, double seconds)
+    {
+        if !QuaxelClock.IsAttached() {
+            return Stream(world, focus, Math.Max(1, (int)(seconds * (double)UnitsPerSecond)))
+        }
+        Deadline = QuaxelClock.Seconds() + Math.Max(seconds, 0.0)
+        bool ok = true
+        while ok {
+            long before = WorkDone
+            ok = Stream(world, focus, 2000000000)
+            if WorkDone == before || !InTime() { break }
+        }
+        Deadline = 0.0
+        return ok
+    }
+
+    // Whether this call may still work: no deadline, or before it.
+    -bool InTime() { return Deadline (0.0)== 0.0 || QuaxelClock.Seconds() < Deadline }
+
+    // The clock now, for the stage times in Stats.
+    -double Now() { return QuaxelClock.Seconds() }
+
+    // Zeroes Stats.
+    ResetStats()
+    {
+        QuaxelTerrainStats empty
+        Stats = empty
+    }
+
     // Generates as much as budget allows, counting a finished chunk in steps.
     -bool StepGenerate(QuaxelWorld& world, int& budget, int& steps)
     {
         if BuildPhase == 0 && !BeginNextChunk() { return true }
-        while budget > 0 && BuildPhase == 1 {
+        while budget > 0 && BuildPhase == 1 && InTime() {
+            double t = Now()
             FieldRow(BuildRow)
+            Stats.Field += Now() - t
             BuildRow++
+            WorkDone++
             budget -= Span
             if BuildRow == Span {
                 BuildRow = 0
                 BuildPhase = 2
+                t = Now()
                 EnsureFootprints(world)
                 NearPlacementsForChunk()
+                Stats.Footprints += Now() - t
             }
         }
-        while budget > 0 && BuildPhase == 2 {
+        while budget > 0 && BuildPhase == 2 && InTime() {
+            double t = Now()
             CoreRow(BuildRow)
+            Stats.Core += Now() - t
             BuildRow++
+            WorkDone++
             budget -= Core
             if BuildRow == Core {
                 BuildRow = 0
@@ -875,23 +956,34 @@ QuaxelTerrain
             }
         }
         // The slot stays invalid until CommitData, so no query sees it half written.
-        while budget > 0 && BuildPhase == 3 {
+        while budget > 0 && BuildPhase == 3 && InTime() {
+            double t = Now()
             StageRow(BuildRow)
+            Stats.Rows += Now() - t
             BuildRow++
+            WorkDone++
             budget -= ChunkColumns
             if BuildRow == ChunkColumns {
+                t = Now()
                 SweepCeiling()
+                Stats.Ceiling += Now() - t
                 BuildRow = 0
                 BuildPhase = 4
             }
         }
-        while budget > 0 && BuildPhase == 4 {
+        while budget > 0 && BuildPhase == 4 && InTime() {
+            double t = Now()
             DataRow(BuildRow)
+            Stats.Rows += Now() - t
             BuildRow++
+            WorkDone++
             budget -= ChunkColumns
             if BuildRow == ChunkColumns {
                 BuildPhase = 0
+                t = Now()
                 CommitData(world)
+                Stats.Commit += Now() - t
+                Stats.Generated++
                 steps++
             }
         }
@@ -904,17 +996,35 @@ QuaxelTerrain
         if LoadSlot < 0 {
             int slot = NearestInState(QuaxelTerrainChunkState.Generated, LoadRadius)
             if slot < 0 { return true }
-            if !BeginLoad(world, slot) { return false }
+            if !DrawVoxels {
+                WorkDone++
+                steps++
+                budget -= ChunkColumns
+                return LoadWithoutVoxels(world, slot)
+            }
+            double t = Now()
+            bool begun = BeginLoad(world, slot)
+            Stats.VolumeReset += Now() - t
+            if !begun { return false }
             if LoadSlot < 0 { return true }
+            WorkDone++
         }
-        while budget > 0 && LoadRow < ChunkColumns {
-            if !RewriteRow(world, LoadSlot, LoadRow, true) { return false }
+        while budget > 0 && LoadRow < ChunkColumns && InTime() {
+            double t = Now()
+            bool written = RewriteRow(world, LoadSlot, LoadRow, true)
+            Stats.Voxels += Now() - t
+            if !written { return false }
             LoadRow++
+            WorkDone++
             budget -= ChunkColumns * VoxelColumnCost
         }
         if LoadRow < ChunkColumns { return true }
         steps++
-        return CommitLoad(world)
+        Stats.Loaded++
+        double t = Now()
+        bool committed = CommitLoad(world)
+        Stats.Placements += Now() - t
+        return committed
     }
 
     // How much the next chunk to generate is needed: its squared distance,
@@ -970,6 +1080,16 @@ QuaxelTerrain
     {
         int slot = FindChunk(x, z)
         if slot >= 0 && Chunks[slot].State == QuaxelTerrainChunkState.Shown { return true }
+        // Forced ground is built whatever the time.
+        double deadline = Deadline
+        Deadline = 0.0
+        bool forced = ForceChunkNow(world, x, z, slot)
+        Deadline = deadline
+        return forced
+    }
+
+    -bool ForceChunkNow(QuaxelWorld& world, int x, int z, int slot)
+    {
         if slot < 0 {
             if BuildPhase != 0 && (BuildChunkX != x || BuildChunkZ != z) {
                 BuildPhase = 0
@@ -981,6 +1101,9 @@ QuaxelTerrain
             if !StepGenerate(world, budget, steps) { return false }
             slot = FindChunk(x, z)
             if slot < 0 { return true }
+        }
+        if Chunks[slot].State == QuaxelTerrainChunkState.Generated && !DrawVoxels {
+            if !LoadWithoutVoxels(world, slot) { return false }
         }
         if Chunks[slot].State == QuaxelTerrainChunkState.Generated {
             if LoadSlot >= 0 && LoadSlot != slot { ReleaseRender(world, LoadSlot) }
@@ -1008,7 +1131,7 @@ QuaxelTerrain
                 EvictData(world, (int)i)
                 continue
             }
-            if Chunks[i].Render >= 0 && !InWindow(x, z, LoadRadius + 1) {
+            if (Chunks[i].Render >= 0 || IsDrawn(Chunks[i].State)) && !InWindow(x, z, LoadRadius + 1) {
                 ReleaseRender(world, (int)i)
                 continue
             }
@@ -1018,14 +1141,14 @@ QuaxelTerrain
 
     -ShowChunk(QuaxelWorld& world, int slot)
     {
-        world.SetHidden(Chunks[slot].Node, false)
+        if Chunks[slot].Render >= 0 { world.SetHidden(Chunks[slot].Node, false) }
         world.SetHidden(Chunks[slot].Anchor, false)
         Chunks[slot].State = QuaxelTerrainChunkState.Shown
     }
 
     -HideChunk(QuaxelWorld& world, int slot)
     {
-        world.SetHidden(Chunks[slot].Node, true)
+        if Chunks[slot].Render >= 0 { world.SetHidden(Chunks[slot].Node, true) }
         world.SetHidden(Chunks[slot].Anchor, true)
         Chunks[slot].State = QuaxelTerrainChunkState.Loaded
     }
@@ -1084,6 +1207,20 @@ QuaxelTerrain
         // Loaded while the camera looks another way: drawn from there instead.
         if !PlayView && !ViewChunks(world, slot) { return false }
         return SpawnPlacements(world, slot)
+    }
+
+    // Loads a chunk in when nothing is drawn (DrawVoxels false): it has no
+    // voxels to write, so only its placements stand.
+    -bool LoadWithoutVoxels(QuaxelWorld& world, int slot)
+    {
+        Chunks[slot].State = QuaxelTerrainChunkState.Loaded
+        Chunks[slot].Viewed = false
+        Chunks[slot].ChangeRevision++
+        Stats.Loaded++
+        double t = Now()
+        bool spawned = SpawnPlacements(world, slot)
+        Stats.Placements += Now() - t
+        return spawned
     }
 
     // Takes a chunk's render slot back: its placements go and it holds data
@@ -1662,7 +1799,7 @@ QuaxelTerrain
     bool ViewFrom(QuaxelWorld& world, vec3 forward, vec3 focus)
     {
         float length = forward.Length()
-        if length <= 0.0 { return true }
+        if length <= 0.0 || !DrawVoxels { return true }
         vec3 f = forward * (1.0 / length)
         bool play = f (0.001)== vec3(-0.57735026, -0.57735026, -0.57735026)
         ViewFocus = focus
@@ -3000,6 +3137,8 @@ QuaxelTerrain
     #int Core = 129
     // Writing a column's voxels costs about this many field columns of budget.
     #int VoxelColumnCost = 3
+    // Columns of budget a second stands for when StreamFor has no clock.
+    #int UnitsPerSecond = 1000000
     // Extra chunks kept toward the camera; see WindowLow.
     #int CameraSideChunks = 1
     // How far from what a camera looks at the terrain is drawn for its view,

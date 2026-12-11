@@ -1,0 +1,18 @@
+// Gives core code the platform clock (QuaxelClock). The engine's run loop
+// attaches it; a program that runs worlds without that loop, such as a
+// dedicated server, calls Attach itself.
+QuaxelPlatformClock
+#{
+    long ReadTicks()
+    {
+        long now = 0
+        QuaxelPlatform.ReadClock(now)
+        return now
+    }
+
+    Attach()
+    {
+        long frequency = 0
+        if QuaxelPlatform.GetClockFrequency(frequency) { QuaxelClock.Attach(ReadTicks, frequency) }
+    }
+}

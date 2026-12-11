@@ -185,6 +185,68 @@ T{
         T.IsTrue(client.Stats.RoundTripMs >= 110.0 && client.Stats.RoundTripMs <= 210.0)
     }
 
+    ClientTickLeadRecoversAtOnceAfterAStall()
+    {
+        // 150 ms round trip; the client stalls for a second (a level load).
+        QuaxelLoopbackLink link
+        QuaxelNetSimConfig sim
+        sim.OneWayLatencyMs = 75.0
+        sim.JitterMs = 5.0
+        sim.Seed = (uint32)4242
+        link.Configure(sim)
+        QuaxelNetServer server
+        server.SnapshotIntervalTicks = 2
+        QuaxelNetClient client
+        QuaxelNetEndpoint endpoint = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        T.IsTrue(client.Connect((uint32)7, endpoint, link))
+        for step : 0; step < 30; step++ {
+            link.Advance(0.02)
+            server.PumpLoopback(link)
+            client.PumpLoopback(link)
+            if client.State == QuaxelNetConnectionState.Connected { break }
+        }
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+
+        uint32 clientTick = client.LocalTick
+        float owed = 0.0
+        int guessedBefore = 0
+        int guessedAfter = 0
+        for frame : 0; frame < 900; frame++ {
+            link.Advance(Quaxel.FixedDeltaSeconds())
+            server.PumpLoopback(link)
+            server.BeginTick()
+            QuaxelPlayerCommand authCmd
+            bool wasGuessed = false
+            if server.GetLastCommand((uint32)7, authCmd, wasGuessed) && wasGuessed {
+                if frame >= 120 && frame < 300 { guessedBefore++ }
+                if frame >= 360 { guessedAfter++ }
+            }
+            server.EndTick(link)
+
+            if frame >= 300 && frame < 360 { continue }
+            client.PumpLoopback(link)
+            uint32 jump = (uint32)0
+            if client.ResyncTick(clientTick, jump) {
+                clientTick = jump
+                owed = 0.0
+            }
+            owed += client.TimeDilation
+            while owed >= 1.0 {
+                owed -= 1.0
+                clientTick++
+                QuaxelPlayerCommand cmd = client.Commands.Build(clientTick, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+                client.SendCommand(cmd, link)
+            }
+        }
+        // The stall's acks don't inflate the round trip time.
+        T.IsTrue(client.Stats.RoundTripMs >= 110.0 && client.Stats.RoundTripMs <= 210.0)
+        T.AreEqual(guessedBefore, 0)
+        // Only the ticks whose commands were still on their way when she came
+        // back. Resyncing to 3 ticks past the server, as Hellfeather did,
+        // left the server guessing 205 ticks here (3.4 s of corrections).
+        T.IsTrue(guessedAfter <= 20)
+    }
+
     ReconciliationReplayDedupsEventsAndSmoothsVisualOffset()
     {
         QuaxelPredictionBuffer prediction
@@ -1088,5 +1150,64 @@ T{
         T.AreEqual(server.RejectedUnencryptedCount, 1)
 
         QuaxelNetSecurity.Wipe64(authSign)
+    }
+
+    ConnectRequestsForAConnectedClientIdCannotTakeOverItsSlot()
+    {
+        // No connect tokens required, as on a server without an auth key file.
+        QuaxelNetServer server
+        T.IsTrue(server.EnableSecurity())
+        QuaxelNetEndpoint victimEp = QuaxelNetEndpoint.LoopbackV4((uint16)40001)
+        QuaxelNetEndpoint attackerEp = QuaxelNetEndpoint.LoopbackV4((uint16)40002)
+        QuaxelNetEndpoint serverEp = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        QuaxelPacketOutbox cOut
+        QuaxelPacketOutbox sOut
+        QuaxelNetEndpoint to
+        uint8 [1200] pkt
+        int pktLen = 0
+
+        QuaxelNetClient victim
+        T.IsTrue(victim.EnableSecurity())
+        T.IsTrue(victim.ConnectUdp((uint32)77, serverEp, 0.0, cOut))
+        uint8 [1200] request
+        int requestLen = 0
+        T.IsTrue(cOut.Pop(to, request, requestLen))
+        T.IsTrue(server.OnDatagram(victimEp, request, requestLen, 0.01, sOut))
+        T.IsTrue(sOut.Pop(to, pkt, pktLen))
+        T.IsTrue(victim.OnDatagram(serverEp, pkt, pktLen, 0.02, cOut))
+        T.AreEqual(victim.State, QuaxelNetConnectionState.Connected)
+        uint32 victimNetId = server.PeerNetIdAt(0)
+
+        // The same session retrying (its ConnectAccept was lost) is still answered.
+        T.IsTrue(server.OnDatagram(victimEp, request, requestLen, 0.03, sOut))
+        while sOut.Pop(to, pkt, pktLen) { }
+        T.AreEqual(server.ConnectedCount(), 1)
+        T.AreEqual(server.RejectedTakeoverCount, 0)
+
+        // A new session naming the same client id, from another address.
+        QuaxelNetClient attacker
+        T.IsTrue(attacker.EnableSecurity())
+        T.IsTrue(attacker.ConnectUdp((uint32)77, serverEp, 0.0, cOut))
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+        T.IsFalse(server.OnDatagram(attackerEp, pkt, pktLen, 0.04, sOut))
+        T.AreEqual(server.RejectedTakeoverCount, 1)
+
+        // The same, sent with the victim's address forged.
+        T.IsFalse(server.OnDatagram(victimEp, pkt, pktLen, 0.05, sOut))
+        T.AreEqual(server.RejectedTakeoverCount, 2)
+
+        // The victim's own ConnectRequest, replayed from another address.
+        T.IsFalse(server.OnDatagram(attackerEp, request, requestLen, 0.06, sOut))
+        T.AreEqual(server.RejectedTakeoverCount, 3)
+        T.AreEqual(sOut.Count(), 0)
+
+        // The victim keeps its slot, address, NetId and keys.
+        T.AreEqual(server.ConnectedCount(), 1)
+        T.IsTrue(server.PeerEndpointAt(0).Equals(victimEp))
+        T.AreEqual(server.PeerNetIdAt(0), victimNetId)
+        QuaxelPlayerCommand cmd = victim.Commands.Build((uint32)1, vec3(1.0, 0.0, 0.0), 0.0, 0.0, (uint16)0)
+        T.IsTrue(victim.SendCommandUdp(cmd, 0.07, cOut))
+        T.IsTrue(cOut.Pop(to, pkt, pktLen))
+        T.IsTrue(server.OnDatagram(victimEp, pkt, pktLen, 0.08, sOut))
     }
 }
