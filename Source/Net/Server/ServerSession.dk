@@ -13,6 +13,8 @@ QuaxelServerPeer
     uint32 NextSequence = 1
     uint32 LastRemoteSequence
     uint32 RemoteAckBits
+    // When LastRemoteSequence arrived, for the ack delay.
+    double LastRemoteArrival
     QuaxelServerCommandBuffer Commands
     QuaxelAckTracker Acks
     QuaxelReliableChannel Reliable
@@ -312,7 +314,7 @@ QuaxelNetServer
                 if !Peers[i].ChunkTransfer.WriteNextDue(link.NowSeconds, resendInterval, writer, fragIdx) { break }
                 uint8 [1200] wireBuf
                 int wireLen = 0
-                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen) { break }
+                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { break }
                 Peers[i].Acks.RecordSent(header.Sequence, link.NowSeconds)
                 link.SendToClient(Peers[i].ClientId, wireBuf, wireLen)
                 Stats.PacketsSent++
@@ -344,12 +346,12 @@ QuaxelNetServer
                 header.Ack = Peers[i].LastRemoteSequence
                 header.AckBits = Peers[i].RemoteAckBits
                 writer.WriteHeader(header)
-                writer.WriteReliableFrame(msg, Peers[i].Reliable.ReceiveAckId(), Peers[i].Reliable.ReceiveAckBits())
+                writer.WriteReliableFrame(msg, Peers[i].Reliable.ReceiveAckId(), Peers[i].Reliable.ReceiveAckBits(), Peers[i].Reliable.DeliveredThrough())
                 if writer.Overflow { break }
 
                 uint8 [1200] wireBuf
                 int wireLen = 0
-                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen) { break }
+                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { break }
                 Peers[i].Acks.RecordSent(header.Sequence, link.NowSeconds)
                 link.SendToClient(Peers[i].ClientId, wireBuf, wireLen)
                 Stats.PacketsSent++
@@ -460,7 +462,7 @@ QuaxelNetServer
             Peers[slot].CharacterId = ValidatedCharacterId
             Peers[slot].State = QuaxelNetConnectionState.Connected
             Peers[slot].LastHeardSeconds = arrivalSeconds
-            RecordPeerSequence(slot, header.Sequence)
+            RecordPeerSequence(slot, header.Sequence, arrivalSeconds)
 
             QuaxelPacketWriter writer
             QuaxelPacketHeader resp
@@ -498,13 +500,14 @@ QuaxelNetServer
         Switch (header.Kind)
         {
             case QuaxelPacketKind.ClientCommands:
-                RecordPeerSequence(slot, header.Sequence)
-                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds)
+                RecordPeerSequence(slot, header.Sequence, arrivalSeconds)
+                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds - QuaxelAckDelay.Seconds(header))
                 uint32 relAckId = reader.ReadU32(openBuf)
                 uint32 relAckBits = reader.ReadU32(openBuf)
+                uint32 relThrough = reader.ReadU32(openBuf)
                 uint8 cmdCount = reader.ReadU8(openBuf)
                 if reader.Failed { return false }
-                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 uint32 newestTick = (uint32)0
                 for i : 0; i < (int)cmdCount; i++ {
                     QuaxelPlayerCommand cmd = reader.ReadCommand(openBuf)
@@ -517,19 +520,20 @@ QuaxelNetServer
                 return true
 
             case QuaxelPacketKind.ReliableFrame:
-                RecordPeerSequence(slot, header.Sequence)
-                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds)
+                RecordPeerSequence(slot, header.Sequence, arrivalSeconds)
+                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds - QuaxelAckDelay.Seconds(header))
                 uint32 relAckId = (uint32)0
                 uint32 relAckBits = (uint32)0
-                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits)
+                uint32 relThrough = (uint32)0
+                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits, relThrough)
                 if reader.Failed { return false }
-                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 Peers[slot].Reliable.OnReceive(msg)
                 return true
 
             case QuaxelPacketKind.ChunkSyncAck:
-                RecordPeerSequence(slot, header.Sequence)
-                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds)
+                RecordPeerSequence(slot, header.Sequence, arrivalSeconds)
+                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds - QuaxelAckDelay.Seconds(header))
                 uint32 tid = reader.ReadU32(openBuf)
                 uint16 fIdx = reader.ReadU16(openBuf)
                 if reader.Failed { return false }
@@ -573,6 +577,7 @@ QuaxelNetServer
                 writer.WriteU8((uint8)depth)
                 writer.WriteU32(Peers[i].Reliable.ReceiveAckId())
                 writer.WriteU32(Peers[i].Reliable.ReceiveAckBits())
+                writer.WriteU32(Peers[i].Reliable.DeliveredThrough())
                 writer.WriteMoveState(Peers[i].AuthState)
                 // Append other connected peers' authoritative poses for remote interpolation.
                 int remoteCount = 0
@@ -592,7 +597,7 @@ QuaxelNetServer
                 if !writer.Overflow {
                     uint8 [1200] wireBuf
                     int wireLen = 0
-                    if SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen) {
+                    if SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen, nowSeconds) {
                         Peers[i].Acks.RecordSent(header.Sequence, nowSeconds)
                         outbox.Push(Peers[i].RemoteEndpoint, wireBuf, wireLen)
                         Stats.PacketsSent++
@@ -625,12 +630,12 @@ QuaxelNetServer
                 header.Ack = Peers[i].LastRemoteSequence
                 header.AckBits = Peers[i].RemoteAckBits
                 writer.WriteHeader(header)
-                writer.WriteReliableFrame(msg, Peers[i].Reliable.ReceiveAckId(), Peers[i].Reliable.ReceiveAckBits())
+                writer.WriteReliableFrame(msg, Peers[i].Reliable.ReceiveAckId(), Peers[i].Reliable.ReceiveAckBits(), Peers[i].Reliable.DeliveredThrough())
                 if writer.Overflow { break }
 
                 uint8 [1200] wireBuf
                 int wireLen = 0
-                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen) { break }
+                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen, nowSeconds) { break }
                 Peers[i].Acks.RecordSent(header.Sequence, nowSeconds)
                 outbox.Push(Peers[i].RemoteEndpoint, wireBuf, wireLen)
                 Stats.PacketsSent++
@@ -666,7 +671,7 @@ QuaxelNetServer
                 if !Peers[i].ChunkTransfer.WriteNextDue(nowSeconds, resendInterval, writer, fragIdx) { break }
                 uint8 [1200] wireBuf
                 int wireLen = 0
-                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen) { break }
+                if !SealPeerOutgoing(i, writer, header.Sequence, wireBuf, wireLen, nowSeconds) { break }
                 Peers[i].Acks.RecordSent(header.Sequence, nowSeconds)
                 outbox.Push(Peers[i].RemoteEndpoint, wireBuf, wireLen)
                 Stats.PacketsSent++
@@ -708,6 +713,8 @@ QuaxelNetServer
         Peers[slot].Reliable.Reset()
         Peers[slot].ChunkTransfer.Reset()
         Peers[slot].Snapshots.Reset()
+        Peers[slot].Cipher.Reset()
+        ClearPeerState(slot)
         PeerCount++
         return slot
     }
@@ -761,13 +768,14 @@ QuaxelNetServer
         Switch (header.Kind)
         {
             case QuaxelPacketKind.ClientCommands:
-                RecordPeerSequence(slot, header.Sequence)
-                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds)
+                RecordPeerSequence(slot, header.Sequence, link.NowSeconds)
+                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds - QuaxelAckDelay.Seconds(header))
                 uint32 relAckId = reader.ReadU32(openBuf)
                 uint32 relAckBits = reader.ReadU32(openBuf)
+                uint32 relThrough = reader.ReadU32(openBuf)
                 uint8 cmdCount = reader.ReadU8(openBuf)
                 if reader.Failed { return false }
-                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 uint32 newestTick = (uint32)0
                 for i : 0; i < (int)cmdCount; i++ {
                     QuaxelPlayerCommand cmd = reader.ReadCommand(openBuf)
@@ -780,19 +788,20 @@ QuaxelNetServer
                 return true
 
             case QuaxelPacketKind.ReliableFrame:
-                RecordPeerSequence(slot, header.Sequence)
-                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds)
+                RecordPeerSequence(slot, header.Sequence, link.NowSeconds)
+                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds - QuaxelAckDelay.Seconds(header))
                 uint32 relAckId = (uint32)0
                 uint32 relAckBits = (uint32)0
-                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits)
+                uint32 relThrough = (uint32)0
+                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits, relThrough)
                 if reader.Failed { return false }
-                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Peers[slot].Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 Peers[slot].Reliable.OnReceive(msg)
                 return true
 
             case QuaxelPacketKind.ChunkSyncAck:
-                RecordPeerSequence(slot, header.Sequence)
-                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds)
+                RecordPeerSequence(slot, header.Sequence, link.NowSeconds)
+                Peers[slot].Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds - QuaxelAckDelay.Seconds(header))
                 uint32 tid = reader.ReadU32(openBuf)
                 uint16 fIdx = reader.ReadU16(openBuf)
                 if reader.Failed { return false }
@@ -839,6 +848,7 @@ QuaxelNetServer
             Peers[slot].EntityNetId = AllocateNetId()
             Peers[slot].NextSequence = (uint32)1
             Peers[slot].LastRemoteSequence = (uint32)0
+            Peers[slot].LastRemoteArrival = 0.0
             Peers[slot].RemoteAckBits = (uint32)0
             Peers[slot].Commands.Reset(ServerTick)
             Peers[slot].Acks.Reset()
@@ -846,7 +856,7 @@ QuaxelNetServer
             Peers[slot].ChunkTransfer.Reset()
             Peers[slot].Snapshots.Reset()
             Peers[slot].Cipher.Reset()
-            Peers[slot].ConnectTokenNonce = (uint64)0
+            ClearPeerState(slot)
             PeerCount++
         }
         bool keyed = existing && Peers[slot].Cipher.Ready
@@ -861,7 +871,7 @@ QuaxelNetServer
         }
         Peers[slot].CharacterId = ValidatedCharacterId
         Peers[slot].State = QuaxelNetConnectionState.Connected
-        RecordPeerSequence(slot, remoteSeq)
+        RecordPeerSequence(slot, remoteSeq, link.NowSeconds)
 
         QuaxelPacketWriter writer
         QuaxelPacketHeader header
@@ -899,6 +909,7 @@ QuaxelNetServer
         writer.WriteU8((uint8)depth)
         writer.WriteU32(Peers[slot].Reliable.ReceiveAckId())
         writer.WriteU32(Peers[slot].Reliable.ReceiveAckBits())
+        writer.WriteU32(Peers[slot].Reliable.DeliveredThrough())
         writer.WriteMoveState(Peers[slot].AuthState)
         int count = (int)Peers.Len
         int remoteCount = 0
@@ -919,7 +930,7 @@ QuaxelNetServer
 
         uint8 [1200] wireBuf
         int wireLen = 0
-        if !SealPeerOutgoing(slot, writer, header.Sequence, wireBuf, wireLen) { return }
+        if !SealPeerOutgoing(slot, writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { return }
         Peers[slot].Acks.RecordSent(header.Sequence, link.NowSeconds)
         link.SendToClient(Peers[slot].ClientId, wireBuf, wireLen)
         Stats.PacketsSent++
@@ -1032,10 +1043,11 @@ QuaxelNetServer
         }
     }
 
-    -bool SealPeerOutgoing(int slot, QuaxelPacketWriter& writer, uint32 seq, uint8 [1200]& outBuf, int& outLen)
+    -bool SealPeerOutgoing(int slot, QuaxelPacketWriter& writer, uint32 seq, uint8 [1200]& outBuf, int& outLen, double sendSeconds)
     {
         outLen = writer.Length
         for i : 0; i < outLen; i++ { outBuf[i] = writer.Data[i] }
+        QuaxelAckDelay.Stamp(outBuf, outLen, Peers[slot].LastRemoteSequence, Peers[slot].LastRemoteArrival, sendSeconds)
         if !SecurityEnabled { return true }
         if !Peers[slot].Cipher.Ready { return false }
         return Peers[slot].Cipher.SealPacket(outBuf, outLen, seq)
@@ -1073,6 +1085,32 @@ QuaxelNetServer
         SeenTokenCursor = (SeenTokenCursor + 1) & 127
     }
 
+    // What a reused slot must not keep from the player before: where they
+    // stood (other players would see the new one there, a ghost, until their
+    // first move), their last command, their character and connect token.
+    -ClearPeerState(int slot)
+    {
+        QuaxelNetMoveState still
+        QuaxelPlayerCommand none
+        Peers[slot].AuthState = still
+        Peers[slot].LastTickCommand = none
+        Peers[slot].LastTickWasGuessed = false
+        Peers[slot].LastRemoteArrival = 0.0
+        Peers[slot].CharacterId = (uint64)0
+        Peers[slot].ConnectTokenNonce = (uint64)0
+    }
+
+    // Ends a connected peer's session at once, as a timeout would: the game
+    // sees it gone on its next tick. For a player whose account logged in
+    // again elsewhere.
+    DropPeerAt(int slot)
+    {
+        if slot < 0 || slot >= (int)Peers.Len || !Peers[slot].Active { return }
+        Peers[slot].Active = false
+        Peers[slot].State = QuaxelNetConnectionState.Disconnected
+        PeerCount--
+    }
+
     -QuaxelServerPeer MakePeer()
     {
         QuaxelServerPeer peer
@@ -1086,11 +1124,12 @@ QuaxelNetServer
         return seq
     }
 
-    -RecordPeerSequence(int slot, uint32 seq)
+    -RecordPeerSequence(int slot, uint32 seq, double arrivalSeconds)
     {
         if seq == (uint32)0 { return }
         uint32 last = Peers[slot].LastRemoteSequence
         if seq > last {
+            Peers[slot].LastRemoteArrival = arrivalSeconds
             uint32 diff = seq - last
             if diff >= (uint32)32 {
                 Peers[slot].RemoteAckBits = (uint32)0

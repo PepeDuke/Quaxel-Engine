@@ -241,6 +241,12 @@ QuaxelReliableChannel
 
     uint32 ReceiveAckBits() { return RecvAckBits }
 
+    // Every message up to this id is delivered (protocol 2). The sender
+    // retires all of them, so a message whose ack was lost while 32 newer
+    // ones arrived (past what ack bits reach) still retires, instead of
+    // being resent forever and holding one of its 64 slots.
+    uint32 DeliveredThrough() { return NextDeliverId - (uint32)1 }
+
     // Queues a message for reliable ordered delivery. Returns its assigned MessageId, or 0 if full.
     uint32 Enqueue(QuaxelPacketKind kind, uint8 [256]& data, int length)
     {
@@ -285,10 +291,20 @@ QuaxelReliableChannel
         return true
     }
 
-    // Retires outgoing messages acknowledged by the peer's (ackId, ackBits).
-    ProcessRemoteAck(uint32 ackId, uint32 ackBits)
+    // Retires outgoing messages acknowledged by the peer's (ackId, ackBits),
+    // and every one up to through.
+    ProcessRemoteAck(uint32 ackId, uint32 ackBits, uint32 through)
     {
-        if ackId == (uint32)0 { return }
+        if through > (uint32)0 && through < NextSendId {
+            for i : (int)Outgoing.Len - 1; i >= 0; i-- {
+                if Outgoing[i].MessageId <= through { Outgoing -= [i] }
+            }
+            PendingSendCount = (int)Outgoing.Len
+        }
+        if ackId == (uint32)0 || ackId >= NextSendId {
+            CompactSendBytes()
+            return
+        }
         RetireSend(ackId)
         for bit : 0; bit < 32; bit++ {
             if (ackBits & ((uint32)1 << (uint32)bit)) != (uint32)0 {
@@ -296,18 +312,39 @@ QuaxelReliableChannel
                 if target != (uint32)0 { RetireSend(target) }
             }
         }
+        CompactSendBytes()
+    }
+
+    // Outgoing bytes are appended per message and only freed when nothing is
+    // pending; under steady traffic that is never, so past 16 KB they are
+    // packed down to the pending messages' own.
+    -CompactSendBytes()
+    {
         if Outgoing.Len == 0 {
             while OutBytes.Len > 0 { OutBytes-- }
+            return
         }
+        if OutBytes.Len < (long)16384 { return }
+        uint8 [] packed
+        for i : 0; i < (int)Outgoing.Len; i++ {
+            int off = Outgoing[i].Offset
+            Outgoing[i].Offset = (int)packed.Len
+            for b : 0; b < Outgoing[i].Length; b++ { packed += OutBytes[off + b] }
+        }
+        while OutBytes.Len > 0 { OutBytes-- }
+        for b : packed { OutBytes += b }
     }
 
     // Records an incoming reliable message (ignoring duplicates and already-delivered ids).
     bool OnReceive(QuaxelReliableMessage msg)
     {
         if msg.MessageId == (uint32)0 || msg.Length < 0 || msg.Length > 256 { return false }
-        RecordReceiveAck(msg.MessageId)
+        // Delivered already: DeliveredThrough acks it.
         if msg.MessageId < NextDeliverId { return false }
+        // Past the window it isn't kept, so it isn't acked either: acked, the
+        // sender would retire it, and delivery would wait for it forever.
         if msg.MessageId - NextDeliverId >= (uint32)64 { return false }
+        RecordReceiveAck(msg.MessageId)
 
         int count = (int)Incoming.Len
         for i : 0; i < count; i++ {
@@ -344,6 +381,15 @@ QuaxelReliableChannel
         NextDeliverId++
         if Incoming.Len == 0 {
             while InBytes.Len > 0 { InBytes-- }
+        } else if InBytes.Len >= (long)16384 {
+            uint8 [] packed
+            for i : 0; i < (int)Incoming.Len; i++ {
+                int at = Incoming[i].Offset
+                Incoming[i].Offset = (int)packed.Len
+                for b : 0; b < Incoming[i].Length; b++ { packed += InBytes[at + b] }
+            }
+            while InBytes.Len > 0 { InBytes-- }
+            for b : packed { InBytes += b }
         }
         return true
     }
@@ -379,6 +425,69 @@ QuaxelReliableChannel
     }
 }
 T{
+    // A message whose ack was lost while more than 32 newer ones arrived can't
+    // be acked by bits any more; the delivered mark retires it.
+    ReliableChannelRetiresWhatTheDeliveredMarkCovers()
+    {
+        QuaxelReliableChannel sender
+        QuaxelReliableChannel receiver
+        sender.Reset()
+        receiver.Reset()
+        uint8 [256] data
+        for i : 0; i < 40; i++ { T.IsTrue(sender.Enqueue(QuaxelPacketKind.ChatMessage, data, 4) != (uint32)0) }
+        QuaxelReliableMessage msg
+        for i : 0; i < 40; i++ {
+            T.IsTrue(sender.NextDueToSend(0.0, 1.0, msg))
+            receiver.OnReceive(msg)
+        }
+        QuaxelReliableMessage got
+        while receiver.PopOrdered(got) { }
+        T.AreEqual((int)receiver.DeliveredThrough(), 40)
+        // Only the bits' view: message 1 is 39 behind the newest, out of reach.
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits(), (uint32)0)
+        T.AreEqual(sender.PendingSendCount, 7)
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits(), receiver.DeliveredThrough())
+        T.AreEqual(sender.PendingSendCount, 0)
+    }
+
+    // A message past the receive window is neither kept nor acked, so the
+    // sender keeps resending it until the window reaches it.
+    ReliableChannelDoesNotAckWhatItCannotKeep()
+    {
+        QuaxelReliableChannel receiver
+        receiver.Reset()
+        QuaxelReliableMessage far
+        far.MessageId = (uint32)70
+        far.Kind = QuaxelPacketKind.ChatMessage
+        far.Length = 1
+        T.IsFalse(receiver.OnReceive(far))
+        T.AreEqual((int)receiver.ReceiveAckId(), 0)
+    }
+
+    // The header's ack delay is the time the acked packet waited for this one.
+    AckDelayIsStampedFromTheAckedPacketsArrival()
+    {
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.ServerSnapshot
+        header.Sequence = (uint32)9
+        header.Ack = (uint32)41
+        writer.WriteHeader(header)
+        uint8 [1200] buf
+        for i : 0; i < writer.Length; i++ { buf[i] = writer.Data[i] }
+        QuaxelAckDelay.Stamp(buf, writer.Length, (uint32)41, 10.0, 10.0125)
+        QuaxelPacketReader reader
+        reader.Begin(writer.Length)
+        QuaxelPacketHeader back = reader.ReadHeader(buf)
+        T.AreEqual((int)back.AckDelay, 125)
+        // A packet acking an older one isn't stamped.
+        uint8 [1200] other
+        for i : 0; i < writer.Length; i++ { other[i] = writer.Data[i] }
+        QuaxelAckDelay.Stamp(other, writer.Length, (uint32)42, 10.0, 10.0125)
+        T.AreEqual((int)other[16], 0)
+    }
+
     AckTrackerIgnoresAStallsAcksButFollowsALastingChange()
     {
         QuaxelAckTracker tracker
@@ -474,7 +583,7 @@ T{
         T.IsFalse(receiver.PopOrdered(delivered))
 
         // Ack message 2 back to sender so only message 1 resends after timeout.
-        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits())
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits(), receiver.DeliveredThrough())
         T.AreEqual(sender.PendingSendCount, 1)
 
         QuaxelReliableMessage resend

@@ -1,0 +1,319 @@
+// Account requests answered without stopping the server's tick
+// (Multiplayer.md section 23). An Argon2id hash takes tens of milliseconds
+// and 19 MiB: run inside the tick, every login stalled every player. Ask
+// does every check that needs no hash at once, and hands the hash itself to
+// QuaxelPasswordWorker's thread; Answered gives each request's result when
+// its hash is done, in the order they finish. The checks are the same as
+// Register and Login (which still hash in place, for tools and tests); the
+// ones that could change while the hash ran (a name taken, a lock, the
+// day's registrations) are made again when it's done.
+//
+// Without the worker thread (it was never started, or there are no threads)
+// Answered hashes the waiting requests itself, one per call.
+
+// A request waiting for its hash. Its password is gone already: only the
+// peppered MAC went to the worker.
+QuaxelAccountPending
+{
+    int Ticket
+    // 1 register, 2 log in, 3 a login refused already, hashed so it takes as long.
+    int Kind
+    uint8 [16] Key
+    long Now
+    uint64 AccountId
+    QuaxelAccountField UserName
+    QuaxelAccountField Email
+    uint8 [16] Salt
+    int MemoryKiB
+    int Passes
+}
+
+// A request's answer, as Answer gives it.
+QuaxelAccountDone
+{
+    int Ticket
+    QuaxelAccountResultCode Code
+    uint64 Id
+    QuaxelAccountField UserName
+}
+
+QuaxelAccountService
+{
+    -QuaxelAccountPending [] Pending
+    -QuaxelAccountDone [] Done
+    -int NextTicket = 1
+
+    // Requests waiting for their hash.
+    int PendingCount() { return (int)Pending.Len }
+
+    // Takes one Account message from a peer, as Answer does, and gives the
+    // ticket its answer will carry. The data is wiped.
+    int Ask(uint8 [256]& data, int length, QuaxelNetEndpoint from, bool encrypted, bool alreadyIn, long now)
+    {
+        int ticket = NextTicket
+        NextTicket++
+        QuaxelAccountResultCode code = AskChecked(ticket, data, length, from, encrypted, alreadyIn, now)
+        for i : 0; i < 256; i++ { data[i] = (uint8)0 }
+        if code != QuaxelAccountResultCode.Ok {
+            Refused++
+            QuaxelAccountDone done
+            done.Ticket = ticket
+            done.Code = code
+            Done += done
+        }
+        return ticket
+    }
+
+    // The next answered request, if there is one.
+    bool Answered(int& ticket, QuaxelAccountResultCode& code, uint64& outId, QuaxelAccountField& outUserName)
+    {
+        QuaxelPasswordJob job
+        if QuaxelPasswordWorker.IsRunning() {
+            while QuaxelPasswordWorker.Take(job) { Finish(job) }
+        } else if Pending.Len > 0 && Done.Len == 0 {
+            job.Ticket = Pending[0].Ticket
+            QuaxelPasswordWorker.TakeBack(job)
+            Finish(job)
+        }
+        if Done.Len == 0 { return false }
+        ticket = Done[0].Ticket
+        code = Done[0].Code
+        outId = Done[0].Id
+        outUserName = Done[0].UserName
+        Done -= [0]
+        return true
+    }
+
+    // Ok when a hash was handed over; otherwise the answer, at once.
+    -QuaxelAccountResultCode AskChecked(int ticket, uint8 [256]& data, int length, QuaxelNetEndpoint from, bool encrypted, bool alreadyIn, long now)
+    {
+        if length < 1 || length > 256 { return QuaxelAccountResultCode.Malformed }
+        if alreadyIn { return QuaxelAccountResultCode.AlreadyPlaying }
+        if !encrypted { return QuaxelAccountResultCode.NotEncrypted }
+        if !HasPepper { return QuaxelAccountResultCode.ServerError }
+        QuaxelAccountPending pending
+        pending.Ticket = ticket
+        pending.Now = now
+        AddressKey(from, pending.Key)
+        QuaxelAccountField password
+        if data[0] == QuaxelAccountCodec.Register {
+            QuaxelAccountField confirm
+            bool terms = false
+            if !QuaxelAccountCodec.DecodeRegister(data, length, pending.Email, pending.UserName, password, confirm, terms) {
+                password.Wipe()
+                confirm.Wipe()
+                return QuaxelAccountResultCode.Malformed
+            }
+            QuaxelAccountResultCode check = QuaxelAccountRules.CheckRegistration(pending.Email, pending.UserName, password, confirm, terms)
+            confirm.Wipe()
+            if check == QuaxelAccountResultCode.Ok { check = RegisterAllowed(pending.Key, now, pending.UserName, pending.Email) }
+            if check != QuaxelAccountResultCode.Ok {
+                password.Wipe()
+                return check
+            }
+            pending.Kind = 1
+            pending.MemoryKiB = MemoryKiB
+            pending.Passes = Passes
+            if !Crypto.Random((byte*)&pending.Salt[0], 16) {
+                password.Wipe()
+                return QuaxelAccountResultCode.ServerError
+            }
+        } else if data[0] == QuaxelAccountCodec.Login {
+            QuaxelAccountField loginName
+            if !QuaxelAccountCodec.DecodeLogin(data, length, loginName, password) {
+                password.Wipe()
+                return QuaxelAccountResultCode.Malformed
+            }
+            if FailuresSince(pending.Key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressFailures || HashedSince(pending.Key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressLogins {
+                password.Wipe()
+                return QuaxelAccountResultCode.TooManyAttempts
+            }
+            if !QuaxelAccountRules.ValidPassword(password) {
+                NoteFailure(pending.Key, now)
+                return QuaxelAccountResultCode.WrongLogin
+            }
+            NoteHashed(pending.Key, now)
+            int i = -1
+            if QuaxelAccountRules.ValidEmail(loginName) { i = FindByEmail(loginName) }
+            else if QuaxelAccountRules.ValidUserName(loginName) { i = FindByUserName(loginName) }
+            if i >= 0 && Accounts[i].LockedUntil > now {
+                password.Wipe()
+                return QuaxelAccountResultCode.Locked
+            }
+            // An unknown name still costs a hash, so a login can't tell
+            // whether an account exists by how long its answer takes.
+            pending.Kind = i >= 0 ? 2 | 3
+            pending.MemoryKiB = i >= 0 ? Accounts[i].MemoryKiB | MemoryKiB
+            pending.Passes = i >= 0 ? Accounts[i].Passes | Passes
+            if i >= 0 {
+                pending.AccountId = Accounts[i].Id
+                pending.Salt = Accounts[i].Salt
+            }
+        } else {
+            return QuaxelAccountResultCode.Malformed
+        }
+        QuaxelPasswordJob job
+        job.Ticket = ticket
+        job.Salt = pending.Salt
+        job.MemoryKiB = pending.MemoryKiB
+        job.Passes = pending.Passes
+        bool peppered = Peppered(password, job.Mac)
+        password.Wipe()
+        if !peppered { return QuaxelAccountResultCode.ServerError }
+        Pending += pending
+        QuaxelPasswordWorker.Hand(job)
+        Crypto.Wipe((byte*)&job.Mac[0], 64)
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // Why a registration can't be made now, or Ok.
+    -QuaxelAccountResultCode RegisterAllowed(uint8 [16]& key, long now, QuaxelAccountField& userName, QuaxelAccountField& email)
+    {
+        if RegistrationsSince(key, now - QuaxelAccountService.Day) >= RegistrationsPerDay { return QuaxelAccountResultCode.TooManyRegistrations }
+        if FindByUserName(userName) >= 0 { return QuaxelAccountResultCode.UserNameTaken }
+        if FindByEmail(email) >= 0 { return QuaxelAccountResultCode.EmailTaken }
+        if Accounts.Len >= QuaxelAccountService.MaxAccounts { return QuaxelAccountResultCode.ServerError }
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // A hash is done: its request's answer.
+    -Finish(QuaxelPasswordJob& job)
+    {
+        int at = -1
+        for i : 0; i < (int)Pending.Len; i++ {
+            if Pending[i].Ticket == job.Ticket {
+                at = i
+                break
+            }
+        }
+        if at < 0 { return }
+        QuaxelAccountPending p = Pending[at]
+        Pending -= [at]
+        QuaxelAccountDone done
+        done.Ticket = p.Ticket
+        done.Code = job.Ok ? FinishChecked(p, job, done) | QuaxelAccountResultCode.ServerError
+        Crypto.Wipe((byte*)&job.Hash[0], 32)
+        if done.Code == QuaxelAccountResultCode.Ok {
+            if p.Kind == 1 { Registered++ }
+            else { LoggedIn++ }
+        } else {
+            Refused++
+        }
+        Done += done
+    }
+
+    -QuaxelAccountResultCode FinishChecked(QuaxelAccountPending& p, QuaxelPasswordJob& job, QuaxelAccountDone& done)
+    {
+        if p.Kind == 3 {
+            NoteFailure(p.Key, p.Now)
+            return QuaxelAccountResultCode.WrongLogin
+        }
+        if p.Kind == 1 {
+            QuaxelAccountResultCode check = RegisterAllowed(p.Key, p.Now, p.UserName, p.Email)
+            if check != QuaxelAccountResultCode.Ok { return check }
+            QuaxelAccount made
+            made.Id = NextId
+            made.UserName = p.UserName
+            made.Email = p.Email
+            for i : 0; i < made.Email.Length; i++ { made.Email.Bytes[i] = (uint8)QuaxelAccountRules.Lower((int)made.Email.Bytes[i]) }
+            made.MemoryKiB = p.MemoryKiB
+            made.Passes = p.Passes
+            made.CreatedSeconds = p.Now
+            made.Salt = p.Salt
+            made.Hash = job.Hash
+            NextId = NextId + (uint64)1
+            Accounts += made
+            QuaxelAccountAddressMark mark
+            mark.Key = p.Key
+            mark.Seconds = p.Now
+            Registrations += mark
+            if !Save() {
+                Accounts -= [Accounts.Len - 1]
+                Registrations -= [Registrations.Len - 1]
+                NextId = NextId - (uint64)1
+                return QuaxelAccountResultCode.ServerError
+            }
+            done.Id = made.Id
+            done.UserName = p.UserName
+            return QuaxelAccountResultCode.Ok
+        }
+        int i = -1
+        for a : 0; a < (int)Accounts.Len; a++ {
+            if Accounts[a].Id == p.AccountId {
+                i = a
+                break
+            }
+        }
+        if i < 0 { return QuaxelAccountResultCode.WrongLogin }
+        if Accounts[i].LockedUntil > p.Now { return QuaxelAccountResultCode.Locked }
+        uint8 [32] stored = Accounts[i].Hash
+        if !Crypto.Equal((byte*)&stored[0], (byte*)&job.Hash[0], 32) {
+            NoteFailure(p.Key, p.Now)
+            Accounts[i].WrongPasswords = Accounts[i].WrongPasswords + 1
+            if Accounts[i].WrongPasswords >= QuaxelAccountService.LockAfter {
+                Accounts[i].WrongPasswords = 0
+                Accounts[i].LockedUntil = p.Now + QuaxelAccountService.LockSeconds
+                return QuaxelAccountResultCode.Locked
+            }
+            return QuaxelAccountResultCode.WrongLogin
+        }
+        Accounts[i].WrongPasswords = 0
+        done.Id = Accounts[i].Id
+        done.UserName = Accounts[i].UserName
+        return QuaxelAccountResultCode.Ok
+    }
+}
+T{
+    // Asked and answered without the worker thread: the same answers as
+    // Register and Login give.
+    AskedRequestsAreAnsweredLikeTheBlockingOnes()
+    {
+        QuaxelAccountService accounts
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 1)
+        long t = (long)5000
+        QuaxelNetEndpoint from = QuaxelAccountTesting.Address(1)
+        QuaxelAccountField mail
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        mail.Set("raven@example.com")
+        user.Set("Raven")
+        pass.Set("feathers and ash")
+        uint8 [256] reg
+        int regLen = QuaxelAccountCodec.EncodeRegister(mail, user, pass, pass, true, reg)
+        int first = accounts.Ask(reg, regLen, from, true, false, t)
+        T.AreEqual(accounts.PendingCount(), 1)
+        int ticket = 0
+        QuaxelAccountResultCode code = QuaxelAccountResultCode.Malformed
+        uint64 id = (uint64)0
+        QuaxelAccountField who
+        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.AreEqual(ticket, first)
+        T.AreEqual(code, QuaxelAccountResultCode.Ok)
+        T.AreEqual(accounts.PendingCount(), 0)
+
+        uint8 [256] good
+        int goodLen = QuaxelAccountCodec.EncodeLogin(user, pass, good)
+        uint8 [256] bad
+        QuaxelAccountField wrong
+        wrong.Set("feathers and smoke")
+        int badLen = QuaxelAccountCodec.EncodeLogin(user, wrong, bad)
+        uint8 [256] plain
+        for i : 0; i < goodLen; i++ { plain[i] = good[i] }
+        // Unencrypted: refused at once, without a hash.
+        int refused = accounts.Ask(plain, goodLen, from, false, false, t)
+        T.AreEqual(accounts.PendingCount(), 0)
+        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.AreEqual(ticket, refused)
+        T.AreEqual(code, QuaxelAccountResultCode.NotEncrypted)
+        accounts.Ask(bad, badLen, from, true, false, t)
+        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.AreEqual(code, QuaxelAccountResultCode.WrongLogin)
+        accounts.Ask(good, goodLen, from, true, false, t)
+        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.AreEqual(code, QuaxelAccountResultCode.Ok)
+        T.AreEqual(who.Text(), "Raven")
+        T.IsFalse(accounts.Answered(ticket, code, id, who))
+    }
+}

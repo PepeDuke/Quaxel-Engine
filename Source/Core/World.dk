@@ -754,6 +754,120 @@ QuaxelWorld
         return true
     }
 
+    // Animators the caller keeps instead of a node: rules that time themselves
+    // by a clip, such as when a strike lands, run one of these with no node to
+    // draw. Each behaves exactly as the node version of the same name.
+    QuaxelAnimator StartAnimator(int animation)
+    {
+        QuaxelAnimator animator
+        animator.Animation = animation
+        return animator
+    }
+
+    bool PlayOn(QuaxelAnimator& animator, string clipName)
+    {
+        if animator.Animation < 0 || animator.Animation >= Animations.Len { return false }
+        int clip = Animations[animator.Animation].FindClip(clipName)
+        if clip < 0 || Animations[animator.Animation].FrameCount(clip) == 0 { return false }
+        if animator.Playing && animator.Clip == clip { return true }
+        animator.Clip = clip
+        animator.Frame = 0
+        animator.Elapsed = 0.0
+        animator.Playing = true
+        animator.Entered = false
+        return true
+    }
+
+    bool PlayOnAtPhase(QuaxelAnimator& animator, string clipName, float phase)
+    {
+        if animator.Animation < 0 || animator.Animation >= Animations.Len { return false }
+        int clip = Animations[animator.Animation].FindClip(clipName)
+        if clip < 0 || Animations[animator.Animation].FrameCount(clip) == 0 { return false }
+        if animator.Playing && animator.Clip == clip { return true }
+        animator.Clip = clip
+        animator.Frame = 0
+        animator.Elapsed = 0.0
+        animator.Playing = true
+        animator.Entered = true
+        Animations[animator.Animation].SeekNormalized(animator, phase)
+        return true
+    }
+
+    bool RestartOn(QuaxelAnimator& animator, string clipName)
+    {
+        if animator.Animation < 0 || animator.Animation >= Animations.Len { return false }
+        int clip = Animations[animator.Animation].FindClip(clipName)
+        if clip < 0 || Animations[animator.Animation].FrameCount(clip) == 0 { return false }
+        animator.Clip = clip
+        animator.Frame = 0
+        animator.Elapsed = 0.0
+        animator.Playing = true
+        animator.Entered = false
+        return true
+    }
+
+    // Makes a node show a kept animator's state: its clip, frame and speed,
+    // and the frame's voxels. The node's own animator becomes a copy, so the
+    // kept one is what decides. False if the node has no animator.
+    bool ShowAnimator(int id, QuaxelAnimator animator)
+    {
+        if !Has(id, QuaxelComponents.Animator) { return false }
+        if animator.Animation < 0 || animator.Animation >= Animations.Len { return false }
+        QuaxelAnimator was = Nodes[id - 1].Animator
+        Nodes[id - 1].Animator = animator
+        if was.Animation != animator.Animation || was.Clip != animator.Clip || was.Frame != animator.Frame || (animator.Playing && !was.Playing) {
+            Nodes[id - 1].Volume = Animations[animator.Animation].FrameVolume(animator.Clip, animator.Frame)
+        }
+        return true
+    }
+
+    // True when a node's animator is in exactly the kept one's state.
+    bool ShowsAnimator(int id, QuaxelAnimator animator)
+    {
+        if !Has(id, QuaxelComponents.Animator) { return false }
+        QuaxelAnimator node = Nodes[id - 1].Animator
+        return node.Animation == animator.Animation && node.Clip == animator.Clip && node.Frame == animator.Frame && node.Playing == animator.Playing && node.Entered == animator.Entered && node.Speed (0.0)== animator.Speed && node.Elapsed (0.0)== animator.Elapsed
+    }
+
+    // An animation's clips by position, for checking every one of them.
+    int ClipCountOf(int animation)
+    {
+        if animation < 0 || animation >= Animations.Len { return 0 }
+        return Animations[animation].ClipCount
+    }
+
+    string ClipNameAt(int animation, int clip)
+    {
+        if animation < 0 || animation >= Animations.Len || clip < 0 || clip >= Animations[animation].ClipCount { return "" }
+        return Animations[animation].ClipName(clip)
+    }
+
+    // Moves a kept animator on, as AdvanceAnimations moves a node's.
+    AdvanceKept(QuaxelAnimator& animator, float deltaSeconds)
+    {
+        if !animator.Playing || animator.Animation < 0 || animator.Animation >= Animations.Len { return }
+        Animations[animator.Animation].Advance(animator, deltaSeconds)
+    }
+
+    // As SkipAnimation, for a kept animator.
+    SkipKept(QuaxelAnimator& animator, float seconds)
+    {
+        if seconds <= 0.0 { return }
+        AdvanceKept(animator, seconds)
+    }
+
+    string ClipNameOf(QuaxelAnimator& animator)
+    {
+        if animator.Animation < 0 || animator.Animation >= Animations.Len { return "" }
+        return Animations[animator.Animation].ClipName(animator.Clip)
+    }
+
+    float ClipPhaseOf(QuaxelAnimator& animator)
+    {
+        if animator.Animation < 0 || animator.Animation >= Animations.Len { return 0.0 }
+        return Animations[animator.Animation].NormalizedTime(animator)
+    }
+
     // Starts from the clip's first frame, unless that clip is already playing,
     // so a system can request the same clip on every step.
     bool PlayClip(int id, string clipName)
@@ -1287,6 +1401,64 @@ T{
         T.IsTrue(Math.Abs(center.X) < 0.0001)
     }
 
+    KeptAnimatorStaysInStepWithANodesAnimator()
+    {
+        QuaxelWorld world()
+        int animation = world.CreateAnimation()
+        world.AddAnimationClip(animation, "walk", true)
+        int a = world.CreateVolume(1, 1, 1)
+        int b = world.CreateVolume(1, 1, 1)
+        world.AddAnimationFrame(animation, a, 100)
+        world.AddAnimationFrame(animation, b, 150)
+        world.AddAnimationClip(animation, "attack", false)
+        world.AddAnimationFrame(animation, a, 120)
+        world.AddAnimationFrame(animation, b, 80)
+        world.AddAnimationFrame(animation, a, 60)
+        int body = world.CreateNode()
+        T.IsTrue(world.AttachAnimator(body, animation))
+        QuaxelAnimator kept = world.StartAnimator(animation)
+        T.IsTrue(world.PlayClip(body, "walk"))
+        T.IsTrue(world.PlayOn(kept, "walk"))
+        for step : 0; step < 200; step++ {
+            if step == 20 {
+                world.PlayClip(body, "attack")
+                world.PlayOn(kept, "attack")
+            }
+            if step == 25 {
+                world.SetAnimationSpeed(body, 0.4)
+                kept.Speed = 0.4
+            }
+            if step == 60 {
+                world.RestartClip(body, "attack")
+                world.RestartOn(kept, "attack")
+            }
+            if step == 120 {
+                world.PlayClipAtPhase(body, "walk", 0.3)
+                world.PlayOnAtPhase(kept, "walk", 0.3)
+            }
+            world.AdvanceAnimations(1.0 / 60.0)
+            world.AdvanceKept(kept, 1.0 / 60.0)
+            QuaxelAnimator node = world.GetAnimator(body)
+            T.AreEqual(node.Clip, kept.Clip)
+            T.AreEqual(node.Frame, kept.Frame)
+            T.AreEqual(node.Playing, kept.Playing)
+            T.IsTrue(node.Elapsed (0.0)== kept.Elapsed)
+            T.IsTrue(world.ClipNameOf(kept) == world.CurrentClipName(body))
+        }
+        // The once-only attack ended on its own, as the node's did.
+        T.IsFalse(world.PlayOn(kept, "nothing"))
+    }
+
+    EffectsStartNoneInAWorldThatShowsNone()
+    {
+        QuaxelWorld world()
+        world.ShowsEffects = false
+        T.AreEqual(world.StartEffect(QuaxelEffectStyle.Dust(), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)), 0)
+        T.AreEqual(world.PlayingEffectCount(), 0)
+        world.ShowsEffects = true
+        T.IsTrue(world.StartEffect(QuaxelEffectStyle.Dust(), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)) != 0)
+    }
+
     SocketPosesChangeWithEachAnimationFrame()
     {
         QuaxelWorld world()
@@ -1537,6 +1709,11 @@ QuaxelGameInstance
     // added with world.AddAnimationCall, before FixedStep of the same step.
     // Switch on call.Name to run the game's own code.
     AnimationCall(QuaxelWorld& world, QuaxelAnimationCall call) {}
+
+    // Runs right after the engine moves the nodes' clips on, with the same
+    // time, so animators the game keeps itself (world.AdvanceKept) stay in
+    // step with the nodes that show them.
+    AnimationsAdvanced(QuaxelWorld& world, float deltaSeconds) {}
 
     // While true the engine holds animations and effects still. FixedStep
     // still runs, so the game can read the keys that unpause it.

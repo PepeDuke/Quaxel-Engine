@@ -3,7 +3,7 @@
 
 QuaxelNetConstants
 #{
-    #uint16 ProtocolVersion = 1
+    #uint16 ProtocolVersion = 2
     // Conservative UDP payload ceiling to stay below Ethernet/IPv6 MTU fragmentation.
     #int MaxPacketBytes = 1200
     // Client-side command redundancy per packet (Multiplayer.md section 7.1).
@@ -53,7 +53,10 @@ QuaxelPacketKind : uint8
     Characters,
     // A trip to another level: the player asks, the server makes it and
     // answers with where they ended up. The payload is the game's.
-    Travel
+    Travel,
+    // The fingerprint of the ground under a player (client to server) and
+    // whether the server's is the same (server to client). The payload is the game's.
+    GroundPrint
 }
 
 // Common unreliable/reliable packet header with 32-bit ack bitfield (section 16).
@@ -65,6 +68,10 @@ QuaxelPacketHeader
     uint32 Sequence
     uint32 Ack
     uint32 AckBits
+    // How long, in 0.1 ms, the sender held the packet Ack names before this
+    // one went (protocol 2). The receiver takes it off its round-trip sample,
+    // so the round trip is the network's own, not the network's plus a tick.
+    uint16 AckDelay
 }
 
 // Little-endian writer into a fixed MTU-sized buffer.
@@ -118,6 +125,7 @@ QuaxelPacketWriter
         WriteU32(header.Sequence)
         WriteU32(header.Ack)
         WriteU32(header.AckBits)
+        WriteU16(header.AckDelay)
     }
 
     WriteCommand(QuaxelPlayerCommand command)
@@ -146,10 +154,11 @@ QuaxelPacketWriter
         WriteU16(state.TeleportCounter)
     }
 
-    WriteReliableFrame(QuaxelReliableMessage msg, uint32 ackId, uint32 ackBits)
+    WriteReliableFrame(QuaxelReliableMessage msg, uint32 ackId, uint32 ackBits, uint32 through)
     {
         WriteU32(ackId)
         WriteU32(ackBits)
+        WriteU32(through)
         WriteU32(msg.MessageId)
         WriteU8((uint8)msg.Kind)
         WriteU16((uint16)msg.Length)
@@ -219,6 +228,7 @@ QuaxelPacketReader
         header.Sequence = ReadU32(data)
         header.Ack = ReadU32(data)
         header.AckBits = ReadU32(data)
+        header.AckDelay = ReadU16(data)
         if !Failed && IsValid((QuaxelPacketKind)kindRaw) && IsValid((QuaxelNetChannel)channelVal) {
             header.Kind = (QuaxelPacketKind)kindRaw
             header.Channel = (QuaxelNetChannel)channelVal
@@ -259,11 +269,12 @@ QuaxelPacketReader
         return state
     }
 
-    QuaxelReliableMessage ReadReliableFrame(uint8 [1200]& data, uint32& outAckId, uint32& outAckBits)
+    QuaxelReliableMessage ReadReliableFrame(uint8 [1200]& data, uint32& outAckId, uint32& outAckBits, uint32& outThrough)
     {
         QuaxelReliableMessage msg
         outAckId = ReadU32(data)
         outAckBits = ReadU32(data)
+        outThrough = ReadU32(data)
         msg.MessageId = ReadU32(data)
         uint8 kindRaw = ReadU8(data)
         uint16 len = ReadU16(data)
@@ -300,7 +311,7 @@ T{
         writer.WriteCommand(outCmd)
 
         T.IsFalse(writer.Overflow)
-        T.AreEqual(writer.Length, 31)
+        T.AreEqual(writer.Length, 33)
 
         QuaxelPacketReader reader
         reader.Begin(writer.Length)
@@ -320,4 +331,24 @@ T{
         T.AreEqual((int)inCmd.Buttons, (int)outCmd.Buttons)
         T.AreEqual((int)inCmd.ActionSeq, 9)
     }
+}
+
+// The header's AckDelay (protocol 2): the time a packet waits at its receiver
+// before the reply that acks it goes. The round trip is measured without it.
+QuaxelAckDelay
+#{
+    // Fills AckDelay (bytes 16-17) of a written packet that acks lastSeq.
+    Stamp(uint8 [1200]& buffer, int length, uint32 lastSeq, double lastArrival, double sendSeconds)
+    {
+        if length < 18 || lastSeq == (uint32)0 || lastArrival <= 0.0 { return }
+        uint32 ack = (uint32)buffer[8] | ((uint32)buffer[9] << (uint32)8) | ((uint32)buffer[10] << (uint32)16) | ((uint32)buffer[11] << (uint32)24)
+        if ack != lastSeq { return }
+        double held = (sendSeconds - lastArrival) * 10000.0
+        if held <= 0.0 { return }
+        int units = held >= 65535.0 ? 65535 | (int)(held + 0.5)
+        buffer[16] = (uint8)(units & 255)
+        buffer[17] = (uint8)((units >> 8) & 255)
+    }
+
+    double Seconds(QuaxelPacketHeader header) { return (double)header.AckDelay * 0.0001 }
 }

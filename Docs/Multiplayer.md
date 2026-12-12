@@ -121,6 +121,51 @@ Rules:
 * Offline play runs the same Simulation with a single local command source.
   **Offline and online are one code path.**
 
+### Done in Hellfeather (2026-12-12)
+
+- **One rules step.** `HellfeatherGame.SimStep(world, intent, dt)` runs the
+  rules. It is the same step offline, on the online client, on the server's
+  copy (`StepPuppet`), in the engine's networked step (`NetStep`) and in
+  tests. `FixedStep` is the client front: screens, console, UI keys and
+  panels. It reads keys, mouse and camera into a `HellfeatherIntent`, then
+  calls `SimStep`. After the step it does the client-only work (the network
+  send, cutscene triggers, the terrain view).
+- **The intent** (`Source/Game/Intent.dk`) is all the rules learn from the
+  player:
+  - where she walks
+  - where the cursor points from her, and the point it meets on her ground
+  - the slots pressed this step
+  - whether H opened a portal
+
+  A command steers the same way (`SteerByCommand`): direction, aim and
+  action.
+- **Presentation goes through one gateway.** Rules code plays sounds and
+  starts effects only through `ShowSound`, `ShowSoundAt`, `ShowSwing`,
+  `ShowFootstep`, `ShowEnemyVoice` and `ShowEffect` (`Source/Game/Show.dk`).
+  - Each one is a sim event (`HellfeatherPresentationSink`).
+  - Nothing plays on the server or in a game without presentation, and a
+    replayed step plays each event only once.
+  - An effect that isn't shown gets handle 0, which every effect call treats
+    as none.
+- **Guards:**
+  - `RulesShowOnlyThroughShowAndReadOnlyTheIntent` reads every rules file:
+    the folders Combat, Enemies, Player, Sim and Items, and the listed rules
+    files elsewhere. It fails on a direct `Sfx`/`StartEffect` call or an
+    input read outside tests, comments and text. Its probe test proves it
+    catches both.
+  - `TheWholeRulesStepReplaysAFightFromItsCommands` records 150 steps of a
+    walk and a fight as `.qrec` v2, replays them on a fresh game, and
+    compares the whole state every step.
+  - `CursorAimIsTheSameWhereverSheStands` checks that reading the aim in the
+    front gives the same direction as reading it mid-step.
+  - The baseline shot traces (ducks, fight, marsh, trip, each with and
+    without presentation) replay byte for byte as before the split.
+- **Not covered by this split:**
+  - UI sounds (`Sfx.Queue`) and purely visual systems (water, fires, the
+    hub's lights, cutscenes) call presentation directly. They aren't rules.
+  - The server can't forward events to clients yet: an effect's style isn't
+    a sendable id. Section 11 needs that.
+
 ### Engine-side changes
 
 * `QuaxelGameInstance.FixedStep(world, input, dt)` stays for compatibility.
@@ -1256,6 +1301,7 @@ Each phase ends with something testable. No phase needs a later one.
    Presentation / CommandBuilder, `PlayerCommand`, `MoveStep`, sim events,
    `LocalAuthority`. *Done when* single-player plays exactly as today, and
    the `.qrec` v2 replay of a session reproduces the same final state hash.
+   **Done 2026-12-12** (section 3, "Done in Hellfeather").
 2. **Ticks and loopback.** Net clock mode, tick context, a loopback
    transport with the network simulator, client and server in one process.
    *Done when* movement in loopback at 150 ms / 2% loss shows no corrections.
@@ -1335,9 +1381,7 @@ toolchain, checked against the Duck repository on 2026-12-08.
   absent on both systems** (Tests/Headless.dk checks this), so headless runs
   match. Server time comes from `QuaxelNet.NowTicks()`, which is
   `CLOCK_MONOTONIC` on Linux.
-* CI: Duck's `.github/workflows/linux.yml` runs every Duck test on x86-64
-  and AArch64 Linux. Quaxel's runs the server, headless, loopback and mock
-  tests there. `Tests/Determinism.dk` checks destruction (every break shape,
+* Determinism: `Tests/Determinism.dk` checks destruction (every break shape,
   chunk hashes) and rigid-body physics against hashes recorded on Windows,
   and Linux reproduces them. Movement has its own recorded hash in
   Hellfeather (`MoveStepMatchesRecordedHash` in

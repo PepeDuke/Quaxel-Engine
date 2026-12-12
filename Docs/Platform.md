@@ -164,9 +164,7 @@ The headless backend has no platform clock on any system, so headless runs
 behave the same on Windows and Linux; network time comes from
 `QuaxelNet.NowTicks()`, which is `CLOCK_MONOTONIC` on Linux.
 `Tests/Determinism.dk` holds destruction and physics hashes recorded on
-Windows that every system must reproduce, and `.github/workflows/linux.yml`
-runs the headless, server, loopback and mock tests on x86-64 and AArch64
-Linux.
+Windows that every system must reproduce.
 
 A windowed Linux backend is not written yet. It would add
 `Source/Platform/Linux/` and a `Quaxel.Linux.dkp` that references `Quaxel.dkp`,

@@ -349,6 +349,9 @@ QuaxelWorld
     // Indexes into EffectColliders near the effect being baked.
     -int [] EffectNear
     -int NextEffectId
+    // False in a world nobody sees, such as a server's: effects are only for
+    // show, so starting one does nothing and gives 0.
+    bool ShowsEffects = true
     // Set by ReseedEffects: effect patterns are counted from here, mixed with the seed.
     -int EffectSeedFrom
     -uint EffectSeedBase
@@ -374,7 +377,7 @@ QuaxelWorld
     // particles, so a wounded creature does not stop its own blood.
     int StartEffectIgnoring(QuaxelEffectStyle style, vec3 origin, vec3 direction, int ignoreNode)
     {
-        if style.VoxelSize <= 0.0 || style.MaxParticles < 1 { return 0 }
+        if !ShowsEffects || style.VoxelSize <= 0.0 || style.MaxParticles < 1 { return 0 }
         int slot = -1
         for i : 0; i < Effects.Len; i++ {
             if !Effects[i].Active && slot < 0 { slot = i }

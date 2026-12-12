@@ -65,7 +65,8 @@ QuaxelTerrainChunk
     // Nodes given with Own that stand on this chunk.
     int [] Owned
     // As drawn from the current view: mountains cut to the view ceiling.
-    int [] Heights
+    // Drawing only: the rules never read it (see Heights).
+    int [] ViewHeights
     QuaxelTerrainKind [] Kinds
     int [] Surfaces
     int [] PlacementNodes
@@ -77,8 +78,13 @@ QuaxelTerrainChunk
     int [] Seeds
     float [] Walls
     float [] Glows
-    // As built for the play view: its heights and the lowest cell of its shell.
-    int [] PlayHeights
+    // The ground's heights as the rules know them: as generated (mountains
+    // cut to the play view's ceiling, the same on every machine), with the
+    // carves cut in. Every question about the ground and every break reads
+    // these; no camera ever changes them, so a client and a server that ran
+    // the same generator hold the same. ViewHeights is drawn from them.
+    int [] Heights
+    // The lowest cell of each column's drawn shell in the play view.
     int [] PlayLows
     // Original generated heights before topsoil carving, and whether topsoil was removed.
     int [] OriginalHeights
@@ -783,14 +789,14 @@ QuaxelTerrain
             Chunks[i].Anchor = world.CreateNode()
             world.SetHidden(Chunks[i].Anchor, true)
             for c : 0; c < ChunkColumns * ChunkColumns; c++ {
-                Chunks[i].Heights += 0
+                Chunks[i].ViewHeights += 0
                 Chunks[i].Kinds += QuaxelTerrainKind.Mountain
                 Chunks[i].Surfaces += QuaxelTerrainSurface.Rock
                 Chunks[i].Raw += 0
                 Chunks[i].Seeds += -1
                 Chunks[i].Walls += 0.0
                 Chunks[i].Glows += 0.0
-                Chunks[i].PlayHeights += 0
+                Chunks[i].Heights += 0
                 Chunks[i].PlayLows += 0
                 Chunks[i].OriginalHeights += 0
                 Chunks[i].Carved += false
@@ -1242,7 +1248,7 @@ QuaxelTerrain
         }
         // Drawn for another view: its data goes back to the play view's.
         if Chunks[slot].Viewed {
-            for n : 0; n < ChunkColumns * ChunkColumns; n++ { Chunks[slot].Heights[n] = Chunks[slot].PlayHeights[n] }
+            for n : 0; n < ChunkColumns * ChunkColumns; n++ { Chunks[slot].ViewHeights[n] = Chunks[slot].Heights[n] }
         }
         Chunks[slot].Viewed = false
         Chunks[slot].Render = -1
@@ -1750,8 +1756,8 @@ QuaxelTerrain
         for z : 0; z < ChunkColumns; z++ {
             int index = x * Core + z
             int target = x * ChunkColumns + z
+            Chunks[BuildSlot].ViewHeights[target] = CoreHeight[index]
             Chunks[BuildSlot].Heights[target] = CoreHeight[index]
-            Chunks[BuildSlot].PlayHeights[target] = CoreHeight[index]
             Chunks[BuildSlot].OriginalHeights[target] = CoreHeight[index]
             Chunks[BuildSlot].Carved[target] = false
             Chunks[BuildSlot].Kinds[target] = CoreKind[index]
@@ -1783,7 +1789,7 @@ QuaxelTerrain
             int column = Placements[i].Column - OriginColumn
             int row = Placements[i].Row - OriginRow
             if QuaxelNoise.FloorDiv(column, ChunkColumns) != BuildChunkX || QuaxelNoise.FloorDiv(row, ChunkColumns) != BuildChunkZ { continue }
-            Placements[i].Base = Chunks[slot].PlayHeights[(column - BuildChunkX * ChunkColumns) * ChunkColumns + row - BuildChunkZ * ChunkColumns]
+            Placements[i].Base = Chunks[slot].Heights[(column - BuildChunkX * ChunkColumns) * ChunkColumns + row - BuildChunkZ * ChunkColumns]
         }
     }
 
@@ -1837,7 +1843,7 @@ QuaxelTerrain
         if PlayView {
             for i : 0; i < Chunks.Len; i++ {
                 if !IsDrawn(Chunks[i].State) || !Chunks[i].Viewed || (only >= 0 && i != only) { continue }
-                for n : 0; n < ChunkColumns * ChunkColumns; n++ { Chunks[i].Heights[n] = Chunks[i].PlayHeights[n] }
+                for n : 0; n < ChunkColumns * ChunkColumns; n++ { Chunks[i].ViewHeights[n] = Chunks[i].Heights[n] }
                 Chunks[i].Viewed = false
                 if !RewriteChunk(world, i, true) { return false }
             }
@@ -1848,7 +1854,7 @@ QuaxelTerrain
             if !IsDrawn(Chunks[i].State) || (only >= 0 && i != only) { continue }
             if !NearFocus(i) {
                 // Far from the shot: kept as built, and drawn back if it was viewed.
-                for n : 0; n < ChunkColumns * ChunkColumns; n++ { Chunks[i].Heights[n] = Chunks[i].PlayHeights[n] }
+                for n : 0; n < ChunkColumns * ChunkColumns; n++ { Chunks[i].ViewHeights[n] = Chunks[i].Heights[n] }
                 if Chunks[i].Viewed {
                     Chunks[i].Viewed = false
                     if !RewriteChunk(world, i, true) { return false }
@@ -1964,7 +1970,7 @@ QuaxelTerrain
                     if Chunks[i].Kinds[n] == QuaxelTerrainKind.Mountain && ceiling < open {
                         height = Math.Min(height, Math.Max(0, (int)Math.Floor(ceiling)))
                     }
-                    Chunks[i].Heights[n] = height
+                    Chunks[i].ViewHeights[n] = height
                 }
             }
         }
@@ -1977,7 +1983,7 @@ QuaxelTerrain
         if chunk < 0 { return 0 }
         int x = column - Chunks[chunk].X * ChunkColumns
         int z = row - Chunks[chunk].Z * ChunkColumns
-        return Chunks[chunk].Heights[x * ChunkColumns + z]
+        return Chunks[chunk].ViewHeights[x * ChunkColumns + z]
     }
 
     // Writes a chunk's voxels again from its Heights: the play view's shell,
@@ -2004,7 +2010,7 @@ QuaxelTerrain
         {
             for z : 0; z < ChunkColumns; z++ {
                 int n = x * ChunkColumns + z
-                int height = Math.Min(Chunks[slot].Heights[n], ChunkCells)
+                int height = Math.Min(Chunks[slot].ViewHeights[n], ChunkCells)
                 int low = 0
                 if play { low = Chunks[slot].PlayLows[n] }
                 else {
@@ -2037,7 +2043,7 @@ QuaxelTerrain
     // The drawn height beside a chunk's column, inside it or in the next one.
     -int ViewNeighbor(int slot, int x, int z)
     {
-        if x >= 0 && z >= 0 && x < ChunkColumns && z < ChunkColumns { return Chunks[slot].Heights[x * ChunkColumns + z] }
+        if x >= 0 && z >= 0 && x < ChunkColumns && z < ChunkColumns { return Chunks[slot].ViewHeights[x * ChunkColumns + z] }
         return DrawnAt(Chunks[slot].X * ChunkColumns + x, Chunks[slot].Z * ChunkColumns + z)
     }
 
@@ -2685,7 +2691,7 @@ QuaxelTerrain
             if vol >= 0 { world.SetVoxel(vol, lx, y, lz, -1) }
         }
         Chunks[slot].Heights[idx] = newH
-        Chunks[slot].PlayHeights[idx] = newH
+        Chunks[slot].ViewHeights[idx] = Math.Min(Chunks[slot].ViewHeights[idx], newH)
         Chunks[slot].Raw[idx] = newH
         Chunks[slot].Carved[idx] = true
         RecordCarve(cx, cz, lx, lz, newH)
@@ -2701,6 +2707,17 @@ QuaxelTerrain
         if lz == 0 { NotifyChunkChanged(cx, cz - 1) }
         if lz == ChunkColumns - 1 { NotifyChunkChanged(cx, cz + 1) }
         return true
+    }
+
+    // A column's drawn height, or -1 when it is not resident: what the current
+    // view shows, for drawing and for tests. The rules read ColumnHeight.
+    int DrawnColumnHeight(int column, int row)
+    {
+        int chunk = FindChunk(QuaxelNoise.FloorDiv(column, ChunkColumns), QuaxelNoise.FloorDiv(row, ChunkColumns))
+        if chunk < 0 { return -1 }
+        int x = column - Chunks[chunk].X * ChunkColumns
+        int z = row - Chunks[chunk].Z * ChunkColumns
+        return Chunks[chunk].ViewHeights[x * ChunkColumns + z]
     }
 
     -RecordCarve(int cx, int cz, int lx, int lz, int newH)
@@ -2729,13 +2746,13 @@ QuaxelTerrain
         int lx = worldCol - cx * ChunkColumns
         int lz = worldRow - cz * ChunkColumns
         int idx = lx * ChunkColumns + lz
-        int h = Math.Min(Chunks[slot].Heights[idx], ChunkCells)
+        int h = Math.Min(Chunks[slot].ViewHeights[idx], ChunkCells)
         if h <= 0 { return }
         int minNeighbor = h - 1
-        int n0 = ColumnHeight(worldCol - 1, worldRow)
-        int n1 = ColumnHeight(worldCol + 1, worldRow)
-        int n2 = ColumnHeight(worldCol, worldRow - 1)
-        int n3 = ColumnHeight(worldCol, worldRow + 1)
+        int n0 = DrawnColumnHeight(worldCol - 1, worldRow)
+        int n1 = DrawnColumnHeight(worldCol + 1, worldRow)
+        int n2 = DrawnColumnHeight(worldCol, worldRow - 1)
+        int n3 = DrawnColumnHeight(worldCol, worldRow + 1)
         if n0 >= 0 { minNeighbor = Math.Min(minNeighbor, n0) }
         if n1 >= 0 { minNeighbor = Math.Min(minNeighbor, n1) }
         if n2 >= 0 { minNeighbor = Math.Min(minNeighbor, n2) }
@@ -2787,7 +2804,7 @@ QuaxelTerrain
                 for y : newH; y < oldH; y++ { world.SetVoxel(vol, lx, y, lz, -1) }
             }
             Chunks[slot].Heights[idx] = newH
-            Chunks[slot].PlayHeights[idx] = newH
+            Chunks[slot].ViewHeights[idx] = Math.Min(Chunks[slot].ViewHeights[idx], newH)
             Chunks[slot].Raw[idx] = newH
             Chunks[slot].Carved[idx] = true
             any = true
@@ -2821,6 +2838,11 @@ QuaxelTerrain
     // Deterministic 64-bit content hash over a resident chunk's terrain heights and
     // placement voxel occupancy (Multiplayer.md section 10.1). Excludes cosmetic debris.
     // Returns 0 when the chunk is not currently resident.
+    // The fingerprint of a chunk's rules ground: every column's height,
+    // carve, kind and surface, and every placement standing on it, with its
+    // voxels. Two machines that hold the same ground get the same number.
+    // Nothing drawn goes in (ViewHeights, colors, shells), so drawing the
+    // ground or not, from any camera, never changes it.
     uint64 HashChunk(QuaxelWorld& world, int cx, int cz)
     {
         int slot = FindChunk(cx, cz)
@@ -2832,8 +2854,10 @@ QuaxelTerrain
 
         int cols = ChunkColumns * ChunkColumns
         for idx : 0; idx < cols; idx++ {
-            uint32 packed = ((uint32)Chunks[slot].PlayHeights[idx] & (uint32)65535) | (Chunks[slot].Carved[idx] ? (uint32)65536 | (uint32)0)
+            uint32 packed = ((uint32)Chunks[slot].Heights[idx] & (uint32)65535) | (Chunks[slot].Carved[idx] ? (uint32)65536 | (uint32)0)
             hash = HashMixU32(hash, packed)
+            hash = HashMixU32(hash, (uint32)(int)Chunks[slot].Kinds[idx])
+            hash = HashMixU32(hash, (uint32)Chunks[slot].Surfaces[idx])
         }
 
         int pCount = (int)Chunks[slot].PlacementIndexes.Len
@@ -2931,7 +2955,7 @@ QuaxelTerrain
         int cols = ChunkColumns * ChunkColumns
         int [] carvedIdx
         for idx : 0; idx < cols; idx++ {
-            if Chunks[slot].Carved[idx] || Chunks[slot].PlayHeights[idx] != Chunks[slot].OriginalHeights[idx] {
+            if Chunks[slot].Carved[idx] || Chunks[slot].Heights[idx] != Chunks[slot].OriginalHeights[idx] {
                 carvedIdx += idx
             }
         }
@@ -2939,7 +2963,7 @@ QuaxelTerrain
         for i : 0; i < carvedIdx.Len; i++ {
             int idx = carvedIdx[i]
             AppendDeltaU16(raw, (uint16)idx)
-            AppendDeltaU16(raw, (uint16)Chunks[slot].PlayHeights[idx])
+            AppendDeltaU16(raw, (uint16)Chunks[slot].Heights[idx])
         }
 
         int pCount = (int)Chunks[slot].PlacementIndexes.Len
@@ -3007,12 +3031,12 @@ QuaxelTerrain
         int vol = Chunks[slot].Volume
         for idx : 0; idx < cols; idx++ {
             int origH = Chunks[slot].OriginalHeights[idx]
-            int curH = Chunks[slot].PlayHeights[idx]
+            int curH = Chunks[slot].Heights[idx]
             if Chunks[slot].Carved[idx] || curH != origH {
                 int lx = idx / ChunkColumns
                 int lz = idx - lx * ChunkColumns
+                Chunks[slot].ViewHeights[idx] = origH
                 Chunks[slot].Heights[idx] = origH
-                Chunks[slot].PlayHeights[idx] = origH
                 Chunks[slot].Raw[idx] = origH
                 Chunks[slot].Carved[idx] = false
                 if vol >= 0 {
@@ -3041,7 +3065,7 @@ QuaxelTerrain
                 for y : newH; y < oldH; y++ { world.SetVoxel(vol, lx, y, lz, -1) }
             }
             Chunks[slot].Heights[idx] = newH
-            Chunks[slot].PlayHeights[idx] = newH
+            Chunks[slot].ViewHeights[idx] = Math.Min(Chunks[slot].ViewHeights[idx], newH)
             Chunks[slot].Raw[idx] = newH
             Chunks[slot].Carved[idx] = true
             RecordCarve(cx, cz, lx, lz, newH)

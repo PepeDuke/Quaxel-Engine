@@ -1,0 +1,274 @@
+// Copies of loaded models, for a program that loads the same models into many
+// worlds (a server's areas): see QuaxelModelLibrary.
+QuaxelVoxelVolume
+{
+    // A separate volume with the same voxels, sockets, shading and bounds.
+    QuaxelVoxelVolume Copy()
+    {
+        QuaxelVoxelVolume made
+        for w : Words { made.Words += w }
+        for c : OccupiedCounts { made.OccupiedCounts += c }
+        for f : FreeOffsets { made.FreeOffsets += f }
+        for s : Sockets { made.Sockets += s }
+        for o : AoOffsets { made.AoOffsets += o }
+        for a : AoWords { made.AoWords += a }
+        made.CachedAo = CachedAo
+        made.PayloadStart = PayloadStart
+        made.Center = Center
+        made.Size = Size
+        return made
+    }
+}
+
+QuaxelModelPrint
+#{
+    uint64 Mix(uint64 hash, int value) { return (hash ^ (uint64)(uint32)value) * (uint64)1099511628211 }
+
+    uint64 MixText(uint64 hash, string text)
+    {
+        int length = (int)Length(text)
+        uint64 mixed = Mix(hash, length)
+        for i : 0; i < length; i++ { mixed = Mix(mixed, (int)CodeUnitAt(text, i)) }
+        return mixed
+    }
+
+    // Millimetres, so prints of equal floats agree.
+    uint64 MixFloat(uint64 hash, float value) { return Mix(hash, (int)(value * 1000.0)) }
+}
+
+QuaxelVoxelVolume
+{
+    // Everything a copy keeps, mixed into hash.
+    uint64 Fingerprint(uint64 hash)
+    {
+        uint64 h = hash
+        for w : Words { h = QuaxelModelPrint.Mix(h, w) }
+        for c : OccupiedCounts { h = QuaxelModelPrint.Mix(h, c) }
+        for f : FreeOffsets { h = QuaxelModelPrint.Mix(h, f) }
+        for o : AoOffsets { h = QuaxelModelPrint.Mix(h, o) }
+        for a : AoWords { h = QuaxelModelPrint.Mix(h, a) }
+        for s : Sockets {
+            h = QuaxelModelPrint.MixText(h, s.Name)
+            h = QuaxelModelPrint.MixFloat(h, s.Position.X)
+            h = QuaxelModelPrint.MixFloat(h, s.Position.Y)
+            h = QuaxelModelPrint.MixFloat(h, s.Position.Z)
+            h = QuaxelModelPrint.MixFloat(h, s.Rotation.X)
+            h = QuaxelModelPrint.MixFloat(h, s.Rotation.Y)
+            h = QuaxelModelPrint.MixFloat(h, s.Rotation.Z)
+            h = QuaxelModelPrint.MixFloat(h, s.Rotation.W)
+        }
+        h = QuaxelModelPrint.Mix(h, CachedAo ? 1 | 0)
+        h = QuaxelModelPrint.Mix(h, PayloadStart)
+        h = QuaxelModelPrint.MixFloat(h, Center.X)
+        h = QuaxelModelPrint.MixFloat(h, Center.Y)
+        h = QuaxelModelPrint.MixFloat(h, Center.Z)
+        h = QuaxelModelPrint.MixFloat(h, Size.X)
+        h = QuaxelModelPrint.MixFloat(h, Size.Y)
+        h = QuaxelModelPrint.MixFloat(h, Size.Z)
+        return h
+    }
+}
+
+QuaxelVoxelAnimation
+{
+    // Everything a copy keeps, mixed into hash, with frames' volumes counted
+    // from first (so copies placed elsewhere print the same).
+    uint64 Fingerprint(uint64 hash, int first)
+    {
+        uint64 h = hash
+        for c : Clips {
+            h = QuaxelModelPrint.MixText(h, c.Name)
+            h = QuaxelModelPrint.Mix(h, c.Looping ? 1 | 0)
+            h = QuaxelModelPrint.Mix(h, c.FirstFrame)
+            h = QuaxelModelPrint.Mix(h, c.FrameCount)
+        }
+        for f : Frames {
+            h = QuaxelModelPrint.Mix(h, f.Volume - first)
+            h = QuaxelModelPrint.MixFloat(h, f.Seconds)
+        }
+        for call : Calls {
+            h = QuaxelModelPrint.Mix(h, call.Frame)
+            h = QuaxelModelPrint.MixText(h, call.Name)
+        }
+        return h
+    }
+
+    // A separate animation with the same clips and calls, whose frames show
+    // the volumes shift places further on.
+    QuaxelVoxelAnimation Copy(int shift)
+    {
+        QuaxelVoxelAnimation made
+        for c : Clips { made.Clips += c }
+        for f : Frames {
+            QuaxelVoxelFrame moved = f
+            moved.Volume = f.Volume + shift
+            made.Frames += moved
+        }
+        for call : Calls { made.Calls += call }
+        return made
+    }
+
+    // Whether every frame shows a volume from first up to (not including) end.
+    bool FramesWithin(int first, int end)
+    {
+        for f : Frames {
+            if f.Volume < first || f.Volume >= end { return false }
+        }
+        return true
+    }
+}
+
+QuaxelWorld
+{
+    // Where this world's model loads are read once and copied after; null,
+    // and each load reads its file (see QuaxelModelLibrary). An alias: when
+    // the library goes away this turns null and loads read files again.
+    QuaxelModelLibrary* Library
+
+    // Appends a copy of a model another world loaded: count volumes from
+    // first, and its animation (-1 for none), whose frames show those volumes.
+    // Returns where the first volume is here, and outAnimation the animation.
+    int CopyModelFrom(QuaxelWorld& from, int first, int count, int animation, int& outAnimation)
+    {
+        int shift = (int)Volumes.Len - first
+        for v : first; v < first + count; v++ {
+            made : from.Volumes[v].Copy()
+            Volumes += ::made
+            UploadRevisions += 0
+            VolumeHandles += -1
+            VolumeDirty += true
+            VolumeHeld += false
+            VolumePreload += from.VolumePreload[v]
+        }
+        outAnimation = -1
+        if animation >= 0 {
+            copied : from.Animations[animation].Copy(shift)
+            Animations += ::copied
+            outAnimation = (int)Animations.Len - 1
+        }
+        return first + shift
+    }
+
+    // The same copy the other way: appended to another world, from this one.
+    int CopyModelInto(QuaxelWorld& to, int first, int count, int animation, int& outAnimation)
+    {
+        int shift = (int)to.Volumes.Len - first
+        for v : first; v < first + count; v++ {
+            made : Volumes[v].Copy()
+            to.Volumes += ::made
+            to.UploadRevisions += 0
+            to.VolumeHandles += -1
+            to.VolumeDirty += true
+            to.VolumeHeld += false
+            to.VolumePreload += VolumePreload[v]
+        }
+        outAnimation = -1
+        if animation >= 0 {
+            copied : Animations[animation].Copy(shift)
+            to.Animations += ::copied
+            outAnimation = (int)to.Animations.Len - 1
+        }
+        return first + shift
+    }
+
+    // Empties a world kept only for its models.
+    ClearVolumesAndAnimations()
+    {
+        Volumes.Clear()
+        UploadRevisions.Clear()
+        VolumeHandles.Clear()
+        VolumeDirty.Clear()
+        VolumeHeld.Clear()
+        VolumePreload.Clear()
+        Animations.Clear()
+    }
+
+    // Whether a model's animation shows only the model's own volumes, so a
+    // copy of them is the whole model.
+    bool ModelSelfContained(int first, int count, int animation)
+    {
+        if animation < 0 { return true }
+        if animation >= Animations.Len { return false }
+        return Animations[animation].FramesWithin(first, first + count)
+    }
+
+    int AnimationCount() { return (int)Animations.Len }
+
+    // A fingerprint of every volume and animation, in order: two worlds that
+    // loaded the same models the same way print the same.
+    uint64 ModelsFingerprint()
+    {
+        uint64 h = (uint64)14695981039346656037
+        for v : 0; v < Volumes.Len; v++ {
+            h = Volumes[v].Fingerprint(h)
+            h = QuaxelModelPrint.Mix(h, VolumePreload[v] ? 1 | 0)
+        }
+        for a : 0; a < Animations.Len; a++ { h = Animations[a].Fingerprint(h, 0) }
+        return h
+    }
+}
+
+// Models read once and kept, for a program that builds many worlds from the
+// same models (a server's areas). A world given one (QuaxelWorld.Library)
+// reads each model from its file only the first time; after that the load is
+// a copy: the same volumes and animation the file gives, in the same order,
+// so a world built from copies is the same world. Kept here: a world of
+// their volumes and animations, and for each model's path where it is there
+// (its first volume, how many, the model's own volume and its animation, -1
+// for none) and whether a copy of it is the whole model. One that isn't (or
+// couldn't be read) is read from its file each time instead.
+QuaxelModelLibrary
+{
+    -QuaxelWorld Store
+    -string [] Paths
+    -int [] First
+    -int [] Count
+    -int [] Volume
+    -int [] Animation
+    -bool [] Copyable
+
+    int Find(string path)
+    {
+        for i : 0; i < Paths.Len; i++ {
+            if Paths[i] == path { return i }
+        }
+        return -1
+    }
+
+    // A model just read into a world (count volumes from first) is kept.
+    Keep(QuaxelWorld& world, string path, int first, int count, int volume, int animation, bool read)
+    {
+        bool whole = read && world.ModelSelfContained(first, count, animation)
+        int keptFirst = 0
+        int keptAnimation = -1
+        if whole { keptFirst = Store.CopyModelFrom(world, first, count, animation, keptAnimation) }
+        Paths += path
+        First += keptFirst
+        Count += count
+        Volume += volume < 0 ? -1 | keptFirst + (volume - first)
+        Animation += keptAnimation
+        Copyable += whole
+    }
+
+    // A kept model copied into a world; false when it can't be.
+    bool CopyInto(QuaxelWorld& world, int at, int& outVolume, int& outAnimation)
+    {
+        if at < 0 || at >= Paths.Len || !Copyable[at] { return false }
+        int placed = Store.CopyModelInto(world, First[at], Count[at], Animation[at], outAnimation)
+        outVolume = Volume[at] < 0 ? -1 | placed + (Volume[at] - First[at])
+        return true
+    }
+
+    int Kept() { return (int)Paths.Len }
+
+    Clear()
+    {
+        Store.ClearVolumesAndAnimations()
+        Paths.Clear()
+        First.Clear()
+        Count.Clear()
+        Volume.Clear()
+        Animation.Clear()
+        Copyable.Clear()
+    }
+}

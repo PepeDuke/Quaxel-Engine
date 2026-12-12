@@ -13,6 +13,8 @@ QuaxelNetClient
     uint32 NextSequence = 1
     uint32 LastRemoteSequence
     uint32 RemoteAckBits
+    // When LastRemoteSequence arrived, for the ack delay.
+    -double LastRemoteArrival
     // Command buffer depth reported by the server; drives time dilation (Multiplayer.md section 7.2).
     int ReportedServerBufferDepth
     // Multiplier applied to local fixed-step rate (0.95..1.05, section 4).
@@ -176,6 +178,7 @@ QuaxelNetClient
         // Piggyback reliable receive acks on every command packet.
         writer.WriteU32(Reliable.ReceiveAckId())
         writer.WriteU32(Reliable.ReceiveAckBits())
+        writer.WriteU32(Reliable.DeliveredThrough())
 
         int sendCount = RecentCommandCount
         if sendCount > QuaxelNetConstants.CommandRedundancy + 1 {
@@ -190,7 +193,7 @@ QuaxelNetClient
 
         uint8 [1200] wireBuf
         int wireLen = 0
-        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { return false }
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { return false }
         Acks.RecordSent(header.Sequence, link.NowSeconds)
         link.SendToServer(ClientId, wireBuf, wireLen)
         Stats.PacketsSent++
@@ -241,7 +244,7 @@ QuaxelNetClient
             if !writer.Overflow && ServerEndpoint.IsValid() {
                 uint8 [1200] wireBuf
                 int wireLen = 0
-                if SealOutgoing(writer, header.Sequence, wireBuf, wireLen) {
+                if SealOutgoing(writer, header.Sequence, wireBuf, wireLen, nowSeconds) {
                     Acks.RecordSent(header.Sequence, nowSeconds)
                     outbox.Push(ServerEndpoint, wireBuf, wireLen)
                     Stats.PacketsSent++
@@ -270,6 +273,7 @@ QuaxelNetClient
         writer.WriteHeader(header)
         writer.WriteU32(Reliable.ReceiveAckId())
         writer.WriteU32(Reliable.ReceiveAckBits())
+        writer.WriteU32(Reliable.DeliveredThrough())
 
         int sendCount = RecentCommandCount
         if sendCount > QuaxelNetConstants.CommandRedundancy + 1 {
@@ -284,7 +288,7 @@ QuaxelNetClient
 
         uint8 [1200] wireBuf
         int wireLen = 0
-        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { return false }
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, nowSeconds) { return false }
         Acks.RecordSent(header.Sequence, nowSeconds)
         outbox.Push(ServerEndpoint, wireBuf, wireLen)
         Stats.PacketsSent++
@@ -309,12 +313,12 @@ QuaxelNetClient
             header.Ack = LastRemoteSequence
             header.AckBits = RemoteAckBits
             writer.WriteHeader(header)
-            writer.WriteReliableFrame(msg, Reliable.ReceiveAckId(), Reliable.ReceiveAckBits())
+            writer.WriteReliableFrame(msg, Reliable.ReceiveAckId(), Reliable.ReceiveAckBits(), Reliable.DeliveredThrough())
             if writer.Overflow { break }
 
             uint8 [1200] wireBuf
             int wireLen = 0
-            if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { break }
+            if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, nowSeconds) { break }
             Acks.RecordSent(header.Sequence, nowSeconds)
             outbox.Push(ServerEndpoint, wireBuf, wireLen)
             Stats.PacketsSent++
@@ -344,8 +348,8 @@ QuaxelNetClient
             for i : 0; i < length; i++ { openBuf[i] = payload[i] }
         }
 
-        RecordRemoteSequence(header.Sequence)
-        Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds)
+        RecordRemoteSequence(header.Sequence, arrivalSeconds)
+        Acks.ProcessAck(header.Ack, header.AckBits, arrivalSeconds - QuaxelAckDelay.Seconds(header))
         Stats.RoundTripMs = Acks.RoundTripMs
         Stats.PacketLossPercent = Acks.PacketLossPercent
         Stats.PacketsReceived++
@@ -361,6 +365,7 @@ QuaxelNetClient
                 uint8 depth = reader.ReadU8(openBuf)
                 uint32 relAckId = reader.ReadU32(openBuf)
                 uint32 relAckBits = reader.ReadU32(openBuf)
+                uint32 relThrough = reader.ReadU32(openBuf)
                 QuaxelNetMoveState authState = reader.ReadMoveState(openBuf)
                 if reader.Failed { return false }
                 if reader.Remaining() > 0 {
@@ -377,7 +382,7 @@ QuaxelNetClient
                         Stats.InterpDelayMs = RemoteEntities.RemoteInterpDelayMsAt(0)
                     }
                 }
-                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 if lastProcessedTick >= LastServerAckedTick {
                     LastServerAckedTick = lastProcessedTick
                     LastSnapshotArrival = arrivalSeconds
@@ -392,9 +397,10 @@ QuaxelNetClient
             case QuaxelPacketKind.ReliableFrame:
                 uint32 relAckId = (uint32)0
                 uint32 relAckBits = (uint32)0
-                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits)
+                uint32 relThrough = (uint32)0
+                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits, relThrough)
                 if reader.Failed { return false }
-                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 Reliable.OnReceive(msg)
                 return true
 
@@ -416,7 +422,7 @@ QuaxelNetClient
                 if !ackW.Overflow {
                     uint8 [1200] wireBuf
                     int wireLen = 0
-                    if SealOutgoing(ackW, ackH.Sequence, wireBuf, wireLen) {
+                    if SealOutgoing(ackW, ackH.Sequence, wireBuf, wireLen, PumpSeconds >= 0.0 ? PumpSeconds | arrivalSeconds) {
                         // Sent now, not when the fragment arrived: after a
                         // hitch the difference is the hitch, not the route.
                         Acks.RecordSent(ackH.Sequence, PumpSeconds >= 0.0 ? PumpSeconds | arrivalSeconds)
@@ -460,12 +466,12 @@ QuaxelNetClient
             header.Ack = LastRemoteSequence
             header.AckBits = RemoteAckBits
             writer.WriteHeader(header)
-            writer.WriteReliableFrame(msg, Reliable.ReceiveAckId(), Reliable.ReceiveAckBits())
+            writer.WriteReliableFrame(msg, Reliable.ReceiveAckId(), Reliable.ReceiveAckBits(), Reliable.DeliveredThrough())
             if writer.Overflow { break }
 
             uint8 [1200] wireBuf
             int wireLen = 0
-            if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { break }
+            if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { break }
             Acks.RecordSent(header.Sequence, link.NowSeconds)
             link.SendToServer(ClientId, wireBuf, wireLen)
             Stats.PacketsSent++
@@ -537,8 +543,8 @@ QuaxelNetClient
             for i : 0; i < length; i++ { openBuf[i] = payload[i] }
         }
 
-        RecordRemoteSequence(header.Sequence)
-        Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds)
+        RecordRemoteSequence(header.Sequence, link.NowSeconds)
+        Acks.ProcessAck(header.Ack, header.AckBits, link.NowSeconds - QuaxelAckDelay.Seconds(header))
         Stats.RoundTripMs = Acks.RoundTripMs
         Stats.PacketLossPercent = Acks.PacketLossPercent
         Stats.PacketsReceived++
@@ -554,6 +560,7 @@ QuaxelNetClient
                 uint8 depth = reader.ReadU8(openBuf)
                 uint32 relAckId = reader.ReadU32(openBuf)
                 uint32 relAckBits = reader.ReadU32(openBuf)
+                uint32 relThrough = reader.ReadU32(openBuf)
                 QuaxelNetMoveState authState = reader.ReadMoveState(openBuf)
                 if reader.Failed { return false }
                 if reader.Remaining() > 0 {
@@ -570,7 +577,7 @@ QuaxelNetClient
                         Stats.InterpDelayMs = RemoteEntities.RemoteInterpDelayMsAt(0)
                     }
                 }
-                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 if lastProcessedTick >= LastServerAckedTick {
                     LastServerAckedTick = lastProcessedTick
                     LastSnapshotArrival = link.NowSeconds
@@ -585,9 +592,10 @@ QuaxelNetClient
             case QuaxelPacketKind.ReliableFrame:
                 uint32 relAckId = (uint32)0
                 uint32 relAckBits = (uint32)0
-                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits)
+                uint32 relThrough = (uint32)0
+                QuaxelReliableMessage msg = reader.ReadReliableFrame(openBuf, relAckId, relAckBits, relThrough)
                 if reader.Failed { return false }
-                Reliable.ProcessRemoteAck(relAckId, relAckBits)
+                Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 Reliable.OnReceive(msg)
                 return true
 
@@ -666,10 +674,11 @@ QuaxelNetClient
         return true
     }
 
-    -bool SealOutgoing(QuaxelPacketWriter& writer, uint32 seq, uint8 [1200]& outBuf, int& outLen)
+    -bool SealOutgoing(QuaxelPacketWriter& writer, uint32 seq, uint8 [1200]& outBuf, int& outLen, double sendSeconds)
     {
         outLen = writer.Length
         for i : 0; i < outLen; i++ { outBuf[i] = writer.Data[i] }
+        QuaxelAckDelay.Stamp(outBuf, outLen, LastRemoteSequence, LastRemoteArrival, sendSeconds)
         if !SecurityEnabled { return true }
         if !Cipher.Ready { return false }
         return Cipher.SealPacket(outBuf, outLen, seq)
@@ -715,7 +724,7 @@ QuaxelNetClient
 
         uint8 [1200] wireBuf
         int wireLen = 0
-        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen) { return }
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { return }
         Acks.RecordSent(header.Sequence, link.NowSeconds)
         link.SendToServer(ClientId, wireBuf, wireLen)
         Stats.PacketsSent++
@@ -732,10 +741,11 @@ QuaxelNetClient
         RecentCommandCount++
     }
 
-    -RecordRemoteSequence(uint32 seq)
+    -RecordRemoteSequence(uint32 seq, double arrivalSeconds)
     {
         if seq == (uint32)0 { return }
         if seq > LastRemoteSequence {
+            LastRemoteArrival = arrivalSeconds
             uint32 diff = seq - LastRemoteSequence
             if diff >= (uint32)32 {
                 RemoteAckBits = (uint32)0

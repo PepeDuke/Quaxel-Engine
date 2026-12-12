@@ -1,5 +1,33 @@
 QuaxelAssets
 #{
+    // A server draws nothing: it leaves the face shading caches (.qvoxc) unread.
+    bool SkipFaceCaches = false
+    // Loads answered by a copy from a model library, for tests.
+    int CopiedLoads
+
+    // A load answered with the world's model library (QuaxelWorld.Library):
+    // true with the model's volume and animation (or -1 for a model that
+    // could not be read), false when it has none or can't copy the model.
+    -bool LoadKept(QuaxelWorld& world, string path, int& outVolume, int& outAnimation)
+    {
+        lib : world.Library
+        if lib == null { return false }
+        int at = lib.Find(path)
+        if at < 0 {
+            // Read into this world as always, then kept.
+            int first = world.VolumeCount
+            QuaxelVoxelModelParser parser()
+            bool read = ReadModel(world, path, parser)
+            outVolume = read ? parser.Volume | -1
+            outAnimation = read ? parser.Animation | -1
+            lib.Keep(world, path, first, world.VolumeCount - first, outVolume, outAnimation, read)
+            return true
+        }
+        if !lib.CopyInto(world, at, outVolume, outAnimation) { return false }
+        CopiedLoads++
+        return true
+    }
+
     // Paths are relative to the working directory or any of its nearest parents,
     // so a game finds its assets when run from its build output directory.
     -bool OpenNearby(file& source, string path, string& resolved)
@@ -26,6 +54,9 @@ QuaxelAssets
     // printing what went wrong.
     int LoadVoxelModel(QuaxelWorld& world, string path)
     {
+        int keptVolume = -1
+        int keptAnimation = -1
+        if LoadKept(world, path, keptVolume, keptAnimation) { return keptVolume }
         QuaxelVoxelModelParser parser()
         if !ReadModel(world, path, parser) { return -1 }
         return parser.Volume
@@ -35,6 +66,12 @@ QuaxelAssets
     // after printing what went wrong. A model without clips is an error.
     int LoadVoxelAnimation(QuaxelWorld& world, string path)
     {
+        int keptVolume = -1
+        int keptAnimation = -1
+        if LoadKept(world, path, keptVolume, keptAnimation) {
+            if keptVolume >= 0 && keptAnimation < 0 { Print(path + ": the model has no clips") }
+            return keptAnimation
+        }
         QuaxelVoxelModelParser parser()
         if !ReadModel(world, path, parser) { return -1 }
         if parser.Animation < 0 {
@@ -53,7 +90,7 @@ QuaxelAssets
             return false
         }
         file cache
-        bool cached = cache.Open(resolved + "c")
+        bool cached = !SkipFaceCaches && cache.Open(resolved + "c")
         QuaxelCacheChecksum checksum
         int first = world.VolumeCount
         uint8 [4096] chunk
@@ -68,6 +105,7 @@ QuaxelAssets
             Print(path + " line " + QuaxelUi.FormatInt(parser.ErrorLine) + ": " + parser.Error)
             return false
         }
+        if SkipFaceCaches { return true }
         if cached && !ReadFaceCache(cache, checksum.Value(), world, first) {
             for volume : first; volume < world.VolumeCount; volume++ { world.ClearFaceAo(volume) }
         }

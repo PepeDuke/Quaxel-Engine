@@ -173,7 +173,7 @@ T{
         int [] built
         int [] words
         for column : -128; column < 128; column += 3 {
-            for row : -128; row < 128; row += 3 { built += terrain.ColumnHeight(column, row) }
+            for row : -128; row < 128; row += 3 { built += terrain.DrawnColumnHeight(column, row) }
         }
         // The terrain's own volumes are the first it creates.
         for i : 0; i < terrain.RenderSlotCount; i++ { words += world.VolumeWords(i) }
@@ -189,10 +189,10 @@ T{
             for row : -32; row < 32; row++ {
                 if terrain.ColumnKind(column, row) != QuaxelTerrainKind.Open { continue }
                 open++
-                int height = terrain.ColumnHeight(column, row)
+                int height = terrain.DrawnColumnHeight(column, row)
                 for k : 1; k <= 60; k++ {
                     if terrain.ColumnKind(column - k, row - k) == QuaxelTerrainKind.Mountain {
-                        T.IsTrue(terrain.ColumnHeight(column - k, row - k) - k <= height + config.Lip + 1)
+                        T.IsTrue(terrain.DrawnColumnHeight(column - k, row - k) - k <= height + config.Lip + 1)
                     }
                 }
             }
@@ -201,11 +201,20 @@ T{
         int at = 0
         for column : -128; column < 128; column += 3 {
             for row : -128; row < 128; row += 3 {
-                if terrain.ColumnHeight(column, row) != built[at] { lowered++ }
+                if terrain.DrawnColumnHeight(column, row) != built[at] { lowered++ }
                 at++
             }
         }
         T.IsTrue(lowered > 0)
+        // The rules' ground never follows the camera: a client in a close-up
+        // and a server with no camera hold the same heights.
+        at = 0
+        for column : -128; column < 128; column += 3 {
+            for row : -128; row < 128; row += 3 {
+                T.AreEqual(terrain.ColumnHeight(column, row), built[at])
+                at++
+            }
+        }
         // Looking the same way again changes nothing.
         T.IsTrue(terrain.ViewFrom(world, vec3(2.0, -2.0, 2.0), middle))
         T.IsTrue(terrain.ViewFrom(world, vec3(-1.0, -1.0, -1.0), middle))
@@ -214,7 +223,7 @@ T{
         int changed = 0
         for column : -128; column < 128; column += 3 {
             for row : -128; row < 128; row += 3 {
-                if terrain.ColumnHeight(column, row) != built[at] { changed++ }
+                if terrain.DrawnColumnHeight(column, row) != built[at] { changed++ }
                 at++
             }
         }

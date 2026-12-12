@@ -9,7 +9,7 @@ QuaxelNetSecurity
     #int TagBytes = 16
     #int SigningKeyBytes = 64
     #int SignatureBytes = 64
-    #int HeaderBytes = 16
+    #int HeaderBytes = 18
     #int ConnectTokenBodyBytes = 92
     #int ConnectTokenWireBytes = 156
     // Bit 7 of the wire channel byte marks an XChaCha20-Poly1305 sealed packet.
@@ -499,7 +499,7 @@ T{
         T.IsTrue(clientCipher.InitClient(cliSec, cliPub, srvPub, salt))
         T.IsTrue(serverCipher.InitServer(srvSec, srvPub, cliPub, salt))
 
-        // Build a valid 16B header + 8B payload.
+        // Build a valid 18B header + 8B payload.
         QuaxelPacketWriter w
         QuaxelPacketHeader hdr
         hdr.Protocol = QuaxelNetConstants.ProtocolVersion
@@ -521,7 +521,7 @@ T{
         T.AreEqual(wireLen, plainLen + QuaxelNetSecurity.TagBytes)
         // Ciphertext must differ from plaintext and carry SealedChannelFlag.
         T.IsTrue((pkt[3] & QuaxelNetSecurity.SealedChannelFlag) != (uint8)0)
-        T.IsTrue(pkt[16] != w.Data[16] || pkt[17] != w.Data[17])
+        T.IsTrue(pkt[18] != w.Data[18] || pkt[19] != w.Data[19])
 
         // Save a copy of the sealed packet to test tampering and replay.
         uint8 [1200] sealedCopy

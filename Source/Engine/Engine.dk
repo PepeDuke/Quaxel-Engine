@@ -17,10 +17,13 @@ QuaxelTraceItem
 // Owns the main loop: startup, message pumping, fixed updates, rendering, teardown.
 QuaxelEngine
 #{
-    // Live resize runs inside the window system's modal loop, so the redraw
-    // handler finds the world here. Set only while the world is being rendered.
-    -void* RenderedWorld
-    -void* RenderedUi
+    // The running game's world and UI. The engine owns them here so that the
+    // redraw handler, which the window system calls during a live resize with
+    // no arguments, can reach them; Rendering says they are being drawn.
+    // Each Run starts them fresh and empties them when it ends.
+    -QuaxelWorld World
+    -QuaxelUi Ui
+    -bool Rendering
     -bool RedrawFailed
     // Reused every frame so ordering the traces allocates nothing.
     -QuaxelTraceItem [] TraceOrder
@@ -40,8 +43,8 @@ QuaxelEngine
     // Runs the game to completion. Returns false if startup or rendering failed.
     bool Run(QuaxelGameInstance& game)
     {
-        QuaxelWorld world()
-        QuaxelUi ui()
+        World = QuaxelWorld()
+        Ui = QuaxelUi()
         PreloadAll = true
         PreloadCursor = 0
         QuaxelPerfLabels perfLabels
@@ -49,22 +52,24 @@ QuaxelEngine
         // Read first: its setup lines (start place, seed) shape the world Prepare builds.
         QuaxelShotDirector shot
         if !shot.Load(game) { return false }
-        bool success = game.Prepare(world)
+        bool success = game.Prepare(World)
         if !success {
             Print("Failed to prepare the initial world")
             // A window kept from a run that restarted closes with this one.
             QuaxelPlatform.CloseWindow()
         }
         if success {
-            ui.Content = game.BuildUi()
-            game.ConfigureUi(ui)
+            Ui.Content = game.BuildUi()
+            game.ConfigureUi(Ui)
             if QuaxelPlatform.SupportsWindowing() {
-                success = RunWindowed(game, world, ui, shot)
+                success = RunWindowed(game, World, Ui, shot)
             } else {
-                RunHeadless(game, world, ui, shot)
+                RunHeadless(game, World, Ui, shot)
             }
         }
-        world.Release()
+        World.Release()
+        World = QuaxelWorld()
+        Ui = QuaxelUi()
         QuaxelPerfRecorder.ForgetLabels()
         game.Stopped()
         if success && shot.Active && !shot.Finished {
@@ -113,6 +118,7 @@ QuaxelEngine
         // First, so a clip the game starts holds its first frame for its full time.
         if !paused {
             world.AdvanceAnimations(dt)
+            game.AnimationsAdvanced(world, dt)
             RunAnimationCalls(game, world)
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.Gameplay)
@@ -220,8 +226,7 @@ QuaxelEngine
         stepper.Configure(frequency, Quaxel.FixedDeltaSeconds())
         stepper.Reset(now)
         uint32 tick = (uint32)0
-        RenderedWorld = &world
-        RenderedUi = &ui
+        Rendering = true
         RedrawFailed = false
         QuaxelPlatform.SetRedrawHandler(RedrawDuringResize)
         QuaxelPlatform.ConsumeWindowStall()
@@ -351,8 +356,7 @@ QuaxelEngine
         QuaxelAudioThread.Stop()
         QuaxelAudioOutput.Close()
         QuaxelPlatform.ClearRedrawHandler()
-        RenderedWorld = null
-        RenderedUi = null
+        Rendering = false
         return success
     }
 
@@ -417,14 +421,12 @@ QuaxelEngine
 
     -RedrawDuringResize()
     {
-        if RenderedWorld == null || RenderedUi == null || RedrawFailed { return }
+        if !Rendering || RedrawFailed { return }
         int width = 0
         int height = 0
         if !QuaxelPlatform.GetWindowSize(width, height) || width == 0 || height == 0 { return }
-        QuaxelWorld* world = (QuaxelWorld*)RenderedWorld
-        QuaxelUi* ui = (QuaxelUi*)RenderedUi
-        ui.Relayout(width, height)
-        if !Render(*world, *ui, width, height) { RedrawFailed = true }
+        Ui.Relayout(width, height)
+        if !Render(World, Ui, width, height) { RedrawFailed = true }
     }
 
     // Most fixed steps of effect simulation recorded in one frame. A longer

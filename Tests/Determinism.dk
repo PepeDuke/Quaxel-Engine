@@ -87,7 +87,9 @@ T{
             }
         }
         T.IsTrue(changed > 0)
-        T.AreEqual(hash, (uint64)15653926804654293691)
+        // Recorded again 2026-12-12 when HashChunk took in kinds and surfaces;
+        // the breaks themselves gave the old number with the old fingerprint.
+        T.AreEqual(hash, (uint64)14565255458354170290)
     }
 
     // Bodies falling, colliding, stacking and going to sleep: positions,
