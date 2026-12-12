@@ -221,7 +221,40 @@ The renderer currently shows the state of the last completed step. In net
 mode the stepper also exposes `Alpha` (the leftover fraction of a step), and
 presentation draws the local player between the previous and current
 predicted states. This removes 60 Hz stepping judder on high refresh-rate
-screens. It's worth having offline too.
+screens. It's worth having offline too. **Not done yet:** Hellfeather
+doesn't override `RenderAlpha`.
+
+### Done (2026-12-12)
+
+* **Engine:** `QuaxelFixedStepper` net mode (catch-up up to 30 steps,
+  `NeedsResync`, ±5% `TimeDilation`, `Alpha`), `QuaxelTickContext`, and
+  `QuaxelLoopbackLink` with `QuaxelNetSimConfig` (latency, jitter, loss,
+  duplication, seed), tested on a toy mover in `Tests/NetLoopback.dk`.
+* **Hellfeather's real client over the loopback link:**
+  `HellfeatherOnlineClient.Loopback` (a tracked `QuaxelLoopbackLink*`)
+  replaces the UDP socket and its clock, and `OnlineClientConnectLoopback`
+  connects with the same handshake and pinned server key.
+* **The server's move step is shared:** `HellfeatherServerMoves.TakeCommand`
+  (Source/Game/MoveStep.dk) starts a dash from her command, then
+  `StepPlayerMove` moves her. `HellfeatherServerMain`, the loopback test and
+  the client's reconciliation all use it.
+* **Test:** `Hellfeather.Loopback.dkp` (`Tests/Loopback/OnlineLoopback.dk`).
+  It runs her real game as the client and a `QuaxelNetServer` with its own
+  copy of the level, in one process, at 150 ms round trip, 10 ms jitter and
+  2% loss. Over 15 s of walking and dashing there are **0 corrections** and
+  0 late commands. A second test makes the server dash her shorter and sees
+  corrections, so the zero is real.
+* **Found and fixed by it:**
+  * The command said Dash whenever she asked, even when her rules refused
+    (not learned, cooldown, mana, frostbite), and the server dashed her
+    anyway. Now it says Dash only on the step her dash started.
+  * Her dash ran along her exact aim, the server's along the aim as sent.
+    Hers now uses the sent aim too.
+  * Reconciliation replayed from her *current* dash timer, and never started
+    a dash. Snapshots carry no timers, so the client keeps its own move state
+    for the last 128 ticks (`PastMoves`). A replay starts from the state at
+    the snapshot's tick, takes each command as the server does, and writes
+    the dash back.
 
 ---
 
@@ -1305,6 +1338,8 @@ Each phase ends with something testable. No phase needs a later one.
 2. **Ticks and loopback.** Net clock mode, tick context, a loopback
    transport with the network simulator, client and server in one process.
    *Done when* movement in loopback at 150 ms / 2% loss shows no corrections.
+   **Done 2026-12-12** (section 4, "Done"). Local-player render interpolation
+   (`RenderAlpha`) is still open.
 3. **Reconciliation and interpolation.** Prediction buffer, replay with
    silent events, visual smoothing, remote interpolation, the desync
    debugger. *Done when* the correction target in section 17 is met in
@@ -1722,6 +1757,13 @@ Sections above describe what is done; this is what isn't.
   resync and the other way round.
 - The first record, as she joins, replaces any item moves she made before it
   arrived; the server does them again and corrects her after.
+- A command that reaches the server too late is replaced by a guess, which
+  starts no dash. Her client dashed, so she is corrected. In loopback at 250 ms
+  round trip, 30 ms jitter and 5% loss that's about 11 corrections in 15 s
+  (none at 150 ms, 10 ms, 2%). A larger lead under jitter would help.
+- On shared ground the server dashes her for the length its own game has,
+  not her runes' (`DashSecondsTotal`), and starts no thrust: a dash rune or a
+  thrust online corrects her. Her area's run has her whole game and is right.
 
 ### Accounts
 
