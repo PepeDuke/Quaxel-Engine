@@ -10,9 +10,9 @@ QuaxelHubParty
     uint32 AreaId
     uint32 QuestId
     uint32 PrereqQuestId
-    int MaxMembers = 4
+    int MaxMembers = 5
     int MemberCount
-    QuaxelPartyMemberView [4] Members
+    QuaxelPartyMemberView [5] Members
     bool Launching
     uint64 LaunchedInstanceId
     bool Active
@@ -105,7 +105,7 @@ QuaxelHubPartyService
         p.AreaId = areaId
         p.QuestId = questId
         p.PrereqQuestId = prereqQuestId
-        p.MaxMembers = 4
+        p.MaxMembers = 5
         p.MemberCount = 1
         p.Members[0].CharacterId = leaderCharId
         p.Members[0].NetId = leaderNetId
@@ -235,7 +235,7 @@ QuaxelHubPartyService
             outView.QuestId = Circles[i].QuestId
             outView.Center = Circles[i].Center
             outView.Radius = Circles[i].Radius
-            outView.MaxMembers = 4
+            outView.MaxMembers = 5
             outView.MemberCount = 0
             outView.Launching = false
             int pIdx = FindPartyIndex(Circles[i].PartyId)

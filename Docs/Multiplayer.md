@@ -781,6 +781,16 @@ which is fine because it's cosmetic.
   `(owner, tick, action seq)`. Enemy projectiles are simulated on clients
   from a spawn event (origin, direction, speed, start tick), forwarded to the
   current time, with no per-tick snapshots.
+* **Party scaling and hybrid loot (2026-12-13):** Co-op instances support
+  up to **5 players**. Enemy max HP scales by `+50%` per additional member
+  (`1.0x` solo → `3.0x` at 5 players), XP is shared within 45 m with a
+  per-kill cap for under-leveled helpers (25% of current level bar per
+  normal/rare kill, 50% per boss kill), and quest credit runs through the
+  ledger per member (`Counts` vs `HelpOnly`). **Loot is hybrid**: enemy kill
+  drops are **personal and instanced** (`OwnerCharacterId = member`, visible
+  and pickable only by that member), while **player-dropped items** thrown
+  onto the ground are **public** (`OwnerCharacterId = 0`, broadcast to all
+  1–5 party members and atomically claimed first-come via the ledger).
 
 ---
 
@@ -796,7 +806,7 @@ which is fine because it's cosmetic.
 * **No combat, no enemies.** The hub server is cheap: movement, emotes, chat
   and interaction. Vendors, stash, trade and crafting are ledger calls.
 * **Group circles:** a trigger volume in the hub. Standing in one joins the
-  party lobby in the party service. The circle shows `2/4 · Act 2 – <quest>`
+  party lobby in the party service. The circle shows `2/5 · Act 2 – <quest>`
   and each member's quest status ("Counts" / "Help only"). The leader starts
   it, the party service asks for an instance server, and everyone is
   teleported (section 9) and handed a connect token for the instance.
@@ -1511,6 +1521,18 @@ Each phase ends with something testable. No phase needs a later one.
    `--unwind-commit` CLI, and multi-restart crash-recovery stress test passing).
 8. **Co-op instances.** Server enemies, lag compensation, scheduled
    effects for enemy hits, predicted projectiles, quest credit per member.
+   **Done 2026-12-13** (party cap raised to **5 players** across engine/hub/UI;
+   compact 32 B/enemy `EnemyState` 20 Hz batched transport + `GroundLoot`
+   codecs in `CoopCodec.dk`; `HellfeatherCoopRuns` shared 1–5 player
+   instances on `HellfeatherSim` with `+50%` HP scaling per extra member
+   (`1.0x`–`3.0x`), 15 Hz staggered AI targeting + 60 Hz movement + wake/sleep,
+   200 ms hard-capped `QuaxelLagCompHistory` hit validation & `HitConfirm`,
+   `QuaxelScheduledEffect` knockback/slow verified at 0 corrections over 150 ms
+   RTT loopback, authoritative projectiles, prerequisite-gated per-member quest
+   credit & capped helper XP, hybrid personal-kill / public-player-drop loot
+   wired into `QuaxelLedgerService`, `/coop` console command, 5-player unit
+   test, live 2-client encrypted UDP `Tests/coop_udp.py` with clean offline
+   `--audit`, and Linux staging deploy verified).
 9. **Web.** WebTransport backend.
 10. **Later.** Gameplay physics bodies with client ownership, validation and
     witnesses (10.4); replay audits (13); multiple worlds per server

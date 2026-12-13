@@ -1,0 +1,499 @@
+// Shared co-op instance wire types and compact binary codecs (Multiplayer.md §§ 9, 11, 13).
+// Covers batched 20 Hz enemy state snapshots (unreliable), instance handoffs,
+// lag-compensated hit confirmations, scheduled movement effects, projectile spawns,
+// and hybrid personal/public ground loot events.
+
+QuaxelEnemyClipTag : uint8
+#@{
+    Idle,
+    Walk,
+    Attack,
+    Hit,
+    Death
+}
+
+QuaxelEnemyWireFlags
+#{
+    #uint8 Awake = 1
+    #uint8 Alive = 2
+    #uint8 Boss = 4
+}
+
+// 30 bytes on the wire; up to 32 enemies fit in one 1200-byte encrypted UDP datagram.
+QuaxelEnemyWireState
+{
+    uint32 NetId
+    uint16 KindIndex
+    vec3 Position
+    vec3 Velocity
+    uint16 Yaw
+    int Health
+    int MaxHealth
+    QuaxelEnemyClipTag Clip
+    uint8 Flags
+}
+
+QuaxelEnemyBatchPacket
+{
+    uint32 ServerTick
+    int Count
+    QuaxelEnemyWireState [32] Enemies
+}
+
+QuaxelInstanceHandoffPacket
+{
+    QuaxelInstanceHandoff Handoff
+    int Realm
+    vec3 Landing
+    uint8 PartyMemberCount
+}
+
+QuaxelGroundLootOp : uint8
+#@{
+    Spawn,
+    Despawn,
+    PickupRequest,
+    PlayerDrop
+}
+
+QuaxelGroundLootFlags
+#{
+    #uint8 IsPublic = 1
+    #uint8 Unidentified = 2
+    #uint8 Plain = 4
+}
+
+QuaxelGroundLootEvent
+{
+    QuaxelGroundLootOp Op = QuaxelGroundLootOp.Spawn
+    uint32 DropId
+    uint16 ItemCode
+    int Amount
+    uint32 ModSeed
+    uint8 Rarity
+    uint8 Flags
+    vec3 Position
+}
+
+QuaxelCoopCodec
+#{
+    -WriteU8(uint8 [256]& buf, int& cur, uint8 v)
+    {
+        buf[cur] = v
+        cur++
+    }
+
+    -WriteU16(uint8 [256]& buf, int& cur, uint16 v)
+    {
+        WriteU8(buf, cur, (uint8)(v & (uint16)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint16)8) & (uint16)255))
+    }
+
+    -WriteU32(uint8 [256]& buf, int& cur, uint32 v)
+    {
+        WriteU8(buf, cur, (uint8)(v & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)8) & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)16) & (uint32)255))
+        WriteU8(buf, cur, (uint8)((v >> (uint32)24) & (uint32)255))
+    }
+
+    -WriteU64(uint8 [256]& buf, int& cur, uint64 v)
+    {
+        WriteU32(buf, cur, (uint32)(v & (uint64)0xFFFFFFFF))
+        WriteU32(buf, cur, (uint32)((v >> (uint64)32) & (uint64)0xFFFFFFFF))
+    }
+
+    -WriteVec3Mm(uint8 [256]& buf, int& cur, vec3 v)
+    {
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v.X * 1000.0))
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v.Y * 1000.0))
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v.Z * 1000.0))
+    }
+
+    -WriteFloatMm(uint8 [256]& buf, int& cur, float v)
+    {
+        WriteU32(buf, cur, (uint32)(int)Math.Round(v * 1000.0))
+    }
+
+    -uint8 ReadU8(uint8 [256]& buf, int& cur)
+    {
+        uint8 v = buf[cur]
+        cur++
+        return v
+    }
+
+    -uint16 ReadU16(uint8 [256]& buf, int& cur)
+    {
+        uint16 lo = (uint16)ReadU8(buf, cur)
+        uint16 hi = (uint16)ReadU8(buf, cur)
+        return lo | (hi << (uint16)8)
+    }
+
+    -uint32 ReadU32(uint8 [256]& buf, int& cur)
+    {
+        uint32 b0 = (uint32)ReadU8(buf, cur)
+        uint32 b1 = (uint32)ReadU8(buf, cur)
+        uint32 b2 = (uint32)ReadU8(buf, cur)
+        uint32 b3 = (uint32)ReadU8(buf, cur)
+        return b0 | (b1 << (uint32)8) | (b2 << (uint32)16) | (b3 << (uint32)24)
+    }
+
+    -uint64 ReadU64(uint8 [256]& buf, int& cur)
+    {
+        uint64 lo = (uint64)ReadU32(buf, cur)
+        uint64 hi = (uint64)ReadU32(buf, cur)
+        return lo | (hi << (uint64)32)
+    }
+
+    -vec3 ReadVec3Mm(uint8 [256]& buf, int& cur)
+    {
+        float x = (float)(int)ReadU32(buf, cur) * 0.001
+        float y = (float)(int)ReadU32(buf, cur) * 0.001
+        float z = (float)(int)ReadU32(buf, cur) * 0.001
+        return vec3(x, y, z)
+    }
+
+    -float ReadFloatMm(uint8 [256]& buf, int& cur)
+    {
+        return (float)(int)ReadU32(buf, cur) * 0.001
+    }
+
+    // Packs up to 32 enemies into an unreliable Server->Client datagram body.
+    bool WriteEnemyBatch(QuaxelPacketWriter& w, QuaxelEnemyBatchPacket pkt)
+    {
+        if pkt.Count < 0 || pkt.Count > 32 { return false }
+        w.WriteU32(pkt.ServerTick)
+        w.WriteU8((uint8)pkt.Count)
+        for i : 0; i < pkt.Count; i++ {
+            QuaxelEnemyWireState e = pkt.Enemies[i]
+            w.WriteU32(e.NetId)
+            w.WriteU16(e.KindIndex)
+            w.WriteI32((int)Math.Round(e.Position.X * 1000.0))
+            w.WriteI32((int)Math.Round(e.Position.Y * 1000.0))
+            w.WriteI32((int)Math.Round(e.Position.Z * 1000.0))
+            w.WriteI16((int16)Math.Clamp((int)Math.Round(e.Velocity.X * 100.0), -32767, 32767))
+            w.WriteI16((int16)Math.Clamp((int)Math.Round(e.Velocity.Y * 100.0), -32767, 32767))
+            w.WriteI16((int16)Math.Clamp((int)Math.Round(e.Velocity.Z * 100.0), -32767, 32767))
+            w.WriteU16(e.Yaw)
+            w.WriteU16((uint16)Math.Clamp(e.Health, 0, 65535))
+            w.WriteU16((uint16)Math.Clamp(e.MaxHealth, 0, 65535))
+            w.WriteU8((uint8)e.Clip)
+            w.WriteU8(e.Flags)
+        }
+        return !w.Overflow
+    }
+
+    bool ReadEnemyBatch(QuaxelPacketReader& r, uint8 [1200]& data, QuaxelEnemyBatchPacket& outPkt)
+    {
+        outPkt.ServerTick = r.ReadU32(data)
+        int count = (int)r.ReadU8(data)
+        if r.Failed || count < 0 || count > 32 { return false }
+        outPkt.Count = count
+        for i : 0; i < count; i++ {
+            QuaxelEnemyWireState e
+            e.NetId = r.ReadU32(data)
+            e.KindIndex = r.ReadU16(data)
+            float px = (float)r.ReadI32(data) * 0.001
+            float py = (float)r.ReadI32(data) * 0.001
+            float pz = (float)r.ReadI32(data) * 0.001
+            e.Position = vec3(px, py, pz)
+            float vx = (float)r.ReadI16(data) * 0.01
+            float vy = (float)r.ReadI16(data) * 0.01
+            float vz = (float)r.ReadI16(data) * 0.01
+            e.Velocity = vec3(vx, vy, vz)
+            e.Yaw = r.ReadU16(data)
+            e.Health = (int)r.ReadU16(data)
+            e.MaxHealth = (int)r.ReadU16(data)
+            uint8 clipRaw = r.ReadU8(data)
+            e.Flags = r.ReadU8(data)
+            if r.Failed || !IsValid((QuaxelEnemyClipTag)clipRaw) { return false }
+            e.Clip = (QuaxelEnemyClipTag)clipRaw
+            outPkt.Enemies[i] = e
+        }
+        return !r.Failed
+    }
+
+    bool EncodeHandoff(QuaxelInstanceHandoffPacket pkt, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU8(outBuf, cur, pkt.Handoff.Valid ? (uint8)1 | (uint8)0)
+        WriteU32(outBuf, cur, pkt.Handoff.PartyId)
+        WriteU32(outBuf, cur, pkt.Handoff.AreaId)
+        WriteU64(outBuf, cur, pkt.Handoff.InstanceId)
+        WriteU64(outBuf, cur, pkt.Handoff.AreaSeed)
+        WriteU64(outBuf, cur, pkt.Handoff.ConnectTokenId)
+        WriteU16(outBuf, cur, pkt.Handoff.TeleportCounter)
+        WriteU32(outBuf, cur, (uint32)pkt.Realm)
+        WriteVec3Mm(outBuf, cur, pkt.Landing)
+        WriteU8(outBuf, cur, pkt.PartyMemberCount)
+        outLen = cur
+        return cur <= 256
+    }
+
+    bool DecodeHandoff(uint8 [256]& buf, int len, QuaxelInstanceHandoffPacket& outPkt)
+    {
+        if len != 52 { return false }
+        int cur = 0
+        outPkt.Handoff.Valid = ReadU8(buf, cur) != (uint8)0
+        outPkt.Handoff.PartyId = ReadU32(buf, cur)
+        outPkt.Handoff.AreaId = ReadU32(buf, cur)
+        outPkt.Handoff.InstanceId = ReadU64(buf, cur)
+        outPkt.Handoff.AreaSeed = ReadU64(buf, cur)
+        outPkt.Handoff.ConnectTokenId = ReadU64(buf, cur)
+        outPkt.Handoff.TeleportCounter = ReadU16(buf, cur)
+        outPkt.Realm = (int)ReadU32(buf, cur)
+        outPkt.Landing = ReadVec3Mm(buf, cur)
+        outPkt.PartyMemberCount = ReadU8(buf, cur)
+        return cur == len
+    }
+
+    bool EncodeHitConfirm(QuaxelHitConfirmEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        uint8 flags = (ev.Hit ? (uint8)1 | (uint8)0) | (ev.Killed ? (uint8)2 | (uint8)0) | (ev.Critical ? (uint8)4 | (uint8)0)
+        WriteU8(outBuf, cur, flags)
+        WriteU32(outBuf, cur, ev.AttackerNetId)
+        WriteU32(outBuf, cur, ev.TargetNetId)
+        WriteU32(outBuf, cur, ev.Tick)
+        WriteU32(outBuf, cur, (uint32)ev.Damage)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeHitConfirm(uint8 [256]& buf, int len, QuaxelHitConfirmEvent& outEv)
+    {
+        if len != 17 { return false }
+        int cur = 0
+        uint8 flags = ReadU8(buf, cur)
+        outEv.Hit = (flags & (uint8)1) != (uint8)0
+        outEv.Killed = (flags & (uint8)2) != (uint8)0
+        outEv.Critical = (flags & (uint8)4) != (uint8)0
+        outEv.AttackerNetId = ReadU32(buf, cur)
+        outEv.TargetNetId = ReadU32(buf, cur)
+        outEv.Tick = ReadU32(buf, cur)
+        outEv.Damage = (int)ReadU32(buf, cur)
+        return cur == len
+    }
+
+    bool EncodeScheduledEffect(QuaxelScheduledEffect ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU8(outBuf, cur, (uint8)ev.Kind)
+        WriteU32(outBuf, cur, ev.TargetNetId)
+        WriteU32(outBuf, cur, ev.StartTick)
+        WriteU32(outBuf, cur, ev.EndTick)
+        WriteFloatMm(outBuf, cur, ev.Amount)
+        WriteVec3Mm(outBuf, cur, ev.Vector)
+        WriteU16(outBuf, cur, ev.TeleportCounter)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeScheduledEffect(uint8 [256]& buf, int len, QuaxelScheduledEffect& outEv)
+    {
+        if len != 31 { return false }
+        int cur = 0
+        uint8 rawKind = ReadU8(buf, cur)
+        if !IsValid((QuaxelScheduledEffectKind)rawKind) { return false }
+        outEv.Kind = (QuaxelScheduledEffectKind)rawKind
+        outEv.TargetNetId = ReadU32(buf, cur)
+        outEv.StartTick = ReadU32(buf, cur)
+        outEv.EndTick = ReadU32(buf, cur)
+        outEv.Amount = ReadFloatMm(buf, cur)
+        outEv.Vector = ReadVec3Mm(buf, cur)
+        outEv.TeleportCounter = ReadU16(buf, cur)
+        return cur == len
+    }
+
+    bool EncodeProjectileSpawn(QuaxelProjectileSpawnEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU32(outBuf, cur, ev.ProjectileNetId)
+        WriteU32(outBuf, cur, ev.OwnerNetId)
+        WriteU32(outBuf, cur, ev.SpawnTick)
+        WriteU8(outBuf, cur, ev.ActionSeq)
+        WriteU8(outBuf, cur, ev.IsEnemyProjectile ? (uint8)1 | (uint8)0)
+        WriteVec3Mm(outBuf, cur, ev.Origin)
+        WriteVec3Mm(outBuf, cur, ev.Direction)
+        WriteFloatMm(outBuf, cur, ev.Speed)
+        WriteFloatMm(outBuf, cur, ev.Radius)
+        WriteFloatMm(outBuf, cur, ev.MaxRange)
+        WriteU32(outBuf, cur, (uint32)ev.Damage)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeProjectileSpawn(uint8 [256]& buf, int len, QuaxelProjectileSpawnEvent& outEv)
+    {
+        if len != 54 { return false }
+        int cur = 0
+        outEv.ProjectileNetId = ReadU32(buf, cur)
+        outEv.OwnerNetId = ReadU32(buf, cur)
+        outEv.SpawnTick = ReadU32(buf, cur)
+        outEv.ActionSeq = ReadU8(buf, cur)
+        outEv.IsEnemyProjectile = ReadU8(buf, cur) != (uint8)0
+        outEv.Origin = ReadVec3Mm(buf, cur)
+        outEv.Direction = ReadVec3Mm(buf, cur)
+        outEv.Speed = ReadFloatMm(buf, cur)
+        outEv.Radius = ReadFloatMm(buf, cur)
+        outEv.MaxRange = ReadFloatMm(buf, cur)
+        outEv.Damage = (int)ReadU32(buf, cur)
+        return cur == len
+    }
+
+    bool EncodeGroundLoot(QuaxelGroundLootEvent ev, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU8(outBuf, cur, (uint8)ev.Op)
+        WriteU32(outBuf, cur, ev.DropId)
+        WriteU16(outBuf, cur, ev.ItemCode)
+        WriteU32(outBuf, cur, (uint32)ev.Amount)
+        WriteU32(outBuf, cur, ev.ModSeed)
+        WriteU8(outBuf, cur, ev.Rarity)
+        WriteU8(outBuf, cur, ev.Flags)
+        WriteVec3Mm(outBuf, cur, ev.Position)
+        outLen = cur
+        return true
+    }
+
+    bool DecodeGroundLoot(uint8 [256]& buf, int len, QuaxelGroundLootEvent& outEv)
+    {
+        if len != 29 { return false }
+        int cur = 0
+        uint8 rawOp = ReadU8(buf, cur)
+        if !IsValid((QuaxelGroundLootOp)rawOp) { return false }
+        outEv.Op = (QuaxelGroundLootOp)rawOp
+        outEv.DropId = ReadU32(buf, cur)
+        outEv.ItemCode = ReadU16(buf, cur)
+        outEv.Amount = (int)ReadU32(buf, cur)
+        outEv.ModSeed = ReadU32(buf, cur)
+        outEv.Rarity = ReadU8(buf, cur)
+        outEv.Flags = ReadU8(buf, cur)
+        outEv.Position = ReadVec3Mm(buf, cur)
+        return cur == len
+    }
+}
+T{
+    CoopCodecsRoundTripCleanly()
+    {
+        // 1. Batched EnemyState (32 enemies fits comfortably under 1200-byte MTU).
+        QuaxelEnemyBatchPacket batch
+        batch.ServerTick = (uint32)900
+        batch.Count = 32
+        for i : 0; i < 32; i++ {
+            batch.Enemies[i].NetId = (uint32)(1000 + i)
+            batch.Enemies[i].KindIndex = (uint16)(i % 8)
+            batch.Enemies[i].Position = vec3((float)i * 1.25, 0.5, -(float)i * 0.75)
+            batch.Enemies[i].Velocity = vec3(1.5, 0.0, -0.5)
+            batch.Enemies[i].Yaw = (uint16)(i * 256)
+            batch.Enemies[i].Health = 120 - i
+            batch.Enemies[i].MaxHealth = 180
+            batch.Enemies[i].Clip = QuaxelEnemyClipTag.Walk
+            batch.Enemies[i].Flags = QuaxelEnemyWireFlags.Awake | QuaxelEnemyWireFlags.Alive
+        }
+        QuaxelPacketWriter w
+        T.IsTrue(QuaxelCoopCodec.WriteEnemyBatch(w, batch))
+        T.IsTrue(w.Length < 1100)
+        QuaxelPacketReader r
+        r.Begin(w.Length)
+        QuaxelEnemyBatchPacket batchOut
+        T.IsTrue(QuaxelCoopCodec.ReadEnemyBatch(r, w.Data, batchOut))
+        T.AreEqual(batchOut.ServerTick, (uint32)900)
+        T.AreEqual(batchOut.Count, 32)
+        T.AreEqual(batchOut.Enemies[31].NetId, (uint32)1031)
+        T.AreEqual(batchOut.Enemies[31].Health, 89)
+        T.AreEqual(batchOut.Enemies[31].Clip, QuaxelEnemyClipTag.Walk)
+
+        uint8 [256] buf
+        int len = 0
+
+        // 2. InstanceHandoff
+        QuaxelInstanceHandoffPacket hp
+        hp.Handoff.Valid = true
+        hp.Handoff.PartyId = (uint32)4
+        hp.Handoff.AreaId = (uint32)2
+        hp.Handoff.InstanceId = (uint64)987654321
+        hp.Handoff.AreaSeed = (uint64)77
+        hp.Handoff.ConnectTokenId = (uint64)55
+        hp.Handoff.TeleportCounter = (uint16)3
+        hp.Realm = 2
+        hp.Landing = vec3(14.5, 1.0, -8.25)
+        hp.PartyMemberCount = (uint8)5
+        T.IsTrue(QuaxelCoopCodec.EncodeHandoff(hp, buf, len))
+        QuaxelInstanceHandoffPacket hpOut
+        T.IsTrue(QuaxelCoopCodec.DecodeHandoff(buf, len, hpOut))
+        T.IsTrue(hpOut.Handoff.Valid)
+        T.AreEqual(hpOut.Handoff.InstanceId, (uint64)987654321)
+        T.AreEqual((int)hpOut.PartyMemberCount, 5)
+        T.IsTrue((hpOut.Landing - hp.Landing).Length() < 0.002)
+
+        // 3. HitConfirm
+        QuaxelHitConfirmEvent hc
+        hc.Hit = true
+        hc.Killed = true
+        hc.Critical = true
+        hc.AttackerNetId = (uint32)2
+        hc.TargetNetId = (uint32)1005
+        hc.Tick = (uint32)412
+        hc.Damage = 74
+        T.IsTrue(QuaxelCoopCodec.EncodeHitConfirm(hc, buf, len))
+        QuaxelHitConfirmEvent hcOut
+        T.IsTrue(QuaxelCoopCodec.DecodeHitConfirm(buf, len, hcOut))
+        T.IsTrue(hcOut.Hit && hcOut.Killed && hcOut.Critical)
+        T.AreEqual(hcOut.Damage, 74)
+
+        // 4. ScheduledEffect
+        QuaxelScheduledEffect se
+        se.Kind = QuaxelScheduledEffectKind.Knockback
+        se.TargetNetId = (uint32)3
+        se.StartTick = (uint32)510
+        se.EndTick = (uint32)511
+        se.Amount = 7.5
+        se.Vector = vec3(0.6, 0.0, 0.8)
+        se.TeleportCounter = (uint16)2
+        T.IsTrue(QuaxelCoopCodec.EncodeScheduledEffect(se, buf, len))
+        QuaxelScheduledEffect seOut
+        T.IsTrue(QuaxelCoopCodec.DecodeScheduledEffect(buf, len, seOut))
+        T.AreEqual(seOut.Kind, QuaxelScheduledEffectKind.Knockback)
+        T.AreEqual(seOut.StartTick, (uint32)510)
+        T.IsTrue(Math.Abs(seOut.Amount - 7.5) < 0.002)
+
+        // 5. ProjectileSpawn
+        QuaxelProjectileSpawnEvent ps
+        ps.ProjectileNetId = (uint32)5001
+        ps.OwnerNetId = (uint32)2
+        ps.SpawnTick = (uint32)600
+        ps.ActionSeq = (uint8)9
+        ps.IsEnemyProjectile = true
+        ps.Origin = vec3(3.0, 1.0, -4.0)
+        ps.Direction = vec3(0.0, 0.0, 1.0)
+        ps.Speed = 16.0
+        ps.Radius = 0.35
+        ps.MaxRange = 22.0
+        ps.Damage = 18
+        T.IsTrue(QuaxelCoopCodec.EncodeProjectileSpawn(ps, buf, len))
+        QuaxelProjectileSpawnEvent psOut
+        T.IsTrue(QuaxelCoopCodec.DecodeProjectileSpawn(buf, len, psOut))
+        T.AreEqual(psOut.ProjectileNetId, (uint32)5001)
+        T.IsTrue(psOut.IsEnemyProjectile)
+        T.AreEqual(psOut.Damage, 18)
+
+        // 6. GroundLoot (personal & public)
+        QuaxelGroundLootEvent gl
+        gl.Op = QuaxelGroundLootOp.Spawn
+        gl.DropId = (uint32)88
+        gl.ItemCode = (uint16)14
+        gl.Amount = 125
+        gl.ModSeed = (uint32)777123
+        gl.Rarity = (uint8)2
+        gl.Flags = QuaxelGroundLootFlags.IsPublic | QuaxelGroundLootFlags.Unidentified
+        gl.Position = vec3(-2.5, 0.0, 6.25)
+        T.IsTrue(QuaxelCoopCodec.EncodeGroundLoot(gl, buf, len))
+        QuaxelGroundLootEvent glOut
+        T.IsTrue(QuaxelCoopCodec.DecodeGroundLoot(buf, len, glOut))
+        T.AreEqual(glOut.DropId, (uint32)88)
+        T.AreEqual(glOut.Amount, 125)
+        T.AreEqual(glOut.Flags, gl.Flags)
+        T.IsTrue((glOut.Position - gl.Position).Length() < 0.002)
+    }
+}

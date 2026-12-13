@@ -58,7 +58,11 @@ QuaxelPacketKind : uint8
     // whether the server's is the same (server to client). The payload is the game's.
     GroundPrint,
     // Hub party, group-circle occupancy, and layer-switch requests/updates.
-    Party
+    Party,
+    // Unreliable 20 Hz batched snapshot of awake co-op enemies.
+    EnemyState,
+    // Reliable co-op ground loot events (personal kill drops and public player drops).
+    GroundLoot
 }
 
 // Common unreliable/reliable packet header with 32-bit ack bitfield (section 16).

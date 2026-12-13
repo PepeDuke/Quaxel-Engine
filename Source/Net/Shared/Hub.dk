@@ -54,6 +54,11 @@ QuaxelPartyMemberView
     bool IsLeader
 }
 
+QuaxelHubLimits
+#{
+    #int MaxPartyMembers = 5
+}
+
 QuaxelGroupCircleView
 {
     uint32 CircleId
@@ -61,7 +66,7 @@ QuaxelGroupCircleView
     uint32 ActNumber
     uint32 QuestId
     int MemberCount
-    int MaxMembers = 4
+    int MaxMembers = 5
     vec3 Center
     float Radius = 3.0
     bool Launching
@@ -110,7 +115,7 @@ QuaxelPartyStatePacket
     uint32 ActNumber
     bool Launching
     int MemberCount
-    QuaxelPartyMemberView [4] Members
+    QuaxelPartyMemberView [5] Members
 }
 
 QuaxelCircleStatusEntry
@@ -346,7 +351,7 @@ QuaxelHubCodec
 
     bool EncodePartyState(QuaxelPartyStatePacket st, uint8 [256]& outBuf, int& outLen)
     {
-        if st.MemberCount < 0 || st.MemberCount > 4 { return false }
+        if st.MemberCount < 0 || st.MemberCount > 5 { return false }
         int cur = 0
         WriteU8(outBuf, cur, (uint8)QuaxelPartyPacketTag.PartyState)
         WriteU32(outBuf, cur, st.PartyId)
@@ -373,7 +378,7 @@ QuaxelHubCodec
         outSt.ActNumber = ReadU32(buf, cur)
         outSt.Launching = ReadU8(buf, cur) != (uint8)0
         int count = (int)ReadU8(buf, cur)
-        if count < 0 || count > 4 || cur + count * 14 != len { return false }
+        if count < 0 || count > 5 || cur + count * 14 != len { return false }
         outSt.MemberCount = count
         for m : 0; m < count; m++ {
             outSt.Members[m].CharacterId = ReadU64(buf, cur)
@@ -477,28 +482,28 @@ T{
         pst.PartyId = (uint32)3
         pst.CircleId = (uint32)2
         pst.ActNumber = (uint32)2
-        pst.MemberCount = 2
-        pst.Members[0].CharacterId = (uint64)10
-        pst.Members[0].NetId = (uint32)1
-        pst.Members[0].QuestStatus = QuaxelQuestCreditStatus.Counts
-        pst.Members[0].IsLeader = true
-        pst.Members[1].CharacterId = (uint64)20
-        pst.Members[1].NetId = (uint32)2
-        pst.Members[1].QuestStatus = QuaxelQuestCreditStatus.HelpOnly
+        pst.MemberCount = 5
+        for m : 0; m < 5; m++ {
+            pst.Members[m].CharacterId = (uint64)(10 * (m + 1))
+            pst.Members[m].NetId = (uint32)(m + 1)
+            pst.Members[m].QuestStatus = m == 1 ? QuaxelQuestCreditStatus.HelpOnly | QuaxelQuestCreditStatus.Counts
+            pst.Members[m].IsLeader = m == 0
+        }
         T.IsTrue(QuaxelHubCodec.EncodePartyState(pst, buf, len))
         QuaxelPartyStatePacket pstOut
         T.IsTrue(QuaxelHubCodec.DecodePartyState(buf, len, pstOut))
-        T.AreEqual(pstOut.MemberCount, 2)
+        T.AreEqual(pstOut.MemberCount, 5)
         T.AreEqual(pstOut.Members[1].QuestStatus, QuaxelQuestCreditStatus.HelpOnly)
+        T.AreEqual(pstOut.Members[4].CharacterId, (uint64)50)
 
         QuaxelCircleStatusPacket cst
         cst.Count = 2
         cst.Circles[0].CircleId = (uint32)1
         cst.Circles[0].PartyId = (uint32)3
         cst.Circles[0].MemberCount = (uint8)2
-        cst.Circles[0].MaxMembers = (uint8)4
+        cst.Circles[0].MaxMembers = (uint8)5
         cst.Circles[1].CircleId = (uint32)2
-        cst.Circles[1].MaxMembers = (uint8)4
+        cst.Circles[1].MaxMembers = (uint8)5
         T.IsTrue(QuaxelHubCodec.EncodeCircleStatus(cst, buf, len))
         QuaxelCircleStatusPacket cstOut
         T.IsTrue(QuaxelHubCodec.DecodeCircleStatus(buf, len, cstOut))

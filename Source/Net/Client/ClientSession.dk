@@ -47,6 +47,9 @@ QuaxelNetClient
     -bool HasPendingSnapshot
     -uint32 PendingSnapshotTick
     -QuaxelNetMoveState PendingSnapshotState
+    -bool HasPendingEnemyBatch
+    -uint32 LastEnemyBatchTick
+    -QuaxelEnemyBatchPacket PendingEnemyBatch
 
     Reset()
     {
@@ -68,6 +71,8 @@ QuaxelNetClient
         DepthSeen = 0
         HasPendingSnapshot = false
         PendingSnapshotTick = (uint32)0
+        HasPendingEnemyBatch = false
+        LastEnemyBatchTick = (uint32)0
         Commands.Reset()
         Prediction.Reset()
         Entities.Clear()
@@ -437,6 +442,16 @@ QuaxelNetClient
                 }
                 return true
 
+            case QuaxelPacketKind.EnemyState:
+                QuaxelEnemyBatchPacket batch
+                if !QuaxelCoopCodec.ReadEnemyBatch(reader, openBuf, batch) { return false }
+                if batch.ServerTick >= LastEnemyBatchTick {
+                    LastEnemyBatchTick = batch.ServerTick
+                    PendingEnemyBatch = batch
+                    HasPendingEnemyBatch = true
+                }
+                return true
+
             case QuaxelPacketKind.Disconnect:
                 State = QuaxelNetConnectionState.Disconnected
                 return true
@@ -451,6 +466,15 @@ QuaxelNetClient
     {
         if State != QuaxelNetConnectionState.Connected { return (uint32)0 }
         return Reliable.Enqueue(kind, data, length)
+    }
+
+    // Consumes the most recent server co-op enemy state batch if one arrived.
+    bool ConsumeEnemyBatch(QuaxelEnemyBatchPacket& outBatch)
+    {
+        if !HasPendingEnemyBatch { return false }
+        outBatch = PendingEnemyBatch
+        HasPendingEnemyBatch = false
+        return true
     }
 
     // Sends or resends any due reliable messages over the loopback link.
@@ -610,6 +634,16 @@ QuaxelNetClient
                 uint16 fIdx = (uint16)0
                 if !ChunkReceiver.ReadFragment(reader, openBuf, tid, fIdx) { return false }
                 SendChunkAck(tid, fIdx, link)
+                return true
+
+            case QuaxelPacketKind.EnemyState:
+                QuaxelEnemyBatchPacket batch
+                if !QuaxelCoopCodec.ReadEnemyBatch(reader, openBuf, batch) { return false }
+                if batch.ServerTick >= LastEnemyBatchTick {
+                    LastEnemyBatchTick = batch.ServerTick
+                    PendingEnemyBatch = batch
+                    HasPendingEnemyBatch = true
+                }
                 return true
 
             case QuaxelPacketKind.Disconnect:

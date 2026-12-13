@@ -311,6 +311,74 @@ QuaxelNetServer
         return queued
     }
 
+    float PeerRttMs(uint32 clientId)
+    {
+        int slot = FindPeerSlot(clientId)
+        if slot < 0 || !Peers[slot].Acks.HasRtt { return 0.0 }
+        return Peers[slot].Acks.RoundTripMs
+    }
+
+    int PeerCommandLeadTicks(uint32 clientId)
+    {
+        int slot = FindPeerSlot(clientId)
+        if slot < 0 { return 6 }
+        int rttTicks = Peers[slot].Acks.HasRtt ? (int)Math.Ceil((double)Peers[slot].Acks.RoundTripMs / 16.6667) | 2
+        int depth = Peers[slot].Commands.Depth()
+        int lead = rttTicks + depth + 2
+        return Math.Clamp(lead, 4, 24)
+    }
+
+    // Sends a sealed unreliable 20 Hz batch of awake co-op enemies over UDP.
+    bool SendEnemyBatchUdp(uint32 clientId, QuaxelEnemyBatchPacket batch, double nowSeconds, QuaxelPacketOutbox& outbox)
+    {
+        int slot = FindPeerSlot(clientId)
+        if slot < 0 || !Peers[slot].Active || Peers[slot].State != QuaxelNetConnectionState.Connected { return false }
+        if !Peers[slot].RemoteEndpoint.IsValid() { return false }
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.EnemyState
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakePeerSequence(slot)
+        header.Ack = Peers[slot].LastRemoteSequence
+        header.AckBits = Peers[slot].RemoteAckBits
+        writer.WriteHeader(header)
+        if !QuaxelCoopCodec.WriteEnemyBatch(writer, batch) { return false }
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealPeerOutgoing(slot, writer, header.Sequence, wireBuf, wireLen, nowSeconds) { return false }
+        Peers[slot].Acks.RecordSent(header.Sequence, nowSeconds)
+        outbox.Push(Peers[slot].RemoteEndpoint, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
+        return true
+    }
+
+    // Sends a sealed unreliable batch of awake co-op enemies over loopback.
+    bool SendEnemyBatch(uint32 clientId, QuaxelEnemyBatchPacket batch, QuaxelLoopbackLink& link)
+    {
+        int slot = FindPeerSlot(clientId)
+        if slot < 0 || !Peers[slot].Active || Peers[slot].State != QuaxelNetConnectionState.Connected { return false }
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.EnemyState
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakePeerSequence(slot)
+        header.Ack = Peers[slot].LastRemoteSequence
+        header.AckBits = Peers[slot].RemoteAckBits
+        writer.WriteHeader(header)
+        if !QuaxelCoopCodec.WriteEnemyBatch(writer, batch) { return false }
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealPeerOutgoing(slot, writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { return false }
+        Peers[slot].Acks.RecordSent(header.Sequence, link.NowSeconds)
+        link.SendToClient(Peers[slot].ClientId, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
+        return true
+    }
+
     // Pops the next in-order reliable message received from `clientId`.
     bool PopReliable(uint32 clientId, QuaxelReliableMessage& outMsg)
     {
