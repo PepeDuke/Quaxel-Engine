@@ -28,6 +28,34 @@ QuaxelAssets
         return true
     }
 
+    // A model built by code rather than read, kept in the world's library
+    // under a key (KeepBuilt): its volume where the library's copy now is in
+    // world, or -1 when there is no library or nothing kept under key.
+    int KeptBuilt(QuaxelWorld& world, string key)
+    {
+        lib : world.Library
+        if lib == null { return -1 }
+        int at = lib.Find(key)
+        int volume = -1
+        int animation = -1
+        if at < 0 || !lib.CopyInto(world, at, volume, animation) { return -1 }
+        CopiedLoads++
+        return volume
+    }
+
+    // Keeps what code just built in world (its volumes from first on, volume
+    // the one it gave) under key, so the next world gets it with KeptBuilt.
+    // Building must make the same volumes every time.
+    bool KeepBuilt(QuaxelWorld& world, string key, int first, int volume)
+    {
+        lib : world.Library
+        if lib == null || lib.Find(key) >= 0 { return false }
+        int count = world.VolumeCount - first
+        if count <= 0 || volume < first { return false }
+        lib.Keep(world, key, first, count, volume, -1, true)
+        return true
+    }
+
     // Paths are relative to the working directory or any of its nearest parents,
     // so a game finds its assets when run from its build output directory.
     -bool OpenNearby(file& source, string path, string& resolved)

@@ -388,10 +388,10 @@ QuaxelTerrain
 
         for p : 0; p < nodes.Len; p++ {
             int pNode = nodes[p]
-            int pVol = world.VolumeOf(pNode)
-            ivec3 cells = world.VolumeCells(pVol)
+            int pVol = PlacementVolumeOf(world, placements[p], pNode)
+            ivec3 cells = CellsOf(world, pVol)
             if cells.X <= 0 || cells.Y <= 0 || cells.Z <= 0 { continue }
-            mat4 volModel = world.VolumeModel(pNode)
+            mat4 volModel = PlacementVolumeModel(world, placements[p], pNode)
             if Math.Abs(volModel.Determinant()) < 0.0000001 { continue }
             float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)cells.Y
             if vox <= 0.0001 { continue }
@@ -408,10 +408,10 @@ QuaxelTerrain
                 int vy = (int)Math.Floor(fy)
                 int vz = (int)Math.Floor(fz)
                 if vx < 0 || vy < 0 || vz < 0 || vx >= cells.X || vy >= cells.Y || vz >= cells.Z { continue }
-                if world.GetVoxel(pVol, vx, vy, vz) < 0 { continue }
+                if VoxelOf(world, pVol, vx, vy, vz) < 0 { continue }
                 vec3 normal = vec3(0.0, 1.0, 0.0)
                 float pen = vox * 0.5
-                if world.GetVoxel(pVol, vx, vy + 1, vz) < 0 && body.Position.Y >= pt.Y {
+                if VoxelOf(world, pVol, vx, vy + 1, vz) < 0 && body.Position.Y >= pt.Y {
                     normal = vec3(0.0, 1.0, 0.0)
                     pen = ((float)(vy + 1) - fy) * vox
                 } else {

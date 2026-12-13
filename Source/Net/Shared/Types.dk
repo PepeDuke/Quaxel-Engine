@@ -53,6 +53,18 @@ QuaxelNetEndpoint
         }
         return true
     }
+
+    // Same IP address regardless of UDP port (for per-IP rate limiting and caps).
+    bool SameAddress(QuaxelNetEndpoint other)
+    {
+        if Family != other.Family { return false }
+        int count = Family == (uint8)4 ? 4 | (Family == (uint8)6 ? 16 | 0)
+        if count == 0 { return false }
+        for i : 0; i < count; i++ {
+            if Address[i] != other.Address[i] { return false }
+        }
+        return true
+    }
 }
 #{
     QuaxelNetEndpoint LoopbackV4(uint16 port)

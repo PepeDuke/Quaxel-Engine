@@ -170,6 +170,7 @@ QuaxelTerrain
         EditedNodeIds.Clear()
         EditedNodeVolumes.Clear()
         EditedNodeTemplates.Clear()
+        ForgetBreaks()
     }
 
     ResetDestructionForNewWorld(QuaxelWorld& world)
@@ -186,6 +187,7 @@ QuaxelTerrain
         EditedNodeVolumes.Clear()
         EditedNodeTemplates.Clear()
         EditedPlacementPool.ResetForNewWorld()
+        ForgetBreaks()
     }
 
     -float DestructCellHash(int x, int y, int z)
@@ -333,6 +335,8 @@ QuaxelTerrain
     -int EnsureEditablePlacement(QuaxelWorld& world, int placementIndex)
     {
         QuaxelTerrainPlacement p = PlacementAt(placementIndex)
+        // Undrawn ground breaks into a copy of its own, not a world volume.
+        if !DrawVoxels { return BreakPlacement(world, placementIndex, MaxEditedPlacements) }
         if p.ShownVolume >= 0 { return p.ShownVolume }
         EditedPlacementPool.Capacity = MaxEditedPlacements
         ivec3 dims = world.VolumeCells(p.Volume)
@@ -660,10 +664,10 @@ QuaxelTerrain
     // cells (y <= 2 and resting on terrain). Guarantees 100% of unanchored
     // islands are erased from activeVol (zero floating voxels ever), spawning
     // rigid-body clumps largest-first and turning overflow/twigs into particles.
-    -int DetachUnsupportedIslands(QuaxelWorld& world, int parentNode, int activeVol, QuaxelDestructibleMaterial mat, QuaxelBreakRequest req, int maxClumps, bool recordMap, QuaxelDetachedClumpMap& clumpMap)
+    -int DetachUnsupportedIslands(QuaxelWorld& world, int parentNode, int placement, int activeVol, QuaxelDestructibleMaterial mat, QuaxelBreakRequest req, int maxClumps, bool recordMap, QuaxelDetachedClumpMap& clumpMap)
     {
         if !mat.StructuralCollapse || !mat.AnchoredToGround { return 0 }
-        QuaxelVolumeBounds tight = world.TightVolumeBounds(activeVol)
+        QuaxelVolumeBounds tight = TightOf(world, activeVol)
         if !tight.Occupied { return 0 }
         ivec3 dims = tight.Dims
         int spanX = tight.High.X - tight.Low.X
@@ -671,9 +675,9 @@ QuaxelTerrain
         int spanZ = tight.High.Z - tight.Low.Z
         if spanX <= 0 || spanY <= 0 || spanZ <= 0 { return 0 }
 
-        mat4 volModel = world.VolumeModel(parentNode)
+        mat4 volModel = CarvedVolumeModel(world, parentNode, placement)
         if Math.Abs(volModel.Determinant()) < 0.0000001 { return 0 }
-        quat worldOrient = world.RotationFromMatrix(world.ModelMatrix(parentNode))
+        quat worldOrient = world.RotationFromMatrix(CarvedModel(world, parentNode, placement))
         float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)dims.Y
         if vox <= 0.0001 { return 0 }
         vec3 centerW = vec3(volModel[3][0], volModel[3][1], volModel[3][2])
@@ -692,11 +696,11 @@ QuaxelTerrain
             for y : tight.Low.Y; y < tight.High.Y; y++ {
                 int gy = y - tight.Low.Y
                 for x : tight.Low.X; x < tight.High.X; x++ {
-                    if world.VolumeBlockOccupancy(activeVol, x, y, z, 8) == 0 {
+                    if OccupancyOf(world, activeVol, x, y, z, 8) == 0 {
                         x = (x / 8) * 8 + 7
                         continue
                     }
-                    if world.GetVoxel(activeVol, x, y, z) < 0 { continue }
+                    if VoxelOf(world, activeVol, x, y, z) < 0 { continue }
                     int gx = x - tight.Low.X
                     int cellIdx = gx + spanX * (gy + spanY * gz)
                     bool anchored = false
@@ -787,13 +791,13 @@ QuaxelTerrain
                 int cx = tight.Low.X + gx
                 int cy = tight.Low.Y + gy
                 int cz = tight.Low.Z + gz
-                int color = world.GetVoxel(activeVol, cx, cy, cz)
+                int color = VoxelOf(world, activeVol, cx, cy, cz)
                 if color >= 0 {
                     allX += cx
                     allY += cy
                     allZ += cz
                     allC += color
-                    world.SetVoxel(activeVol, cx, cy, cz, -1)
+                    SetVoxelOf(world, activeVol, cx, cy, cz, -1)
                 }
                 if mat.Connect26 {
                     for oz : -1; oz <= 1; oz++ {
@@ -893,7 +897,7 @@ QuaxelTerrain
     {
         outClumpIdx = -1
         if activeVol >= 0 {
-            ivec3 dims = world.VolumeCells(activeVol)
+            ivec3 dims = CellsOf(world, activeVol)
             if dims.X > 0 && dims.Y > 0 && dims.Z > 0 {
                 int cx = (int)Math.Floor(anchorVoxel.X)
                 int cy = (int)Math.Floor(anchorVoxel.Y)
@@ -908,7 +912,7 @@ QuaxelTerrain
                 for z : z0; z <= z1; z++ {
                     for y : y0; y <= y1; y++ {
                         for x : x0; x <= x1; x++ {
-                            if world.GetVoxel(activeVol, x, y, z) >= 0 { return -1 }
+                            if VoxelOf(world, activeVol, x, y, z) >= 0 { return -1 }
                         }
                     }
                 }
@@ -1103,7 +1107,7 @@ QuaxelTerrain
         } else if world.Has(parentNode, QuaxelComponents.AudioSource) {
             bool parentEmpty = activeVol < 0
             if !parentEmpty {
-                QuaxelVolumeBounds tb = world.TightVolumeBounds(activeVol)
+                QuaxelVolumeBounds tb = TightOf(world, activeVol)
                 parentEmpty = !tb.Occupied
             }
             if parentEmpty { world.RemoveAudioSource(parentNode) }
@@ -1112,15 +1116,32 @@ QuaxelTerrain
 
     // Carves a single voxel node (terrain placement or standalone ECS node),
     // detaches unsupported islands, and reconciles all ECS attachments.
-    -bool CarveVoxelNode(QuaxelWorld& world, int node, int activeVol, QuaxelDestructibleMaterial mat, QuaxelBreakRequest req, vec3 minW, vec3 maxW, int& clumpBudgetRemaining, QuaxelBreakResult& result, vec3& hitSum, int& hitSamples, bool& outBecameEmpty)
+    // A carved thing's VolumeModel: a placement's (PlacementVolumeModel, with
+    // or without a node), or a node's when placement is -1.
+    -mat4 CarvedVolumeModel(QuaxelWorld& world, int node, int placement)
+    {
+        if placement >= 0 { return PlacementVolumeModel(world, placement, node) }
+        return world.VolumeModel(node)
+    }
+
+    // A carved thing's ModelMatrix, the same way.
+    -mat4 CarvedModel(QuaxelWorld& world, int node, int placement)
+    {
+        if placement >= 0 { return PlacementModel(world, placement, node) }
+        return world.ModelMatrix(node)
+    }
+
+    // Carves a node's voxels, or a placement's (placement >= 0), which on
+    // undrawn ground has no node (0).
+    -bool CarveVoxelNode(QuaxelWorld& world, int node, int placement, int activeVol, QuaxelDestructibleMaterial mat, QuaxelBreakRequest req, vec3 minW, vec3 maxW, int& clumpBudgetRemaining, QuaxelBreakResult& result, vec3& hitSum, int& hitSamples, bool& outBecameEmpty)
     {
         outBecameEmpty = false
-        ivec3 dims = world.VolumeCells(activeVol)
+        ivec3 dims = CellsOf(world, activeVol)
         if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return false }
-        mat4 volModel = world.VolumeModel(node)
+        mat4 volModel = CarvedVolumeModel(world, node, placement)
         if Math.Abs(volModel.Determinant()) < 0.0000001 { return false }
         mat4 invVol = volModel.Inverse()
-        quat worldOrient = world.RotationFromMatrix(world.ModelMatrix(node))
+        quat worldOrient = world.RotationFromMatrix(CarvedModel(world, node, placement))
         float vox = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)dims.Y
         if vox <= 0.0001 { return false }
         vec3 centerW = vec3(volModel[3][0], volModel[3][1], volModel[3][2])
@@ -1161,15 +1182,15 @@ QuaxelTerrain
         for z : z0; z <= z1; z++ {
             for y : y0; y <= y1; y++ {
                 for x : x0; x <= x1; x++ {
-                    if world.VolumeBlockOccupancy(activeVol, x, y, z, 8) == 0 {
+                    if OccupancyOf(world, activeVol, x, y, z, 8) == 0 {
                         x = (x / 8) * 8 + 7
                         continue
                     }
-                    int color = world.GetVoxel(activeVol, x, y, z)
+                    int color = VoxelOf(world, activeVol, x, y, z)
                     if color < 0 { continue }
                     vec3 cellW = VoxelCenterWorld(volModel, dims, (float)x + 0.5, (float)y + 0.5, (float)z + 0.5)
                     if !PointInBreakRequest(req, cellW, DestructCellHash(x, y, z)) { continue }
-                    world.SetVoxel(activeVol, x, y, z, -1)
+                    SetVoxelOf(world, activeVol, x, y, z, -1)
                     carvedX += x
                     carvedY += y
                     carvedZ += z
@@ -1188,7 +1209,7 @@ QuaxelTerrain
         bool trackAttachments = HasAnyNodeAttachments(world, node)
         QuaxelDetachedClumpMap clumpMap
 
-        int detached = DetachUnsupportedIslands(world, node, activeVol, mat, req, clumpBudgetRemaining, trackAttachments, clumpMap)
+        int detached = DetachUnsupportedIslands(world, node, placement, activeVol, mat, req, clumpBudgetRemaining, trackAttachments, clumpMap)
         result.ClumpsSpawned += detached
         clumpBudgetRemaining = Math.Max(0, clumpBudgetRemaining - detached)
 
@@ -1215,23 +1236,25 @@ QuaxelTerrain
             ReconcileNodeAttachments(world, node, activeVol, dims, req, mat, clumpMap)
         }
 
-        QuaxelVolumeBounds remaining = world.TightVolumeBounds(activeVol)
+        QuaxelVolumeBounds remaining = TightOf(world, activeVol)
         if !remaining.Occupied {
             outBecameEmpty = true
-            world.StopEffectsOnNode(node)
-            world.RemovePointLight(node)
-            world.RemoveAudioSource(node)
-            world.SetHidden(node, true)
+            if node != 0 {
+                world.StopEffectsOnNode(node)
+                world.RemovePointLight(node)
+                world.RemoveAudioSource(node)
+                world.SetHidden(node, true)
+            }
         }
         return true
     }
 
     // Quick touch test before allocating a CoW edited volume for a placement/node.
-    -bool NodeTouchesBreakRequest(QuaxelWorld& world, int node, int curVol, QuaxelBreakRequest req, vec3 minW, vec3 maxW)
+    -bool NodeTouchesBreakRequest(QuaxelWorld& world, int node, int placement, int curVol, QuaxelBreakRequest req, vec3 minW, vec3 maxW)
     {
-        ivec3 dims = world.VolumeCells(curVol)
+        ivec3 dims = CellsOf(world, curVol)
         if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return false }
-        mat4 volModel = world.VolumeModel(node)
+        mat4 volModel = CarvedVolumeModel(world, node, placement)
         if Math.Abs(volModel.Determinant()) < 0.0000001 { return false }
         mat4 invVol = volModel.Inverse()
         int x0 = dims.X
@@ -1263,11 +1286,11 @@ QuaxelTerrain
         for z : z0; z <= z1; z++ {
             for y : y0; y <= y1; y++ {
                 for x : x0; x <= x1; x++ {
-                    if world.VolumeBlockOccupancy(curVol, x, y, z, 8) == 0 {
+                    if OccupancyOf(world, curVol, x, y, z, 8) == 0 {
                         x = (x / 8) * 8 + 7
                         continue
                     }
-                    if world.GetVoxel(curVol, x, y, z) < 0 { continue }
+                    if VoxelOf(world, curVol, x, y, z) < 0 { continue }
                     vec3 cellW = VoxelCenterWorld(volModel, dims, (float)x + 0.5, (float)y + 0.5, (float)z + 0.5)
                     if PointInBreakRequest(req, cellW, DestructCellHash(x, y, z)) { return true }
                 }
@@ -1303,13 +1326,14 @@ QuaxelTerrain
             if (req.TargetFlags & mat.MaterialFlags) == 0 { continue }
             if req.BreakPower < mat.Hardness { continue }
 
-            int curVol = world.VolumeOf(pNode)
-            if !NodeTouchesBreakRequest(world, pNode, curVol, req, minW, maxW) { continue }
+            int curVol = PlacementVolumeOf(world, pIdx, pNode)
+            if !NodeTouchesBreakRequest(world, pNode, pIdx, curVol, req, minW, maxW) { continue }
             int activeVol = EnsureEditablePlacement(world, pIdx)
-            if activeVol < 0 { continue }
+            // -1 is none; -2 and below name breaks of undrawn ground (VoxelOf).
+            if activeVol == -1 { continue }
 
             bool becameEmpty = false
-            if CarveVoxelNode(world, pNode, activeVol, mat, req, minW, maxW, clumpBudgetRemaining, result, hitSum, hitSamples, becameEmpty) {
+            if CarveVoxelNode(world, pNode, pIdx, activeVol, mat, req, minW, maxW, clumpBudgetRemaining, result, hitSum, hitSamples, becameEmpty) {
                 if becameEmpty { Placements[pIdx].Destroyed = true }
                 // Refresh collision footprint AFTER structural detachment & hiding!
                 RefreshPlacementFootprint(world, pIdx)
@@ -1328,13 +1352,13 @@ QuaxelTerrain
             if req.BreakPower < mat.Hardness { continue }
 
             int curVol = world.VolumeOf(id)
-            if !NodeTouchesBreakRequest(world, id, curVol, req, minW, maxW) { continue }
+            if !NodeTouchesBreakRequest(world, id, -1, curVol, req, minW, maxW) { continue }
             int unusedTmpl = -1
             int activeVol = EnsureEditableNode(world, id, unusedTmpl)
             if activeVol < 0 { continue }
 
             bool becameEmpty = false
-            CarveVoxelNode(world, id, activeVol, mat, req, minW, maxW, clumpBudgetRemaining, result, hitSum, hitSamples, becameEmpty)
+            CarveVoxelNode(world, id, -1, activeVol, mat, req, minW, maxW, clumpBudgetRemaining, result, hitSum, hitSamples, becameEmpty)
         }
 
         // 2. Carve destructible topsoil on Open ground (1 layer) and Mountain crust
@@ -1766,6 +1790,77 @@ T{
         QuaxelBreakResult exhausted = terrain.ApplyBreak(world, blast)
         T.AreEqual(terrain.ColumnHeight(mCol, mRow), origH - 4)
         T.AreEqual(terrain.ColumnKind(mCol, mRow), QuaxelTerrainKind.Mountain)
+    }
+
+    // Undrawn ground (a server's) has no placement nodes and breaks into
+    // copies of its own, not world volumes, cutting just what drawn ground does.
+    UndrawnGroundBreaksAsRecordsLikeDrawnGround()
+    {
+        int [2] removed
+        for pass : 0; pass < 2; pass++ {
+            bool drawn = pass == 0
+            QuaxelWorld world()
+            int pillarVol = world.CreateVolume(8, 28, 8)
+            for y : 0; y < 28; y++ | x : 2; x < 6; x++ | z : 2; z < 6; z++ {
+                world.SetVoxel(pillarVol, x, y, z, 0x8b5a2b)
+            }
+            QuaxelDestructTestTerrain terrain()
+            terrain.PillarVolume = pillarVol
+            terrain.DrawVoxels = drawn
+            terrain.SpawnDebris = false
+            QuaxelTerrainConfig config
+            config.Seed = (uint)33
+            T.IsTrue(terrain.Configure(config))
+            T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+            if !drawn { T.AreEqual(world.NodeCount, 0) }
+            int targetIdx = -1
+            for i : 0; i < terrain.Placements.Len && targetIdx < 0; i++ {
+                if terrain.Placements[i].Volume == pillarVol && terrain.PlacementResident((int)i) { targetIdx = (int)i }
+            }
+            T.IsTrue(targetIdx >= 0)
+            QuaxelTransform pose = terrain.PlacementPose(targetIdx)
+            vec3 pCenter = pose.Position
+            T.IsTrue(terrain.IsBlocked(pCenter.X, pCenter.Z))
+            terrain.RegisterDestructibleVolume(pillarVol, QuaxelDestructibleMaterial.Wood())
+            int volumesBefore = world.VolumeCount
+            QuaxelBreakRequest cut
+            cut.Shape = QuaxelBreakShape.Capsule
+            cut.Origin = pCenter + vec3(-0.6, 0.0, 0.0)
+            cut.End = pCenter + vec3(0.6, 0.0, 0.0)
+            cut.Radius = 0.24
+            cut.BreakPower = 24
+            cut.TargetFlags = QuaxelVoxelMaterial.Wood | QuaxelVoxelMaterial.Debris
+            cut.CarveNoise = 0.05
+            cut.CarveToDebris = false
+            QuaxelBreakResult res = terrain.ApplyBreak(world, cut)
+            T.IsTrue(res.HitAnything)
+            removed[pass] = res.VoxelsRemoved
+            QuaxelTerrainPlacement updated = terrain.PlacementAt(targetIdx)
+            int shown = terrain.ShownVolumeOf(targetIdx)
+            if drawn { T.IsTrue(updated.ShownVolume >= 0) }
+            else {
+                T.IsTrue(updated.Broken >= 0)
+                T.AreEqual(updated.ShownVolume, -1)
+                T.AreEqual(world.VolumeCount, volumesBefore)
+                T.AreEqual(world.NodeCount, 0)
+            }
+            T.AreEqual(world.GetVoxel(pillarVol, 3, 25, 3), 0x8b5a2b)
+            T.AreEqual(terrain.VoxelOf(world, shown, 3, 1, 3), 0x8b5a2b)
+            T.IsFalse(terrain.SegmentHitsPlacementVoxel(world, cut.Origin, cut.End, 0.05))
+            // Smashed whole, it no longer blocks the way.
+            QuaxelBreakRequest smash
+            smash.Shape = QuaxelBreakShape.Sphere
+            smash.Origin = pCenter
+            smash.Radius = 3.0
+            smash.BreakPower = 80
+            smash.TargetFlags = QuaxelVoxelMaterial.All
+            terrain.ApplyBreak(world, smash)
+            QuaxelTerrainPlacement smashed = terrain.PlacementAt(targetIdx)
+            T.IsTrue(smashed.Destroyed)
+            T.IsFalse(terrain.IsBlocked(pCenter.X, pCenter.Z))
+        }
+        T.AreEqual(removed[0], removed[1])
+        T.IsTrue(removed[0] > 0)
     }
 
     DestroyingPlacementClearsFootprintAndOpensWalkableGround()

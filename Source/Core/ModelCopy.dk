@@ -18,6 +18,19 @@ QuaxelVoxelVolume
         made.Size = Size
         return made
     }
+
+    // The same sockets, shading flag and bounds, with no voxels: what a
+    // world keeps of a volume it shares with a library (QuaxelWorld.ShareVolume).
+    QuaxelVoxelVolume Hollow()
+    {
+        QuaxelVoxelVolume made
+        for s : Sockets { made.Sockets += s }
+        made.CachedAo = CachedAo
+        made.PayloadStart = PayloadStart
+        made.Center = Center
+        made.Size = Size
+        return made
+    }
 }
 
 QuaxelModelPrint
@@ -124,6 +137,74 @@ QuaxelWorld
     // and each load reads its file (see QuaxelModelLibrary). An alias: when
     // the library goes away this turns null and loads read files again.
     QuaxelModelLibrary* Library
+    // For each volume shared with the library, the library's volume whose
+    // voxels it reads (-1 for a volume of its own). Shorter than Volumes
+    // when the last ones are its own. A shared volume keeps only its
+    // sockets and bounds here (Hollow); reads of its voxels go to the
+    // library, and the first write makes it a copy of its own (OwnVolume).
+    // Many worlds built from the same models then hold their voxels once.
+    -int [] VolumeShares
+
+    int SharedVolume(int index)
+    {
+        if index < 0 || index >= VolumeShares.Len { return -1 }
+        return VolumeShares[index]
+    }
+
+    // This volume reads the library's volume kept; its voxels here go.
+    ShareVolume(int index, int kept)
+    {
+        while VolumeShares.Len <= index { VolumeShares += -1 }
+        Volumes[index] = Volumes[index].Hollow()
+        VolumeShares[index] = kept
+    }
+
+    // Before a write: a shared volume becomes a copy of its own.
+    OwnVolume(int index)
+    {
+        int shared = SharedVolume(index)
+        if shared < 0 { return }
+        lib : Library
+        if lib {
+            Volumes[index] = lib.CopyKept(shared)
+        }
+        VolumeShares[index] = -1
+        VolumeDirty[index] = true
+    }
+
+    // Before the volume is replaced whole: it stops sharing, copying nothing.
+    StopSharing(int index)
+    {
+        if SharedVolume(index) >= 0 { VolumeShares[index] = -1 }
+    }
+
+    // How many volumes read the library's voxels.
+    int SharedVolumeCount()
+    {
+        int n = 0
+        for s : VolumeShares {
+            if s >= 0 { n++ }
+        }
+        return n
+    }
+
+    // An exact copy of a volume: from the library for a shared one.
+    QuaxelVoxelVolume VolumeCopy(int index)
+    {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { return lib.CopyKept(shared) }
+        return Volumes[index].Copy()
+    }
+
+    // A volume's fingerprint, read from the library for a shared one.
+    uint64 VolumeFingerprint(int index, uint64 hash)
+    {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { return lib.KeptFingerprint(shared, hash) }
+        return Volumes[index].Fingerprint(hash)
+    }
 
     // Appends a copy of a model another world loaded: count volumes from
     // first, and its animation (-1 for none), whose frames show those volumes.
@@ -132,7 +213,7 @@ QuaxelWorld
     {
         int shift = (int)Volumes.Len - first
         for v : first; v < first + count; v++ {
-            made : from.Volumes[v].Copy()
+            made : from.VolumeCopy(v)
             Volumes += ::made
             UploadRevisions += 0
             VolumeHandles += -1
@@ -149,18 +230,22 @@ QuaxelWorld
         return first + shift
     }
 
-    // The same copy the other way: appended to another world, from this one.
+    // The same model the other way: appended to another world, from this
+    // one, which is its library's store (QuaxelModelLibrary.Store): the new
+    // volumes share the store's voxels (ShareVolume).
     int CopyModelInto(QuaxelWorld& to, int first, int count, int animation, int& outAnimation)
     {
         int shift = (int)to.Volumes.Len - first
         for v : first; v < first + count; v++ {
-            made : Volumes[v].Copy()
+            made : Volumes[v].Hollow()
             to.Volumes += ::made
             to.UploadRevisions += 0
             to.VolumeHandles += -1
             to.VolumeDirty += true
             to.VolumeHeld += false
             to.VolumePreload += VolumePreload[v]
+            while to.VolumeShares.Len < to.Volumes.Len - 1 { to.VolumeShares += -1 }
+            to.VolumeShares += v
         }
         outAnimation = -1
         if animation >= 0 {
@@ -171,10 +256,13 @@ QuaxelWorld
         return first + shift
     }
 
+    QuaxelVoxelVolume VolumeClone(int index) { return Volumes[index].Clone() }
+
     // Empties a world kept only for its models.
     ClearVolumesAndAnimations()
     {
         Volumes.Clear()
+        VolumeShares.Clear()
         UploadRevisions.Clear()
         VolumeHandles.Clear()
         VolumeDirty.Clear()
@@ -200,7 +288,7 @@ QuaxelWorld
     {
         uint64 h = (uint64)14695981039346656037
         for v : 0; v < Volumes.Len; v++ {
-            h = Volumes[v].Fingerprint(h)
+            h = VolumeFingerprint(v, h)
             h = QuaxelModelPrint.Mix(h, VolumePreload[v] ? 1 | 0)
         }
         for a : 0; a < Animations.Len; a++ { h = Animations[a].Fingerprint(h, 0) }
@@ -241,7 +329,11 @@ QuaxelModelLibrary
         bool whole = read && world.ModelSelfContained(first, count, animation)
         int keptFirst = 0
         int keptAnimation = -1
-        if whole { keptFirst = Store.CopyModelFrom(world, first, count, animation, keptAnimation) }
+        if whole {
+            keptFirst = Store.CopyModelFrom(world, first, count, animation, keptAnimation)
+            // The world that read it shares the kept voxels too.
+            for v : 0; v < count; v++ { world.ShareVolume(first + v, keptFirst + v) }
+        }
         Paths += path
         First += keptFirst
         Count += count
@@ -260,6 +352,19 @@ QuaxelModelLibrary
     }
 
     int Kept() { return (int)Paths.Len }
+
+    // A kept volume, copied whole or only its voxels (QuaxelVoxelVolume.Clone).
+    QuaxelVoxelVolume CopyKept(int volume) { return Store.VolumeCopy(volume) }
+    QuaxelVoxelVolume CloneKept(int volume) { return Store.VolumeClone(volume) }
+    uint64 KeptFingerprint(int volume, uint64 hash) { return Store.VolumeFingerprint(volume, hash) }
+    // Reads of a kept volume's voxels, for the worlds that share it.
+    ivec3 KeptCells(int volume) { return Store.VolumeCells(volume) }
+    int KeptOccupancy(int volume, int x, int y, int z, int side) { return Store.VolumeBlockOccupancy(volume, x, y, z, side) }
+    int KeptVoxel(int volume, int x, int y, int z) { return Store.GetVoxel(volume, x, y, z) }
+    QuaxelVolumeBounds KeptBounds(int volume) { return Store.GetVolumeBounds(volume) }
+    QuaxelVolumeBounds KeptTightBounds(int volume) { return Store.TightVolumeBounds(volume) }
+    KeptCopyTo(int volume, void* destination) { Store.CopyVolume(volume, destination) }
+    int KeptWords(int volume) { return Store.VolumeWords(volume) }
 
     Clear()
     {

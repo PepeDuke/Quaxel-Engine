@@ -1,0 +1,105 @@
+// Bounded per-IP token-bucket rate limiter for server handshake hardening
+// (Multiplayer.md section 16 / Phase 5). Uses a fixed 256-slot table with
+// oldest-entry eviction so spoofed-IP floods never grow server memory.
+
+QuaxelRateBucket
+{
+    bool Used
+    QuaxelNetEndpoint Address
+    double Tokens
+    double LastSeconds
+}
+
+QuaxelAddressRateLimiter
+{
+    double RatePerSecond = 5.0
+    double Burst = 10.0
+    -QuaxelRateBucket [256] Buckets
+
+    Reset()
+    {
+        for i : 0; i < 256; i++ {
+            QuaxelRateBucket empty
+            Buckets[i] = empty
+        }
+    }
+
+    // True when `ep`'s IP has a token available at `nowSeconds`, consuming one.
+    // Ignores UDP port so port-hopping from one IP shares the same bucket.
+    bool Allow(QuaxelNetEndpoint ep, double nowSeconds)
+    {
+        if !ep.IsValid() { return false }
+        int found = -1
+        int freeSlot = -1
+        int oldestSlot = 0
+        double oldestTime = Buckets[0].LastSeconds
+        for i : 0; i < 256; i++ {
+            if Buckets[i].Used {
+                if Buckets[i].Address.SameAddress(ep) {
+                    found = i
+                    break
+                }
+                if Buckets[i].LastSeconds < oldestTime {
+                    oldestTime = Buckets[i].LastSeconds
+                    oldestSlot = i
+                }
+            } else if freeSlot < 0 {
+                freeSlot = i
+            }
+        }
+        int slot = found
+        if slot < 0 {
+            slot = freeSlot >= 0 ? freeSlot | oldestSlot
+            Buckets[slot].Used = true
+            Buckets[slot].Address = ep
+            Buckets[slot].Address.Port = (uint16)0
+            Buckets[slot].Tokens = Burst
+            Buckets[slot].LastSeconds = nowSeconds
+        } else {
+            double elapsed = nowSeconds - Buckets[slot].LastSeconds
+            if elapsed > 0.0 {
+                Buckets[slot].Tokens = Math.Min(Burst, Buckets[slot].Tokens + elapsed * RatePerSecond)
+                Buckets[slot].LastSeconds = nowSeconds
+            }
+        }
+        if Buckets[slot].Tokens < 1.0 { return false }
+        Buckets[slot].Tokens -= 1.0
+        return true
+    }
+}
+T{
+    RateLimiterEnforcesBurstRefillAndPortSharing()
+    {
+        QuaxelAddressRateLimiter limiter
+        limiter.RatePerSecond = 5.0
+        limiter.Burst = 3.0
+        QuaxelNetEndpoint ep1 = QuaxelNetEndpoint.LoopbackV4((uint16)10001)
+        QuaxelNetEndpoint ep2 = QuaxelNetEndpoint.LoopbackV4((uint16)10002)
+
+        // Burst of 3 allowed across different ports on the same IP; 4th rejected.
+        T.IsTrue(limiter.Allow(ep1, 10.0))
+        T.IsTrue(limiter.Allow(ep2, 10.0))
+        T.IsTrue(limiter.Allow(ep1, 10.0))
+        T.IsFalse(limiter.Allow(ep2, 10.0))
+
+        // After 0.25s at 5/s -> +1.25 tokens -> 1 allowed, next rejected.
+        T.IsTrue(limiter.Allow(ep1, 10.25))
+        T.IsFalse(limiter.Allow(ep1, 10.25))
+    }
+
+    RateLimiterTableStaysBoundedUnderSpoofedIps()
+    {
+        QuaxelAddressRateLimiter limiter
+        limiter.Burst = 2.0
+        for i : 0; i < 400; i++ {
+            QuaxelNetEndpoint ep
+            ep.Family = (uint8)4
+            ep.Address[0] = (uint8)10
+            ep.Address[1] = (uint8)((i >> 8) & 255)
+            ep.Address[2] = (uint8)(i & 255)
+            ep.Address[3] = (uint8)1
+            ep.Port = (uint16)5000
+            T.IsTrue(limiter.Allow(ep, (double)i * 0.01))
+        }
+    }
+}

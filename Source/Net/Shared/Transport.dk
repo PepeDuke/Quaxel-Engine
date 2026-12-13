@@ -12,13 +12,15 @@ QuaxelOutPacket
 QuaxelPacketOutbox
 {
     -QuaxelOutPacket [] Queue
+    -int Head
 
     Clear()
     {
-        while Queue.Len > 0 { Queue-- }
+        Queue.Clear()
+        Head = 0
     }
 
-    int Count() { return (int)Queue.Len }
+    int Count() { return (int)Queue.Len - Head }
 
     Push(QuaxelNetEndpoint to, uint8 [1200]& data, int length)
     {
@@ -30,17 +32,24 @@ QuaxelPacketOutbox
         Queue += pkt
     }
 
-    // Pops the oldest queued datagram (FIFO). Returns false when empty.
+    // Pops the oldest queued datagram in O(1) using a head cursor, resetting
+    // storage once drained. Returns false when empty.
     bool Pop(QuaxelNetEndpoint& outTo, uint8 [1200]& outData, int& outLength)
     {
-        if Queue.Len == 0 {
+        if Head >= (int)Queue.Len {
+            if Queue.Len > 0 { Queue.Clear() }
+            Head = 0
             outLength = 0
             return false
         }
-        outTo = Queue[0].To
-        outLength = Queue[0].Length
-        for i : 0; i < outLength; i++ { outData[i] = Queue[0].Data[i] }
-        Queue -= [0]
+        outTo = Queue[Head].To
+        outLength = Queue[Head].Length
+        for i : 0; i < outLength; i++ { outData[i] = Queue[Head].Data[i] }
+        Head++
+        if Head >= (int)Queue.Len {
+            Queue.Clear()
+            Head = 0
+        }
         return true
     }
 }
@@ -64,8 +73,19 @@ T{
         T.IsTrue(outEp.Equals(ep))
         T.AreEqual(outLen, 1)
         T.AreEqual((int)outBuf[0], 11)
+        T.AreEqual(box.Count(), 1)
         T.IsTrue(box.Pop(outEp, outBuf, outLen))
         T.AreEqual((int)outBuf[0], 22)
+        T.AreEqual(box.Count(), 0)
         T.IsFalse(box.Pop(outEp, outBuf, outLen))
+
+        // Second cycle after drain resets cleanly and keeps FIFO order.
+        uint8 [1200] p3
+        p3[0] = (uint8)33
+        box.Push(ep, p3, 1)
+        T.AreEqual(box.Count(), 1)
+        T.IsTrue(box.Pop(outEp, outBuf, outLen))
+        T.AreEqual((int)outBuf[0], 33)
+        T.AreEqual(box.Count(), 0)
     }
 }

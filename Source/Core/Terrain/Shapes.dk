@@ -1,0 +1,324 @@
+// Ground shared between terrains that are never drawn, as a server's areas
+// are: what generation gives a chunk (each column's kind, surface and height)
+// is kept once per process, and a terrain that needs the same chunk of the
+// same layout takes it from here instead of generating it again. What a
+// terrain changes stays its own: its heights (breaks cut into them), and its
+// kinds and surfaces once a placement's footprint is refreshed (OwnShape).
+QuaxelTerrainShape
+{
+    // The layout it was generated from (QuaxelTerrain.ShapeKey) and where.
+    uint64 Key
+    int X
+    int Z
+    // Chunk slots holding it; at none it is freed for another shape.
+    int Users
+    bool Free
+    QuaxelTerrainKind [] Kinds
+    int [] Surfaces
+    int [] Heights
+}
+
+QuaxelTerrainShapes
+#{
+    QuaxelTerrainShape [] All
+
+    // The shape of chunk x, z of the layout key, or -1.
+    int Find(uint64 key, int x, int z)
+    {
+        for i : 0; i < All.Len; i++ {
+            if !All[i].Free && All[i].Key == key && All[i].X == x && All[i].Z == z { return (int)i }
+        }
+        return -1
+    }
+
+    // A new shape of columns columns, for generation to fill; Hold it.
+    int Make(uint64 key, int x, int z, int columns)
+    {
+        int at = -1
+        for i : 0; i < All.Len && at < 0; i++ {
+            if All[i].Free { at = (int)i }
+        }
+        if at < 0 {
+            QuaxelTerrainShape made
+            All += ::made
+            at = (int)All.Len - 1
+        }
+        All[at].Key = key
+        All[at].X = x
+        All[at].Z = z
+        All[at].Users = 0
+        All[at].Free = false
+        for c : 0; c < columns; c++ {
+            All[at].Kinds += QuaxelTerrainKind.Mountain
+            All[at].Surfaces += 0
+            All[at].Heights += 0
+        }
+        return at
+    }
+
+    Hold(int shape)
+    {
+        if shape >= 0 && shape < All.Len { All[shape].Users++ }
+    }
+
+    // Lets go of a shape; one nobody holds is freed.
+    Drop(int shape)
+    {
+        if shape < 0 || shape >= All.Len { return }
+        All[shape].Users--
+        if All[shape].Users > 0 { return }
+        All[shape].Users = 0
+        All[shape].Free = true
+        All[shape].Kinds.Clear()
+        All[shape].Surfaces.Clear()
+        All[shape].Heights.Clear()
+    }
+
+    // Shapes held now.
+    int Count()
+    {
+        int held = 0
+        for i : 0; i < All.Len; i++ {
+            if !All[i].Free { held++ }
+        }
+        return held
+    }
+
+    // Forgets every shape: for tests.
+    Clear() { All.Clear() }
+}
+
+// Model footprints shared across terrains that share one QuaxelWorld (a
+// server's areas): ShapeOf scans a model's voxels once per (Group, Volume,
+// VoxelSize) instead of once per area. Group 0 disables sharing (per-terrain).
+QuaxelTerrainFootprints
+#{
+    uint64 [] Group
+    int [] Volume
+    float [] Voxel
+    int [] Left
+    int [] Top
+    int [] Wide
+    int [] Deep
+    int [] Start
+    float [] Tops
+
+    int Find(uint64 group, int volume, float voxelSize)
+    {
+        for i : 0; i < Volume.Len; i++ {
+            if Group[i] == group && Volume[i] == volume && Voxel[i] (0.0)== voxelSize { return (int)i }
+        }
+        return -1
+    }
+
+    int Add(uint64 group, int volume, float voxelSize, int left, int top, int wide, int deep, float []& tops)
+    {
+        int start = (int)Tops.Len
+        for n : 0; n < tops.Len; n++ { Tops += tops[n] }
+        Group += group
+        Volume += volume
+        Voxel += voxelSize
+        Left += left
+        Top += top
+        Wide += wide
+        Deep += deep
+        Start += start
+        return (int)Volume.Len - 1
+    }
+
+    Clear()
+    {
+        Group.Clear()
+        Volume.Clear()
+        Voxel.Clear()
+        Left.Clear()
+        Top.Clear()
+        Wide.Clear()
+        Deep.Clear()
+        Start.Clear()
+        Tops.Clear()
+    }
+}
+
+QuaxelTerrain
+{
+    // Whether chunks are shared through QuaxelTerrainShapes. Only ground that
+    // is never drawn shares: drawing keeps more per column than the rules do.
+    bool ShareGround
+    // Mixed into ShapeKey by the game, for what the engine cannot see that
+    // shapes the ground (such as which realm its column hooks draw).
+    uint64 ShapeSalt
+    // Non-zero when terrains share one QuaxelWorld's volume IDs (e.g. server
+    // areas): ShapeOf reuses QuaxelTerrainFootprints under this group.
+    uint64 FootprintGroup
+    // Chunks taken from shared shapes rather than generated.
+    int ShapesReused
+
+    -bool Sharing() { return ShareGround && !DrawVoxels }
+
+    // Points a slot at a shape (or none), holding the new and dropping the old.
+    -SetShape(int slot, int shape)
+    {
+        int old = Chunks[slot].Shape
+        if old == shape { return }
+        QuaxelTerrainShapes.Hold(shape)
+        Chunks[slot].Shape = shape
+        QuaxelTerrainShapes.Drop(old)
+    }
+
+    // Its chunks let go of their shapes.
+    ~QuaxelTerrain()
+    {
+        for i : 0; i < Chunks.Len; i++ { QuaxelTerrainShapes.Drop(Chunks[i].Shape) }
+    }
+
+    // The kind, surface and generated height of column n of a slot.
+    -QuaxelTerrainKind ShapeKind(int slot, int n)
+    {
+        int shape = Chunks[slot].Shape
+        if shape >= 0 { return QuaxelTerrainShapes.All[shape].Kinds[n] }
+        return Chunks[slot].Kinds[n]
+    }
+
+    -int ShapeSurface(int slot, int n)
+    {
+        int shape = Chunks[slot].Shape
+        if shape >= 0 { return QuaxelTerrainShapes.All[shape].Surfaces[n] }
+        return Chunks[slot].Surfaces[n]
+    }
+
+    -int ShapeHeight(int slot, int n)
+    {
+        int shape = Chunks[slot].Shape
+        if shape >= 0 { return QuaxelTerrainShapes.All[shape].Heights[n] }
+        return Chunks[slot].OriginalHeights[n]
+    }
+
+    // Gives a slot its own kinds, surfaces and generated heights, copied from
+    // its shared shape, before it changes them.
+    -OwnShape(int slot)
+    {
+        int shape = Chunks[slot].Shape
+        if shape < 0 { return }
+        int columns = ChunkColumns * ChunkColumns
+        if Chunks[slot].Kinds.Len == 0 {
+            for c : 0; c < columns; c++ {
+                Chunks[slot].Kinds += QuaxelTerrainKind.Mountain
+                Chunks[slot].Surfaces += 0
+                Chunks[slot].OriginalHeights += 0
+            }
+        }
+        for c : 0; c < columns; c++ {
+            Chunks[slot].Kinds[c] = QuaxelTerrainShapes.All[shape].Kinds[c]
+            Chunks[slot].Surfaces[c] = QuaxelTerrainShapes.All[shape].Surfaces[c]
+            Chunks[slot].OriginalHeights[c] = QuaxelTerrainShapes.All[shape].Heights[c]
+        }
+        SetShape(slot, -1)
+    }
+
+    // Everything that decides what generation gives a chunk, besides its
+    // place: the config's seeds and offsets, the layout's sites and every
+    // placement as it stands now (a placement settles as the chunk under it
+    // is built, so two terrains share only while theirs agree).
+    uint64 ShapeKey()
+    {
+        uint64 hash = (uint64)14695981039346656037
+        hash = HashMixU32(hash, (uint32)Config.Seed)
+        hash = HashMixU32(hash, (uint32)Config.OffsetColumns)
+        hash = HashMixU32(hash, (uint32)Config.OffsetRows)
+        hash = HashMixU32(hash, (uint32)OriginColumn)
+        hash = HashMixU32(hash, (uint32)OriginRow)
+        hash = HashMixU32(hash, (uint32)(ShapeSalt & (uint64)4294967295))
+        hash = HashMixU32(hash, (uint32)(ShapeSalt >> (uint64)32))
+        hash = HashMixU32(hash, (uint32)FootRevision)
+        hash = HashMixU32(hash, (uint32)Layout.Sites.Len)
+        for i : 0; i < Layout.Sites.Len; i++ {
+            hash = HashMixU32(hash, (uint32)Layout.Sites[i].Module)
+            hash = HashMixU32(hash, (uint32)Layout.Sites[i].Seed)
+            hash = HashMixU32(hash, (uint32)(int)Math.Round(Layout.Sites[i].X * 1000.0))
+            hash = HashMixU32(hash, (uint32)(int)Math.Round(Layout.Sites[i].Z * 1000.0))
+            hash = HashMixU32(hash, (uint32)(int)Math.Round(Layout.Sites[i].Radius * 1000.0))
+        }
+        hash = HashMixU32(hash, (uint32)Placements.Len)
+        for i : 0; i < Placements.Len; i++ {
+            hash = HashMixU32(hash, (uint32)Placements[i].Column)
+            hash = HashMixU32(hash, (uint32)Placements[i].Row)
+            hash = HashMixU32(hash, (uint32)Placements[i].Half)
+            hash = HashMixU32(hash, (uint32)Placements[i].Height)
+            hash = HashMixU32(hash, (uint32)Placements[i].Reach)
+            hash = HashMixU32(hash, (uint32)Placements[i].Base)
+            hash = HashMixU32(hash, (uint32)Placements[i].Volume)
+            hash = HashMixU32(hash, (uint32)(int)Math.Round(Placements[i].VoxelSize * 100000.0))
+            int flags = (Placements[i].Prop ? 1 | 0) + (Placements[i].Settles ? 2 | 0) + (Placements[i].Destroyed ? 4 | 0)
+            hash = HashMixU32(hash, (uint32)flags)
+        }
+        return hash
+    }
+
+    // Takes the chunk BeginChunk chose from a shared shape, if there is one:
+    // its slot is claimed and committed at once. 1 when it was, 0 when no
+    // slot could take it, -1 when there is no such shape.
+    -int ReuseShape(QuaxelWorld& world)
+    {
+        BuildShapeKey = ShapeKey()
+        int shape = QuaxelTerrainShapes.Find(BuildShapeKey, BuildChunkX, BuildChunkZ)
+        if shape < 0 { return -1 }
+        BuildPhase = 0
+        // Held while a slot is claimed: the slot taken may be the last one
+        // holding this very shape, from an earlier visit (a trip away and
+        // back), and letting go of it there would free the shape.
+        QuaxelTerrainShapes.Hold(shape)
+        bool claimed = ClaimSlot(world)
+        if claimed { SetShape(BuildSlot, shape) }
+        QuaxelTerrainShapes.Drop(shape)
+        if !claimed { return 0 }
+        int columns = ChunkColumns * ChunkColumns
+        for c : 0; c < columns; c++ {
+            Chunks[BuildSlot].Heights[c] = QuaxelTerrainShapes.All[shape].Heights[c]
+            Chunks[BuildSlot].Carved[c] = false
+        }
+        CommitData(world)
+        ShapesReused++
+        Stats.Generated++
+        return 1
+    }
+
+    // Copies the configured layout, seeds, placements and precomputed footprints
+    // from another terrain built for the same (seed, realm), skipping
+    // Layout.Build, Route, FindOrigin and ResolvePlacements. Call before Start.
+    CopyLayoutFrom(QuaxelTerrain& source)
+    {
+        Config = source.Config
+        LayoutVersion++
+        Carves.Clear()
+        Layout.Sites.Clear()
+        Layout.Passes.Clear()
+        for s : source.Layout.Sites { Layout.Sites += s }
+        for p : source.Layout.Passes { Layout.Passes += p }
+        Layout.EntrySite = source.Layout.EntrySite
+        WarpSeedX = source.WarpSeedX
+        WarpSeedZ = source.WarpSeedZ
+        DetailSeedX = source.DetailSeedX
+        DetailSeedZ = source.DetailSeedZ
+        FloorSeed = source.FloorSeed
+        RidgeSeed = source.RidgeSeed
+        SpawnSite = source.SpawnSite
+        SpawnLevel = source.SpawnLevel
+        OriginColumn = source.OriginColumn
+        OriginRow = source.OriginRow
+        ShapeSalt = source.ShapeSalt
+        FootRevision = 0
+        Placements.Clear()
+        for p : source.Placements {
+            QuaxelTerrainPlacement copy = p
+            if copy.Settles { copy.Base = copy.InitialBase }
+            copy.ShownVolume = -1
+            copy.Broken = -1
+            copy.Destroyed = false
+            Placements += copy
+        }
+        FootCells.Clear()
+        for c : source.FootCells { FootCells += c }
+        Allocate()
+    }
+}

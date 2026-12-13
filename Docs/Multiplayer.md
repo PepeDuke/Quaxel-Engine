@@ -123,7 +123,7 @@ Rules:
 
 ### Done in Hellfeather (2026-12-12)
 
-- **One rules step.** `HellfeatherGame.SimStep(world, intent, dt)` runs the
+- **One rules step.** `HellfeatherSim.SimStep(world, intent, dt)` runs the
   rules. It is the same step offline, on the online client, on the server's
   copy (`StepPuppet`), in the engine's networked step (`NetStep`) and in
   tests. `FixedStep` is the client front: screens, console, UI keys and
@@ -160,6 +160,81 @@ Rules:
     front gives the same direction as reading it mid-step.
   - The baseline shot traces (ducks, fight, marsh, trip, each with and
     without presentation) replay byte for byte as before the split.
+- **Her pose and enemy facing are data** (2026-12-12). The rules no
+  longer read her or an enemy's nodes for anything they decide:
+  - Her lower body's transform under her place (where it stands, a fall,
+    her facing) is `HellfeatherCharacterAnim.VisualPose`; her node shows it.
+  - Weapon breaks take her blade from her pose as data
+    (`Wardrobe.PoseBladeSegment`): her place, `VisualPose`, her two kept
+    clocks and her waist twist, put together with the world's own socket
+    math (`QuaxelWorld.SocketFollowTransform`, `SocketLocal`,
+    `PoseVolume`). Only the models are read, which the model library
+    shares. `HerPoseBladeIsWhereHerDrawnWeaponIs` holds it to her drawn
+    weapon through a walk and a fight, and the baselines are byte for byte
+    the same.
+  - An enemy's facing is `EnemyController.Facing`, turned with
+    `FaceEnemy`; a shield's front reads it.
+  - Drift checks: a node that doesn't show `VisualPose` or an enemy's
+    `Facing` counts in `AnimationDrift` (a `POSE_DRIFT` line), as clips
+    already did.
+- **The rules have their own container, `HellfeatherSim`** (2026-12-12).
+  `HellfeatherGame : QuaxelGameInstance, HellfeatherSim` keeps the screens,
+  the camera, music, sounds and the network; the sim keeps the rules' state
+  and methods (`Source/Sim/Sim.dk` lists its fields by group):
+  - **State:** her (place, health, mana, actions, afflictions, pose),
+    enemies, shots, summons and bodies, her bag, gear, runes, passives,
+    stash and home, quests, people and waypoints, portals, the ground,
+    the step's tick, command, role and event sequence, the shop's stock,
+    the conversation she is in, her trips between levels and the story's
+    doors and roads.
+  - **Methods:** about 600, among them the whole step (`SimStep`,
+    `Source/Sim/Step.dk`): strikes and damage, enemies' moves, skills, the
+    story step (talk, travel, waypoints, the gate's archers, featherfall),
+    using items and places, portals, her mark, level-up, fall and revival,
+    breaks, loot and experience.
+  - **The gateway is the sim's.** `ShowEvent`, `ShouldPresentEvent` and the
+    `Show*` calls decide on the sim; playing a shown event goes through hooks
+    (`PlaySound`, `PlaySwing`, `StartShownEffect`, ...) that do nothing on a
+    sim and that the game overrides (`Source/Game/Show.dk`). `Presents()` is
+    the sim's too.
+  - **Hooks where the rules touch the front** (`Source/Sim/Hooks.dk`,
+    `Step.dk`), each doing nothing on a sim alone:
+    - windows: the stats and quest log, the reward window, the waypoint
+      window and the quay board
+    - visuals: falling feathers, the quest fanfare, waypoint fires, portal
+      swirls, the mark's and a new level's glow, the hub's lights and chalk
+      yard on a trip
+    - a scene holding her, the music's mourning, telling the online client
+      of a predicted break
+    - the step's surroundings (music, air, fires, water), HUD, debris and
+      the tutorial's tips
+  - **A sim on its own runs the whole rules step.** What stays on the game
+    is the front end: screens and menus, the camera, cutscenes, sounds,
+    accounts and characters, and the online client.
+  - **A sim prepares itself and takes the server's commands**
+    (2026-12-12). `PrepareSim` (`Source/Sim/Prepare.dk`) builds her
+    character, the rolls, the shops, the ground, her, the enemies and the
+    items; the game's `Prepare` is `PrepareSim` with its front filled in at
+    the same points (view settings, sounds and music, the camera and globes,
+    the menu and the connection). `StepPuppet` (`Source/Game/ServerPuppet.dk`)
+    is the sim's: on a sim alone it dresses her and runs `SimStep` on the
+    command's intent; on the game it still runs `FixedStep`.
+    `ASimAloneFightsWhereTheServerPutsHer` holds a bare `HellfeatherSim` to
+    preparing, moving where it is put and killing what is in reach.
+  - **The server's areas are sims on one shared world** (2026-12-13).
+    `HellfeatherAreaRun` holds only `HellfeatherSim Game` (no `HellfeatherGame`
+    and no per-player `QuaxelWorld`). All areas share the server's single
+    read-only `QuaxelWorld`, `QuaxelTerrainShapes`, `QuaxelTerrainFootprints`,
+    and a pre-built `HellfeatherServerTemplate` (`Source/Sim/ServerTemplate.dk`),
+    keeping only their own chunk heights/carves and broken placement overlays.
+    `Hellfeather.Server.dkp` excludes `Source/Show/**` plus 23 pure
+    presentation files (music, menus, cutscenes, globes, HUD voxels, auto-map,
+    atmosphere, fires, water, weather, quest fanfare, options, online shot,
+    quest export and client hooks). One difference from before: a scene no
+    longer holds the server's copy still while the client plays it (the client
+    sends no steering then, but enemies near her keep moving on the server).
+  - The baselines replay byte for byte after each move, and the game, server
+    and loopback tests pass.
 - **Not covered by this split:**
   - UI sounds (`Sfx.Queue`) and purely visual systems (water, fires, the
     hub's lights, cutscenes) call presentation directly. They aren't rules.
@@ -1084,27 +1159,76 @@ id). Two reliable messages carry quests (`Net/Shared/Quests.dk`):
 The live 3-process test (`Hellfeather/Tests/multiplayer_udp.py`) sends one
 talk over encrypted UDP and checks the server received and checked it.
 
-**Server-run areas** (2026-12-10). `HellfeatherServer` keeps its own copy
-of the game for each online player (`HellfeatherAreaRuns`, `Net/Server`) and
-steps it from that player's commands (`StepPuppet`,
-`Source/Game/ServerPuppet.dk`):
+**Server-run areas** (updated 2026-12-13). `HellfeatherServer` keeps one
+`HellfeatherSim` per online player (`HellfeatherAreaRuns`, `Net/Server`),
+sharing the server's single read-only `QuaxelWorld` and pre-built
+`HellfeatherServerTemplate` (`Source/Sim/ServerTemplate.dk`), and steps each
+from that player's commands (`StepPuppet`, `Source/Game/ServerPuppet.dk`):
 
-- Movement stays with the server's shared move step: each step puts her
-  where it has her, the command steers her and its aim is her mouse. A new
-  action seq starts the action its buttons ask for.
-- The copy runs her area's enemies, combat and story; cutscenes and menus
-  never hold it. Everything it witnesses (kills, quest fights won, levels
-  entered) goes to the ledger through the quest book. Talks are checked in
-  her own copy, against where the server has her.
-- Copies can't live in a growing array or on the heap and still be passed to
-  the game by reference, so there are four named slots (`Capacity`). A copy
-  is a whole game, so that is also about what one process should hold.
-- Preparing a copy takes seconds (about 4 s in a debug build), so all slots
-  are prepared and their ground streamed in before the server listens
-  (`Warm`); a player only claims a ready slot. A slot a player left is
-  prepared again only while nobody is connected (`Refill`), so no one's
-  ticks stall. A newcomer without a ready slot plays in the shared level,
-  where talks are still checked but nothing else reaches the ledger.
+- Movement stays with the server's shared move step on the shared level and
+  moves to the player's own area ground after a trip (`Travel`).
+- Each area runs her enemies, combat and story; cutscenes and menus never
+  hold it. Everything it witnesses (kills, quest fights won, levels entered)
+  goes to the ledger through the quest book. Talks are checked in her own
+  area, against where the server has her.
+- Areas live in a growable array (`Runs`) bounded by a soft cap
+  `--max-players` (default `64`; `--areas` is kept as an alias). Areas open on
+  demand via `PrepareFromTemplate` (~37–42 ms local debug, ~79–81 ms staging
+  VPS debug, with 10/10 spawn chunks reused from `QuaxelTerrainShapes` and
+  0 ms in `EnsureFootprints` via `QuaxelTerrainFootprints`) and reset
+  immediately on `Close` to free shared-ground holds. `Warm` and `Refill` are
+  gone. Idle staging memory dropped from 565 MB to 186 MB, and worst tick
+  during a player join dropped from 5,912 ms to 87 ms (debug `-O0`).
+
+**What an area costs** (2026-12-12). An area is still a whole game and
+world, but it no longer holds its own copy of what every area has alike.
+Measured as the debug server's private memory on Windows
+(`--areas N --max-ticks 900`):
+
+| Areas | Before | Now |
+| --- | --- | --- |
+| 0 | 398 MB | 192 MB |
+| 1 | (about 680 MB) | 228 MB |
+| 2 | 951 MB | 240 MB |
+| 4 | 1,485 MB | 271 MB |
+| 8 | (about 2.7 GB) | 333 MB |
+
+An area now costs about 16 MB instead of about 285 MB (figures in
+parentheses are estimates from that), and prepares in about 0.6 s (debug).
+Four things changed:
+
+- **Models are shared through the model library.** A kept model's volumes
+  in each world are hollow (sockets and bounds, no voxels) and point at the
+  library's one copy (`QuaxelWorld.ShareVolume`, `Source/Core/ModelCopy.dk`).
+  Every read of a shared volume goes to the library (`VolumeCells`,
+  `GetVoxel`, `GetVolumeBounds`, `CopyVolume` and the rest in `World.dk`);
+  the first write gives that world its own copy (`OwnVolume`), so a break
+  or a recolor stays in its world. Models built by code are kept the same
+  way (`QuaxelAssets.KeptBuilt` / `KeepBuilt`): Ravenford's buildings, the
+  house, the church and the wind-bent copies of swaying props.
+- **Chunk columns are made when a slot first takes a chunk**
+  (`QuaxelTerrain.GiveColumns`), not for all 100 slots of the window at
+  start; a server area uses about 14.
+- **Ground nobody draws keeps only what the rules read**: heights, kinds,
+  surfaces and carves. The view heights, colors and shells are made only
+  when `DrawVoxels` is on.
+- **Areas on one level share their generated ground**
+  (`QuaxelTerrainShapes`, `Source/Core/Terrain/Shapes.dk`, server only:
+  `ShareGround`). A chunk's kinds, surfaces and generated heights are kept
+  once per process, keyed by everything that shapes them (config seeds,
+  sites, every placement as it stands, the realm). An area that needs a
+  chunk another already generated takes it instead of generating it. Its
+  heights stay its own, so its breaks stay its own; a refreshed footprint
+  gives the chunk its own copy first (`OwnShape`). A shape is freed when
+  no chunk slot holds it any more.
+
+Still per area: the game's own state, enemies, items and placement nodes,
+the ground under her (heights and carves, about 1 MB), and generation
+buffers. Making an area plain data that prepares in milliseconds (no
+`Warm`, `Refill` or `--areas`) needs an area to be a `HellfeatherSim`
+without a world. Areas are `HellfeatherSim`s now (section 3), with no
+front end, but each still has its own `QuaxelWorld`: the sim still makes
+nodes for what it spawns, and breaks still cut the world's voxels.
 
 **Character records: the ledger as cloud save** (2026-12-10). An online
 character's save lives in the ledger, not on the player's machine
@@ -1725,12 +1849,14 @@ Sections above describe what is done; this is what isn't.
   kills on the client count for nothing online.
 - **Level travel.** The client doesn't ask the server to travel, so the
   copy stays outdoors and level arrivals don't happen online.
-- **Four areas per process** (`HellfeatherAreaRuns.Capacity`). A slot a
-  player left is prepared again only while nobody is connected; until then
-  a newcomer plays in the shared level, where only talks are checked.
-- **Startup.** Each area takes about 4 s to prepare in a debug build (all
-  are prepared before listening); release is unmeasured. Preparing on a
-  background thread would remove the wait.
+- **Soft player cap** (`HellfeatherAreaRuns.Limit`, `--max-players`, default
+  64; `--areas` alias). Areas open on demand in milliseconds against the
+  server's single shared `QuaxelWorld` and `HellfeatherServerTemplate` and
+  release their ground holds immediately on `Close` (no `Warm`, no `Refill`).
+- **Startup and memory.** Staging idle memory is ~186 MB (down from 565 MB);
+  each player area prepares on demand in ~37–42 ms locally / ~79–81 ms on
+  staging VPS (debug `-O0`, 10/10 chunks reused, 0 ms footprints; release
+  `-O2` is unmeasured on staging).
 - **Terrain breaks** are applied to the shared game's terrain only, not to
   the area copies.
 - **Movement** comes from the shared move step, starting at the world

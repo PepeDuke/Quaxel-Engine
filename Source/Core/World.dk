@@ -602,7 +602,9 @@ QuaxelWorld
     // Empties a volume so its slot can be reused. Volumes are never released.
     bool ResetVolume(int index)
     {
-        if index < 0 || index >= Volumes.Len || !Volumes[index].Reset() { return false }
+        if index < 0 || index >= Volumes.Len { return false }
+        OwnVolume(index)
+        if !Volumes[index].Reset() { return false }
         VolumeDirty[index] = true
         return true
     }
@@ -611,7 +613,9 @@ QuaxelWorld
     // handles can be reused for differently sized voxel clumps without leaking.
     bool ReconfigureVolume(int index, int width, int height, int depth)
     {
-        if index < 0 || index >= Volumes.Len || !Volumes[index].Configure(width, height, depth) { return false }
+        if index < 0 || index >= Volumes.Len { return false }
+        StopSharing(index)
+        if !Volumes[index].Configure(width, height, depth) { return false }
         VolumeDirty[index] = true
         return true
     }
@@ -620,15 +624,22 @@ QuaxelWorld
     bool CopyVolumeVoxels(int source, int dest)
     {
         if source < 0 || source >= Volumes.Len || dest < 0 || dest >= Volumes.Len || source == dest { return false }
-        if Volumes[source].Cells(0) <= 0 { return false }
-        Volumes[dest] = Volumes[source].Clone()
+        ivec3 sourceCells = VolumeCells(source)
+        if sourceCells.X <= 0 { return false }
+        StopSharing(dest)
+        int shared = SharedVolume(source)
+        lib : Library
+        if shared >= 0 && lib { Volumes[dest] = lib.CloneKept(shared) }
+        else { Volumes[dest] = Volumes[source].Clone() }
         VolumeDirty[dest] = true
         return true
     }
 
     bool SetVoxel(int index, int x, int y, int z, int rgb)
     {
-        if index < 0 || index >= Volumes.Len || !Volumes[index].SetVoxel(x, y, z, rgb) { return false }
+        if index < 0 || index >= Volumes.Len { return false }
+        OwnVolume(index)
+        if !Volumes[index].SetVoxel(x, y, z, rgb) { return false }
         VolumeDirty[index] = true
         return true
     }
@@ -644,17 +655,26 @@ QuaxelWorld
     ivec3 VolumeCells(int index)
     {
         if index < 0 || index >= Volumes.Len { return ivec3(0, 0, 0) }
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 { return lib ? lib.KeptCells(shared) | ivec3(0, 0, 0) }
         return ivec3(Volumes[index].Cells(0), Volumes[index].Cells(1), Volumes[index].Cells(2))
     }
 
     int VolumeBlockOccupancy(int index,int x,int y,int z,int side)
     {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 { return lib ? lib.KeptOccupancy(shared, x, y, z, side) | 0 }
         return Volumes[index].BlockOccupancy(x,y,z,side)
     }
 
     int GetVoxel(int index, int x, int y, int z)
     {
         if index < 0 || index >= Volumes.Len { return -1 }
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 { return lib ? lib.KeptVoxel(shared, x, y, z) | -1 }
         return Volumes[index].GetVoxel(x, y, z)
     }
 
@@ -677,28 +697,75 @@ QuaxelWorld
         VolumeHandles[index] = handle
         VolumeDirty[index] = false
     }
-    QuaxelVolumeBounds GetVolumeBounds(int index) { return Volumes[index].OccupiedBounds() }
+    QuaxelVolumeBounds GetVolumeBounds(int index)
+    {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { return lib.KeptBounds(shared) }
+        return Volumes[index].OccupiedBounds()
+    }
     QuaxelVolumeBounds TightVolumeBounds(int index)
     {
         if index < 0 || index >= Volumes.Len {
             QuaxelVolumeBounds empty
             return empty
         }
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { return lib.KeptTightBounds(shared) }
         return Volumes[index].TightBounds()
     }
-    CopyVolume(int index, void* destination) { Volumes[index].CopyTo(destination) }
-    EnableFaceAo(int index) { Volumes[index].EnableFaceAo() }
-    ClearFaceAo(int index) { Volumes[index].ClearFaceAo() }
+    CopyVolume(int index, void* destination)
+    {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { lib.KeptCopyTo(shared, destination) }
+        else { Volumes[index].CopyTo(destination) }
+    }
+    EnableFaceAo(int index)
+    {
+        OwnVolume(index)
+        Volumes[index].EnableFaceAo()
+    }
+    ClearFaceAo(int index)
+    {
+        OwnVolume(index)
+        Volumes[index].ClearFaceAo()
+    }
     bool SetFaceAo(int index, int x, int y, int z, int first, int last)
     {
+        OwnVolume(index)
         return Volumes[index].SetFaceAo(x, y, z, first, last)
     }
-    int VolumeWords(int index) { return Volumes[index].WordCount }
+    int VolumeWords(int index)
+    {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { return lib.KeptWords(shared) }
+        return Volumes[index].WordCount
+    }
 
     mat4 VolumeModel(int id)
     {
         int index = VolumeOf(id)
         return ModelMatrix(id) * QuaxelMat4.Translation(Volumes[index].Center) * QuaxelMat4.Scaling(Volumes[index].Size)
+    }
+
+    // An independent copy of a volume, shared or not, to keep outside the
+    // world (as undrawn ground keeps its breaks).
+    QuaxelVoxelVolume CloneVolume(int index)
+    {
+        int shared = SharedVolume(index)
+        lib : Library
+        if shared >= 0 && lib { return lib.CloneKept(shared) }
+        return Volumes[index].Clone()
+    }
+
+    // VolumeModel of a root node with this pose showing this volume, for a
+    // thing kept as a record rather than a node.
+    mat4 VolumeModelAt(QuaxelTransform pose, int volume)
+    {
+        return pose.LocalMatrix() * QuaxelMat4.Translation(Volumes[volume].Center) * QuaxelMat4.Scaling(Volumes[volume].Size)
     }
 
     int CreateAnimation()
@@ -1008,6 +1075,7 @@ QuaxelWorld
     bool AddSocket(int volume, string socketName, float x, float y, float z, quat rotation)
     {
         if volume < 0 || volume >= Volumes.Len { return false }
+        OwnVolume(volume)
         return Volumes[volume].AddSocket(socketName, x, y, z, rotation)
     }
 
@@ -1072,30 +1140,51 @@ QuaxelWorld
     -FollowSocket(int id)
     {
         int parentVolume = Nodes[Nodes[id - 1].Parent - 1].Volume
-        int index = Volumes[parentVolume].FindSocket(Nodes[id - 1].Socket)
-        Nodes[id - 1].SocketMissing = index < 0
-        if index < 0 { return }
-        QuaxelVoxelSocket socket = Volumes[parentVolume].SocketAt(index)
+        int childVolume = Has(id, QuaxelComponents.Voxels) ? Nodes[id - 1].Volume | -1
         QuaxelTransform transform = Nodes[id - 1].Transform
+        bool found = SocketFollowTransform(parentVolume, Nodes[id - 1].Socket, childVolume, Nodes[id - 1].SocketOffsetPosition, Nodes[id - 1].SocketOffsetRotation, transform)
+        Nodes[id - 1].SocketMissing = !found
+        if found { Nodes[id - 1].Transform = transform }
+    }
+
+    // What a socket follower's transform becomes on a parent showing
+    // parentVolume: the socket's place, turned by the offset, with the
+    // follower's own "grip" socket (in childVolume, -1 for none) put on it.
+    // Transform comes in as the follower's and keeps its scale. False, and
+    // transform untouched, when the parent's volume has no such socket. The
+    // world's followers use it, and so can code that keeps a pose as data.
+    bool SocketFollowTransform(int parentVolume, string socket, int childVolume, vec3 offsetPosition, quat offsetRotation, QuaxelTransform& transform)
+    {
+        if parentVolume < 0 || parentVolume >= Volumes.Len { return false }
+        int index = Volumes[parentVolume].FindSocket(socket)
+        if index < 0 { return false }
+        QuaxelVoxelSocket held = Volumes[parentVolume].SocketAt(index)
         vec3 gripOffset = vec3(0.0, 0.0, 0.0)
-        quat baseRotation = socket.Rotation * Nodes[id - 1].SocketOffsetRotation
+        quat baseRotation = held.Rotation * offsetRotation
         quat rotation = baseRotation
-        if Has(id, QuaxelComponents.Voxels) {
-            int grip = Volumes[Nodes[id - 1].Volume].FindSocket("grip")
+        if childVolume >= 0 && childVolume < Volumes.Len {
+            int grip = Volumes[childVolume].FindSocket("grip")
             if grip >= 0 {
-                QuaxelVoxelSocket held = Volumes[Nodes[id - 1].Volume].SocketAt(grip)
-                rotation = baseRotation * held.Rotation.Inverse()
+                QuaxelVoxelSocket gripped = Volumes[childVolume].SocketAt(grip)
+                rotation = baseRotation * gripped.Rotation.Inverse()
                 gripOffset = vec3(
-                    held.Position.X * transform.Scale.X,
-                    held.Position.Y * transform.Scale.Y,
-                    held.Position.Z * transform.Scale.Z)
+                    gripped.Position.X * transform.Scale.X,
+                    gripped.Position.Y * transform.Scale.Y,
+                    gripped.Position.Z * transform.Scale.Z)
             }
         }
         transform.Rotation = rotation
         transform.FacingX = 0.0
         transform.FacingZ = 1.0
-        transform.Position = socket.Position + socket.Rotation.Rotate(Nodes[id - 1].SocketOffsetPosition) - rotation.Rotate(gripOffset)
-        Nodes[id - 1].Transform = transform
+        transform.Position = held.Position + held.Rotation.Rotate(offsetPosition) - rotation.Rotate(gripOffset)
+        return true
+    }
+
+    // The volume an animator's current frame shows, or -1.
+    int PoseVolume(QuaxelAnimator pose)
+    {
+        if pose.Animation < 0 || pose.Animation >= Animations.Len { return -1 }
+        return Animations[pose.Animation].FrameVolume(pose.Clip, pose.Frame)
     }
 
     // Runs after every animation advance and after the game's FixedStep, so a
@@ -1130,12 +1219,22 @@ QuaxelWorld
     bool GetSocketMatrix(int id, string socket, mat4& matrix)
     {
         if !Has(id, QuaxelComponents.Voxels) { return false }
-        int index = Volumes[Nodes[id - 1].Volume].FindSocket(socket)
-        if index < 0 { return false }
-        QuaxelVoxelSocket found = Volumes[Nodes[id - 1].Volume].SocketAt(index)
-        QuaxelTransform local = QuaxelTransform.Make(found.Position, vec3(1.0, 1.0, 1.0))
-        local.Rotation = found.Rotation
+        QuaxelTransform local = QuaxelTransform.Make(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+        if !SocketLocal(Nodes[id - 1].Volume, socket, local) { return false }
         matrix = ModelMatrix(id) * local.LocalMatrix()
+        return true
+    }
+
+    // A volume's socket as a transform in the volume's space (unit scale), as
+    // GetSocketMatrix puts it under a node. False when there is no such socket.
+    bool SocketLocal(int volume, string socket, QuaxelTransform& local)
+    {
+        if volume < 0 || volume >= Volumes.Len { return false }
+        int index = Volumes[volume].FindSocket(socket)
+        if index < 0 { return false }
+        QuaxelVoxelSocket found = Volumes[volume].SocketAt(index)
+        local = QuaxelTransform.Make(found.Position, vec3(1.0, 1.0, 1.0))
+        local.Rotation = found.Rotation
         return true
     }
 
@@ -1190,6 +1289,7 @@ QuaxelWorld
         Meshes.Clear()
         MeshVolumes.Clear()
         Volumes.Clear()
+        VolumeShares.Clear()
         UploadRevisions.Clear()
         VolumeHandles.Clear()
         VolumeDirty.Clear()

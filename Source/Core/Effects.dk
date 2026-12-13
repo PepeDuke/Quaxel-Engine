@@ -761,9 +761,10 @@ QuaxelWorld
             QuaxelEffectCollider collider
             collider.Node = id
             collider.Volume = Nodes[id - 1].Volume
-            collider.CellsX = Volumes[collider.Volume].Cells(0)
-            collider.CellsY = Volumes[collider.Volume].Cells(1)
-            collider.CellsZ = Volumes[collider.Volume].Cells(2)
+            ivec3 colliderCells = VolumeCells(collider.Volume)
+            collider.CellsX = colliderCells.X
+            collider.CellsY = colliderCells.Y
+            collider.CellsZ = colliderCells.Z
             vec3 center = vec3(model[3][0], model[3][1], model[3][2])
             vec3 half = vec3(
                 Math.Abs(model[0][0]) + Math.Abs(model[1][0]) + Math.Abs(model[2][0]),
@@ -814,7 +815,7 @@ QuaxelWorld
             float fz = (box.Z + 0.5) * (float)EffectColliders[k].CellsZ
             if fx < 0.0 || fy < 0.0 || fz < 0.0 { continue }
             if fx >= (float)EffectColliders[k].CellsX || fy >= (float)EffectColliders[k].CellsY || fz >= (float)EffectColliders[k].CellsZ { continue }
-            if Volumes[EffectColliders[k].Volume].GetVoxel((int)fx, (int)fy, (int)fz) >= 0 { return true }
+            if GetVoxel(EffectColliders[k].Volume, (int)fx, (int)fy, (int)fz) >= 0 { return true }
         }
         return false
     }
