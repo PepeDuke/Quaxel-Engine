@@ -1538,7 +1538,21 @@ Each phase ends with something testable. No phase needs a later one.
     witnesses (10.4); replay audits (13); multiple worlds per server
     process. *Done when* (for 10.4) two loopback clients push the same crate,
     ownership moves without visible snaps, and a test client that sends
-    impossible states is rejected and flagged.
+    impossible states is rejected and flagged. **Done 2026-12-13**
+    (`QuaxelTerrain.SpawnGameplayBody` + debris-eviction protection in
+    `PhysicsWorld.dk`; bit-packed `BodyState` batch + reliable
+    `BodyOwnerChange`/`BodyWitness` codecs in `PhysicsNet.dk` wired through
+    `ServerSession`/`ClientSession`; `QuaxelServerGameplayBodies` server
+    fallback physics stepping, 1% sampled re-simulation audit, wake rules,
+    server-decided boulder outcomes, and persistent SQLite
+    `QuaxelPlausibilityFlag` recording; live client/server co-op wiring and
+    §17 overlay telemetry; two-client loopback crate-push & tamper-flagging
+    test passing with 0 snaps at 150 ms RTT + 2% loss; live encrypted UDP
+    `Tests/physics_ownership_udp.py` passing with 0 snaps and 0 rejections;
+    headless `.qrec` v2 `--record-commands` + `--replay-audit` verified by
+    `Tests/replay_audit.py`; `HellfeatherWorldPool` multi-world per process
+    verified across distinct seeds with clean statics audit; Linux staging
+    deploy verified).
 
 ---
 

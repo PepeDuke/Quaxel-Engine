@@ -30,6 +30,15 @@ QuaxelAreaRule
     uint32 UnlockQuestId
 }
 
+QuaxelPlausibilityReason
+#{
+    #int FastClear = 1
+    #int PhysicsStrikeFallback = 2
+    #int PhysicsWitnessDisagreement = 3
+    #int PhysicsSampleMismatch = 4
+    #int ReplayAuditMismatch = 5
+}
+
 QuaxelPlausibilityFlag
 {
     uint64 CharacterId
@@ -273,13 +282,7 @@ QuaxelLedgerService
         if Instances[idx].KillsReported >= Instances[idx].MonsterCount {
             double clearTime = nowSec - Instances[idx].CreatedSeconds
             if clearTime < Instances[idx].MinPlausibleClearSeconds {
-                QuaxelPlausibilityFlag flag
-                flag.CharacterId = characterId
-                flag.InstanceId = instanceId
-                flag.ReasonCode = 1
-                flag.FlaggedAtSeconds = nowSec
-                Flags += flag
-                if Ledger.Store.IsOpen() { Ledger.Store.PersistPlausibilityFlag(flag) }
+                RecordPlausibilityFlag(characterId, instanceId, QuaxelPlausibilityReason.FastClear, nowSec)
             }
         }
 
@@ -308,6 +311,18 @@ QuaxelLedgerService
         int idx = FindInstanceIndex(instanceId)
         if idx >= 0 { Instances[idx].Closed = true }
         return Ledger.CloseInstanceGround(actorId, requestId, nowSec, instanceId, outTxId)
+    }
+
+    // Appends and persists a plausibility flag (fast clear, physics tamper, replay audit).
+    RecordPlausibilityFlag(uint64 characterId, uint64 instanceId, int reasonCode, double nowSec)
+    {
+        QuaxelPlausibilityFlag flag
+        flag.CharacterId = characterId
+        flag.InstanceId = instanceId
+        flag.ReasonCode = reasonCode
+        flag.FlaggedAtSeconds = nowSec
+        Flags += flag
+        if Ledger.Store.IsOpen() { Ledger.Store.PersistPlausibilityFlag(flag) }
     }
 
     bool HasCompletedQuest(uint64 characterId, uint32 questId)

@@ -50,6 +50,9 @@ QuaxelNetClient
     -bool HasPendingEnemyBatch
     -uint32 LastEnemyBatchTick
     -QuaxelEnemyBatchPacket PendingEnemyBatch
+    -bool HasPendingBodyBatch
+    -uint32 LastBodyBatchTick
+    -QuaxelBodyStateBatchPacket PendingBodyBatch
 
     Reset()
     {
@@ -73,6 +76,8 @@ QuaxelNetClient
         PendingSnapshotTick = (uint32)0
         HasPendingEnemyBatch = false
         LastEnemyBatchTick = (uint32)0
+        HasPendingBodyBatch = false
+        LastBodyBatchTick = (uint32)0
         Commands.Reset()
         Prediction.Reset()
         Entities.Clear()
@@ -452,6 +457,20 @@ QuaxelNetClient
                 }
                 return true
 
+            case QuaxelPacketKind.BodyState:
+                QuaxelBodyStateBatchPacket bodyBatch
+                if !QuaxelBodyNetCodec.ReadBodyStateBatch(reader, openBuf, bodyBatch) { return false }
+                bool hasCorr = false
+                for k : 0; k < bodyBatch.Count; k++ {
+                    if bodyBatch.Bodies[k].IsCorrection { hasCorr = true }
+                }
+                if hasCorr || bodyBatch.ServerTick >= LastBodyBatchTick {
+                    if bodyBatch.ServerTick > LastBodyBatchTick { LastBodyBatchTick = bodyBatch.ServerTick }
+                    PendingBodyBatch = bodyBatch
+                    HasPendingBodyBatch = true
+                }
+                return true
+
             case QuaxelPacketKind.Disconnect:
                 State = QuaxelNetConnectionState.Disconnected
                 return true
@@ -474,6 +493,63 @@ QuaxelNetClient
         if !HasPendingEnemyBatch { return false }
         outBatch = PendingEnemyBatch
         HasPendingEnemyBatch = false
+        return true
+    }
+
+    // Consumes the most recent server gameplay physics BodyState batch/correction if one arrived.
+    bool ConsumeBodyStateBatch(QuaxelBodyStateBatchPacket& outBatch)
+    {
+        if !HasPendingBodyBatch { return false }
+        outBatch = PendingBodyBatch
+        HasPendingBodyBatch = false
+        return true
+    }
+
+    // Sends owner-simulated gameplay body state updates over UDP (unreliable sequenced).
+    bool SendBodyStateBatchUdp(QuaxelBodyStateBatchPacket& batch, double nowSeconds, QuaxelPacketOutbox& outbox)
+    {
+        if State != QuaxelNetConnectionState.Connected || !ServerEndpoint.IsValid() { return false }
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.BodyState
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        if !QuaxelBodyNetCodec.WriteBodyStateBatch(writer, batch) { return false }
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, nowSeconds) { return false }
+        Acks.RecordSent(header.Sequence, nowSeconds)
+        outbox.Push(ServerEndpoint, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
+        return true
+    }
+
+    // Sends owner-simulated gameplay body state updates over a loopback link.
+    bool SendBodyStateBatch(QuaxelBodyStateBatchPacket& batch, QuaxelLoopbackLink& link)
+    {
+        if State != QuaxelNetConnectionState.Connected { return false }
+        QuaxelPacketWriter writer
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = QuaxelPacketKind.BodyState
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakeSequence()
+        header.Ack = LastRemoteSequence
+        header.AckBits = RemoteAckBits
+        writer.WriteHeader(header)
+        if !QuaxelBodyNetCodec.WriteBodyStateBatch(writer, batch) { return false }
+        uint8 [1200] wireBuf
+        int wireLen = 0
+        if !SealOutgoing(writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { return false }
+        Acks.RecordSent(header.Sequence, link.NowSeconds)
+        link.SendToServer(ClientId, wireBuf, wireLen)
+        Stats.PacketsSent++
+        Stats.BytesSent += wireLen
         return true
     }
 
@@ -643,6 +719,20 @@ QuaxelNetClient
                     LastEnemyBatchTick = batch.ServerTick
                     PendingEnemyBatch = batch
                     HasPendingEnemyBatch = true
+                }
+                return true
+
+            case QuaxelPacketKind.BodyState:
+                QuaxelBodyStateBatchPacket bodyBatch
+                if !QuaxelBodyNetCodec.ReadBodyStateBatch(reader, openBuf, bodyBatch) { return false }
+                bool hasCorr = false
+                for k : 0; k < bodyBatch.Count; k++ {
+                    if bodyBatch.Bodies[k].IsCorrection { hasCorr = true }
+                }
+                if hasCorr || bodyBatch.ServerTick >= LastBodyBatchTick {
+                    if bodyBatch.ServerTick > LastBodyBatchTick { LastBodyBatchTick = bodyBatch.ServerTick }
+                    PendingBodyBatch = bodyBatch
+                    HasPendingBodyBatch = true
                 }
                 return true
 

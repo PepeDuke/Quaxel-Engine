@@ -129,4 +129,62 @@ T{
         // Witnesses never alter ValidatedState.
         T.AreEqual(srv.Bodies[0].ValidatedState.Position.X, 3.0)
     }
+
+    ServerFallbackStepsBodyAndSampleAuditCatchesDrift()
+    {
+        QuaxelServerGameplayBodies srv
+        QuaxelBodyNetState crate
+        crate.NetId = (uint32)77
+        crate.Tick = (uint32)10
+        crate.Position = vec3(0.0, 0.35, 0.0)
+        crate.LinearVelocity = vec3(3.0, 0.0, 0.0)
+        crate.Sleeping = false
+        T.IsTrue(srv.RegisterBodyWithKind((uint32)77, QuaxelGameplayBodyKind.Crate, vec3(0.35, 0.35, 0.35), crate, false))
+
+        QuaxelBodyOwnerChange ch
+        T.IsTrue(srv.UpdateOwnership((uint32)77, (uint32)10, (uint32)5, true, ch))
+        T.AreEqual(ch.OwnerClientId, (uint32)5)
+
+        // Owner disconnects mid-motion -> body falls back to Server ownership and server steps it to rest.
+        T.IsTrue(srv.OnClientDisconnect((uint32)5, (uint32)11, ch))
+        T.AreEqual(ch.OwnerKind, QuaxelBodyOwnerKind.Server)
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        for t : 12; t < 240; t++ {
+            srv.StepServerOwnedBody(0, (uint32)t, dt, 0.0, false)
+        }
+        T.IsTrue(srv.Bodies[0].ValidatedState.Position.X > 1.0)
+        T.IsTrue(srv.Bodies[0].ValidatedState.Sleeping)
+
+        // Sampled re-simulation audit (set to 100% for deterministic check) catches subtle drift
+        // even when speed and continuity bounds pass individually.
+        QuaxelServerGameplayBodies auditSrv
+        auditSrv.SampleAuditRatePercent = 100
+        auditSrv.SampleDivergenceMeters = 0.20
+        QuaxelBodyNetState b
+        b.NetId = (uint32)88
+        b.Tick = (uint32)100
+        b.Position = vec3(0.0, 0.35, 0.0)
+        b.LinearVelocity = vec3(2.0, 0.0, 0.0)
+        b.Sleeping = false
+        T.IsTrue(auditSrv.RegisterBody((uint32)88, b, false))
+        T.IsTrue(auditSrv.UpdateOwnership((uint32)88, (uint32)100, (uint32)9, true, ch))
+
+        // Client claims body moved backwards -0.5 m over 10 ticks while claiming +2 m/s east velocity.
+        QuaxelBodyNetState drifted = b
+        drifted.Tick = (uint32)110
+        drifted.Position = vec3(-0.35, 0.35, 0.0)
+        drifted.LinearVelocity = vec3(2.0, 0.0, 0.0)
+        bool corr = false
+        bool fb = false
+        QuaxelBodyNetState lastValid
+        T.IsFalse(auditSrv.SubmitOwnerUpdate((uint32)9, drifted, false, 0.0, true, corr, lastValid, fb))
+        T.IsTrue(corr)
+        T.AreEqual(auditSrv.TotalSampleMismatches, 1)
+        T.AreEqual(auditSrv.StrikesFor((uint32)9), 1)
+
+        // Wake rule check: recent break authorizes wake even without owner contact.
+        auditSrv.RecordBreakWake((uint32)200, vec3(1.0, 0.35, 0.0))
+        T.IsTrue(auditSrv.IsWakeAuthorized(0, (uint32)205, false))
+        T.IsFalse(auditSrv.IsWakeAuthorized(0, (uint32)250, false))
+    }
 }

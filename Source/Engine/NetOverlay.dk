@@ -50,8 +50,9 @@ QuaxelNetOverlay
     Draw(QuaxelUi& ui, QuaxelNetStats stats, QuaxelNetConnectionState state, int x, int y)
     {
         if !Visible { return }
+        bool showBodies = stats.BodyOwnershipChanges > 0 || stats.BodyCorrections > 0 || stats.BodyWitnessSent > 0 || stats.BodySnaps > 0
         int panelW = 244
-        int panelH = 74
+        int panelH = showBodies ? 86 | 74
         uint bg = 0xCC10141A
         uint border = 0xFF2B3442
         uint titleColor = HealthColor(state, stats)
@@ -79,6 +80,9 @@ QuaxelNetOverlay
         ui.OverlayText(tx, ty + step * 3, "BUF: " + QuaxelUi.FormatInt(stats.ServerBufferDepth) + "  LEAD: " + QuaxelUi.FormatInt(stats.ClientLeadTicks) + "t  DIL: " + QuaxelUi.FormatInt(dilPct) + "%", textColor)
         ui.OverlayText(tx, ty + step * 4, "CORR: " + QuaxelUi.FormatInt(stats.Corrections) + " (MAX " + QuaxelUi.FormatInt(maxCorrMm) + "mm)  TERR: " + QuaxelUi.FormatInt(stats.TerrainReplayCorrections), textColor)
         ui.OverlayText(tx, ty + step * 5, "INTERP: " + QuaxelUi.FormatInt(interpMs) + "ms  PKTS: " + QuaxelUi.FormatInt(stats.PacketsSent) + "/" + QuaxelUi.FormatInt(stats.PacketsReceived), textColor)
+        if showBodies {
+            ui.OverlayText(tx, ty + step * 6, "PHYS: OWN " + QuaxelUi.FormatInt(stats.BodyOwnershipChanges) + " CORR " + QuaxelUi.FormatInt(stats.BodyCorrections) + " WIT " + QuaxelUi.FormatInt(stats.BodyWitnessSent) + " SNAP " + QuaxelUi.FormatInt(stats.BodySnaps), textColor)
+        }
     }
 }
 T{

@@ -163,6 +163,11 @@ QuaxelNetStats
     int ClientLeadTicks
     float TimeDilation
     float InterpDelayMs
+    // Phase 10 (§10.4 & §17): gameplay physics ownership telemetry.
+    int BodyOwnershipChanges
+    int BodyCorrections
+    int BodyWitnessSent
+    int BodySnaps
 }
 T{
     QuantizeMoveAndYawRoundTrips()

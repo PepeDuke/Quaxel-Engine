@@ -8,6 +8,13 @@ QuaxelBodyOwnerKind : uint8
     Server
 }
 
+QuaxelGameplayBodyKind : uint8
+#@{
+    Crate,
+    Boulder,
+    Bridge
+}
+
 // Replicated state of a Gameplay = true rigid body (crate, boulder, collapsing bridge).
 QuaxelBodyNetState
 {
@@ -20,11 +27,72 @@ QuaxelBodyNetState
     bool Sleeping
 }
 
+// Plain zero-default wire entry for fixed-size batch packets (no quat default).
+QuaxelBodyWireState
+{
+    uint32 NetId
+    uint32 Tick
+    vec3 Position
+    float Ox
+    float Oy
+    float Oz
+    float Ow
+    vec3 LinearVelocity
+    vec3 AngularVelocity
+    bool Sleeping
+    bool IsCorrection
+
+    QuaxelBodyNetState ToNetState()
+    {
+        QuaxelBodyNetState s
+        s.NetId = NetId
+        s.Tick = Tick
+        s.Position = Position
+        float len = Math.Sqrt(Ox * Ox + Oy * Oy + Oz * Oz + Ow * Ow)
+        s.Orientation = len > 0.0001 ? quat(Ox / len, Oy / len, Oz / len, Ow / len) | quat(0.0, 0.0, 0.0, 1.0)
+        s.LinearVelocity = LinearVelocity
+        s.AngularVelocity = AngularVelocity
+        s.Sleeping = Sleeping
+        return s
+    }
+}
+#{
+    QuaxelBodyWireState FromNetState(QuaxelBodyNetState s, bool isCorrection)
+    {
+        QuaxelBodyWireState w
+        w.NetId = s.NetId
+        w.Tick = s.Tick
+        w.Position = s.Position
+        w.Ox = s.Orientation.X
+        w.Oy = s.Orientation.Y
+        w.Oz = s.Orientation.Z
+        w.Ow = s.Orientation.W
+        w.LinearVelocity = s.LinearVelocity
+        w.AngularVelocity = s.AngularVelocity
+        w.Sleeping = s.Sleeping
+        w.IsCorrection = isCorrection
+        return w
+    }
+}
+
+// Unreliable 20 Hz batch of awake gameplay body states (Client -> Server owner updates,
+// or Server -> Client relays and rejected-update corrections).
+QuaxelBodyStateBatchPacket
+{
+    uint32 ServerTick
+    vec3 Origin
+    int Count
+    QuaxelBodyWireState [24] Bodies
+}
+
 // Sent by the server whenever ownership of a gameplay body moves to a new client or server fallback.
 QuaxelBodyOwnerChange
 {
     bool Changed
     uint32 NetId
+    QuaxelGameplayBodyKind Kind = QuaxelGameplayBodyKind.Crate
+    bool MultiPlayerStandable
+    vec3 HalfExtents
     QuaxelBodyOwnerKind OwnerKind = QuaxelBodyOwnerKind.None
     uint32 OwnerClientId
     uint32 FromTick
@@ -85,6 +153,115 @@ QuaxelBodyNetCodec
         }
         return state
     }
+
+    // Encodes an unreliable batch of up to 24 gameplay body states into a packet writer (< 1164 B MTU).
+    bool WriteBodyStateBatch(QuaxelPacketWriter& writer, QuaxelBodyStateBatchPacket& batch)
+    {
+        int count = Math.Clamp(batch.Count, 0, 24)
+        QuaxelNetBitWriter bw
+        bw.WriteVarU32(batch.ServerTick)
+        bw.WritePositionMm(batch.Origin, vec3(0.0, 0.0, 0.0))
+        bw.WriteBits((uint32)count, 6)
+        for i : 0; i < count; i++ {
+            bw.WriteBool(batch.Bodies[i].IsCorrection)
+            WriteState(bw, batch.Origin, batch.Bodies[i].ToNetState())
+        }
+        bw.Flush()
+        if bw.Overflow || writer.Length + 2 + bw.ByteLength > 1164 { return false }
+        writer.WriteU16((uint16)bw.ByteLength)
+        for i : 0; i < bw.ByteLength; i++ { writer.WriteU8(bw.Data[i]) }
+        return !writer.Overflow
+    }
+
+    bool ReadBodyStateBatch(QuaxelPacketReader& reader, uint8 [1200]& data, QuaxelBodyStateBatchPacket& outBatch)
+    {
+        outBatch.Count = 0
+        int bitBytes = (int)reader.ReadU16(data)
+        if reader.Failed || bitBytes <= 0 || bitBytes > 1140 || reader.Remaining() < bitBytes { return false }
+        uint8 [1200] bitBuf
+        for i : 0; i < bitBytes; i++ { bitBuf[i] = reader.ReadU8(data) }
+        if reader.Failed { return false }
+        QuaxelNetBitReader br
+        br.Begin(bitBytes)
+        outBatch.ServerTick = br.ReadVarU32(bitBuf)
+        outBatch.Origin = br.ReadPositionMm(bitBuf, vec3(0.0, 0.0, 0.0))
+        int count = (int)br.ReadBits(bitBuf, 6)
+        if br.Failed || count < 0 || count > 24 { return false }
+        outBatch.Count = count
+        for i : 0; i < count; i++ {
+            bool corr = br.ReadBool(bitBuf)
+            QuaxelBodyNetState st = ReadState(br, bitBuf, outBatch.Origin)
+            outBatch.Bodies[i] = QuaxelBodyWireState.FromNetState(st, corr)
+            if br.Failed { return false }
+        }
+        return !br.Failed
+    }
+
+    // Encodes a reliable BodyOwnerChange payload into a 256-byte reliable buffer.
+    int EncodeOwnerChange(QuaxelBodyOwnerChange& change, uint8 [256]& outBuf)
+    {
+        QuaxelNetBitWriter bw
+        bw.WriteVarU32(change.NetId)
+        bw.WriteBits((uint32)change.Kind, 4)
+        bw.WriteBool(change.MultiPlayerStandable)
+        bw.WriteBits((uint32)change.OwnerKind, 4)
+        bw.WriteVarU32(change.OwnerClientId)
+        bw.WriteVarU32(change.FromTick)
+        bw.WritePositionMm(change.HalfExtents, vec3(0.0, 0.0, 0.0))
+        WriteState(bw, vec3(0.0, 0.0, 0.0), change.State)
+        bw.Flush()
+        if bw.Overflow || bw.ByteLength > 256 { return 0 }
+        for i : 0; i < bw.ByteLength; i++ { outBuf[i] = bw.Data[i] }
+        return bw.ByteLength
+    }
+
+    bool DecodeOwnerChange(uint8 [256]& data, int length, QuaxelBodyOwnerChange& outChange)
+    {
+        if length <= 0 || length > 256 { return false }
+        uint8 [1200] wide
+        for i : 0; i < length; i++ { wide[i] = data[i] }
+        QuaxelNetBitReader br
+        br.Begin(length)
+        outChange.Changed = true
+        outChange.NetId = br.ReadVarU32(wide)
+        outChange.Kind = (QuaxelGameplayBodyKind)br.ReadBits(wide, 4)
+        outChange.MultiPlayerStandable = br.ReadBool(wide)
+        outChange.OwnerKind = (QuaxelBodyOwnerKind)br.ReadBits(wide, 4)
+        outChange.OwnerClientId = br.ReadVarU32(wide)
+        outChange.FromTick = br.ReadVarU32(wide)
+        outChange.HalfExtents = br.ReadPositionMm(wide, vec3(0.0, 0.0, 0.0))
+        outChange.State = ReadState(br, wide, vec3(0.0, 0.0, 0.0))
+        return !br.Failed && outChange.NetId != (uint32)0
+    }
+
+    // Encodes a reliable 16-byte BodyWitness report (NetId + Tick + 10 cm PositionHash).
+    int EncodeWitnessReport(QuaxelBodyWitnessReport& report, uint8 [256]& outBuf)
+    {
+        QuaxelPacketWriter pw
+        pw.WriteU32(report.NetId)
+        pw.WriteU32(report.Tick)
+        pw.WriteU32((uint32)(report.PositionHash10Cm & (uint64)0xFFFFFFFF))
+        pw.WriteU32((uint32)((report.PositionHash10Cm >> (uint64)32) & (uint64)0xFFFFFFFF))
+        if pw.Overflow || pw.Length > 256 { return 0 }
+        for i : 0; i < pw.Length; i++ { outBuf[i] = pw.Data[i] }
+        return pw.Length
+    }
+
+    bool DecodeWitnessReport(uint8 [256]& data, int length, uint32 senderClientId, QuaxelBodyWitnessReport& outReport)
+    {
+        if length < 16 || length > 256 { return false }
+        uint8 [1200] wide
+        for i : 0; i < length; i++ { wide[i] = data[i] }
+        QuaxelPacketReader pr
+        pr.Begin(length)
+        outReport.WitnessClientId = senderClientId
+        outReport.NetId = pr.ReadU32(wide)
+        outReport.Tick = pr.ReadU32(wide)
+        uint32 lo = pr.ReadU32(wide)
+        uint32 hi = pr.ReadU32(wide)
+        outReport.PositionHash10Cm = (uint64)lo | ((uint64)hi << (uint64)32)
+        return !pr.Failed && outReport.NetId != (uint32)0
+    }
 }
 T{
     GameplayBodyStateCodecAndWitnessHashRoundTrip()
@@ -120,5 +297,65 @@ T{
         uint64 hFar = QuaxelBodyNetCodec.ComputeWitnessHash(vec3(5.50, 0.50, -2.40))
         T.AreEqual(h1, h2)
         T.AreNotEqual(h1, hFar)
+
+        // Batch packet round-trip for 24 awake bodies fits comfortably under 1164 B MTU.
+        QuaxelBodyStateBatchPacket batch
+        batch.ServerTick = (uint32)999
+        batch.Origin = vec3(10.0, 0.0, -5.0)
+        batch.Count = 24
+        for i : 0; i < 24; i++ {
+            QuaxelBodyNetState item = src
+            item.NetId = (uint32)(70000 + i)
+            item.Position = batch.Origin + vec3((float)i * 0.5, 0.5, 0.0)
+            batch.Bodies[i] = QuaxelBodyWireState.FromNetState(item, (i % 5) == 0)
+        }
+        QuaxelPacketWriter pw
+        T.IsTrue(QuaxelBodyNetCodec.WriteBodyStateBatch(pw, batch))
+        T.IsTrue(pw.Length < 1100)
+        QuaxelPacketReader pr
+        pr.Begin(pw.Length)
+        QuaxelBodyStateBatchPacket outBatch
+        T.IsTrue(QuaxelBodyNetCodec.ReadBodyStateBatch(pr, pw.Data, outBatch))
+        T.AreEqual(outBatch.ServerTick, (uint32)999)
+        T.AreEqual(outBatch.Count, 24)
+        T.AreEqual(outBatch.Bodies[23].NetId, (uint32)70023)
+        T.IsTrue(outBatch.Bodies[0].IsCorrection)
+        T.IsFalse(outBatch.Bodies[1].IsCorrection)
+
+        // Reliable BodyOwnerChange round-trip.
+        QuaxelBodyOwnerChange oc
+        oc.NetId = (uint32)70001
+        oc.Kind = QuaxelGameplayBodyKind.Boulder
+        oc.MultiPlayerStandable = true
+        oc.HalfExtents = vec3(0.45, 0.45, 0.45)
+        oc.OwnerKind = QuaxelBodyOwnerKind.Server
+        oc.OwnerClientId = (uint32)0
+        oc.FromTick = (uint32)321
+        oc.State = src
+        uint8 [256] relBuf
+        int ocLen = QuaxelBodyNetCodec.EncodeOwnerChange(oc, relBuf)
+        T.IsTrue(ocLen > 0 && ocLen <= 128)
+        QuaxelBodyOwnerChange outOc
+        T.IsTrue(QuaxelBodyNetCodec.DecodeOwnerChange(relBuf, ocLen, outOc))
+        T.AreEqual(outOc.NetId, (uint32)70001)
+        T.AreEqual(outOc.Kind, QuaxelGameplayBodyKind.Boulder)
+        T.IsTrue(outOc.MultiPlayerStandable)
+        T.AreEqual(outOc.OwnerKind, QuaxelBodyOwnerKind.Server)
+        T.AreEqual(outOc.FromTick, (uint32)321)
+        T.IsTrue((outOc.HalfExtents - oc.HalfExtents).Length() < 0.002)
+
+        // Reliable BodyWitnessReport round-trip.
+        QuaxelBodyWitnessReport wr
+        wr.NetId = (uint32)70001
+        wr.Tick = (uint32)360
+        wr.PositionHash10Cm = h1
+        int wrLen = QuaxelBodyNetCodec.EncodeWitnessReport(wr, relBuf)
+        T.AreEqual(wrLen, 16)
+        QuaxelBodyWitnessReport outWr
+        T.IsTrue(QuaxelBodyNetCodec.DecodeWitnessReport(relBuf, wrLen, (uint32)42, outWr))
+        T.AreEqual(outWr.WitnessClientId, (uint32)42)
+        T.AreEqual(outWr.NetId, (uint32)70001)
+        T.AreEqual(outWr.Tick, (uint32)360)
+        T.AreEqual(outWr.PositionHash10Cm, h1)
     }
 }

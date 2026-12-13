@@ -6,10 +6,13 @@
 QuaxelServerGameplayBody
 {
     uint32 NetId
+    QuaxelGameplayBodyKind Kind = QuaxelGameplayBodyKind.Crate
+    vec3 HalfExtents = vec3(0.35, 0.35, 0.35)
     bool MultiPlayerStandable
     QuaxelBodyOwnerKind OwnerKind = QuaxelBodyOwnerKind.None
     uint32 OwnerClientId
     QuaxelBodyNetState ValidatedState
+    bool DirtyForBroadcast
     // Hysteresis state (10 ticks candidate contact, 30 ticks owner no-contact).
     int OwnerNoContactTicks
     uint32 CandidateClientId
@@ -44,6 +47,18 @@ QuaxelServerGameplayBodies
     int StrikeThreshold = 3
     int WitnessMinReporters = 2
     int WitnessFlagRounds = 2
+    // Random sample re-simulation audit (1% by default, Multiplayer.md §10.4).
+    int SampleAuditRatePercent = 1
+    float SampleDivergenceMeters = 0.75
+    // Aggregate telemetry (§17).
+    int TotalOwnershipChanges
+    int TotalRejectedUpdates
+    int TotalWitnessDisagreements
+    int TotalSampleMismatches
+    int ServerFallbackCount
+    // Recent break event tracking for §10.4 wake authorization.
+    uint32 LastBreakTick
+    vec3 LastBreakPos
 
     QuaxelServerGameplayBody [] Bodies
     QuaxelClientStrikeRecord [] Strikes
@@ -52,6 +67,35 @@ QuaxelServerGameplayBodies
     {
         while Bodies.Len > 0 { Bodies-- }
         while Strikes.Len > 0 { Strikes-- }
+        TotalOwnershipChanges = 0
+        TotalRejectedUpdates = 0
+        TotalWitnessDisagreements = 0
+        TotalSampleMismatches = 0
+        ServerFallbackCount = 0
+        LastBreakTick = (uint32)0
+        LastBreakPos = vec3(0.0, 0.0, 0.0)
+    }
+
+    RecordBreakWake(uint32 tick, vec3 pos)
+    {
+        LastBreakTick = tick
+        LastBreakPos = pos
+    }
+
+    // Checks §10.4 wake rules: owner contact, recent break nearby, or another awake body nearby.
+    bool IsWakeAuthorized(int idx, uint32 tick, bool ownerContact)
+    {
+        if idx < 0 || idx >= (int)Bodies.Len { return false }
+        if ownerContact { return true }
+        vec3 p = Bodies[idx].ValidatedState.Position
+        if LastBreakTick != (uint32)0 && tick >= LastBreakTick && tick - LastBreakTick <= (uint32)15 {
+            if (p - LastBreakPos).Length() <= 3.5 { return true }
+        }
+        for i : 0; i < Bodies.Len; i++ {
+            if (int)i == idx || Bodies[i].ValidatedState.Sleeping { continue }
+            if (p - Bodies[i].ValidatedState.Position).Length() <= 2.2 { return true }
+        }
+        return false
     }
 
     int FindBodyIndex(uint32 netId)
@@ -91,17 +135,93 @@ QuaxelServerGameplayBodies
     // are always server-owned; other bodies start unowned (sleeping) or owned by an initial client.
     bool RegisterBody(uint32 netId, QuaxelBodyNetState initial, bool multiPlayerStandable)
     {
+        return RegisterBodyWithKind(netId, multiPlayerStandable ? QuaxelGameplayBodyKind.Bridge | QuaxelGameplayBodyKind.Crate, vec3(0.35, 0.35, 0.35), initial, multiPlayerStandable)
+    }
+
+    bool RegisterBodyWithKind(uint32 netId, QuaxelGameplayBodyKind kind, vec3 halfExtents, QuaxelBodyNetState initial, bool multiPlayerStandable)
+    {
         if netId == (uint32)0 || FindBodyIndex(netId) >= 0 { return false }
         if !initial.Sleeping && AwakeBodyCount() >= MaxAwakeGameplayBodies { return false }
 
         QuaxelServerGameplayBody b
         b.NetId = netId
+        b.Kind = kind
+        b.HalfExtents = halfExtents
         b.MultiPlayerStandable = multiPlayerStandable
         b.ValidatedState = initial
         b.ValidatedState.NetId = netId
         b.OwnerKind = multiPlayerStandable ? QuaxelBodyOwnerKind.Server | QuaxelBodyOwnerKind.None
         b.OwnerClientId = (uint32)0
+        b.DirtyForBroadcast = true
         Bodies += b
+        return true
+    }
+
+    bool BuildOwnerChangeSnapshot(int idx, uint32 tick, QuaxelBodyOwnerChange& outChange)
+    {
+        if idx < 0 || idx >= (int)Bodies.Len { return false }
+        outChange.Changed = true
+        outChange.NetId = Bodies[idx].NetId
+        outChange.Kind = Bodies[idx].Kind
+        outChange.MultiPlayerStandable = Bodies[idx].MultiPlayerStandable
+        outChange.HalfExtents = Bodies[idx].HalfExtents
+        outChange.OwnerKind = Bodies[idx].OwnerKind
+        outChange.OwnerClientId = Bodies[idx].OwnerClientId
+        outChange.FromTick = tick
+        outChange.State = Bodies[idx].ValidatedState
+        return true
+    }
+
+    bool ForceServerFallback(uint32 netId, uint32 tick, QuaxelBodyOwnerChange& outChange)
+    {
+        outChange.Changed = false
+        int idx = FindBodyIndex(netId)
+        if idx < 0 { return false }
+        ServerFallbackCount++
+        return CommitOwnerChange(idx, QuaxelBodyOwnerKind.Server, (uint32)0, tick, outChange)
+    }
+
+    // Steps a server-owned or server-fallback body without requiring GPU/debris pools:
+    // damped slide + gravity + terrain ground clamp + sleep settling (§10.4).
+    bool StepServerOwnedBody(int idx, uint32 tick, float dt, float groundY, bool terrainBlocked)
+    {
+        if idx < 0 || idx >= (int)Bodies.Len || dt <= 0.0 { return false }
+        if Bodies[idx].OwnerKind != QuaxelBodyOwnerKind.Server { return false }
+        if Bodies[idx].ValidatedState.Sleeping { return false }
+
+        vec3 pos = Bodies[idx].ValidatedState.Position
+        vec3 vel = Bodies[idx].ValidatedState.LinearVelocity
+        float minY = groundY + Bodies[idx].HalfExtents.Y
+        if pos.Y > minY + 0.01 {
+            vel.Y = vel.Y - 18.0 * dt
+        }
+        float speed = vel.Length()
+        if speed > MaxLinearSpeed { vel = vel * (MaxLinearSpeed / speed) }
+
+        vec3 nextPos = pos + vel * dt
+        if terrainBlocked {
+            vel.X = 0.0
+            vel.Z = 0.0
+            nextPos.X = pos.X
+            nextPos.Z = pos.Z
+        }
+        if nextPos.Y <= minY {
+            nextPos.Y = minY
+            if vel.Y < 0.0 { vel.Y = 0.0 }
+        }
+        float damp = Math.Max(0.0, 1.0 - 2.0 * dt)
+        vel = vel * damp
+        Bodies[idx].ValidatedState.Position = nextPos
+        Bodies[idx].ValidatedState.LinearVelocity = vel
+        Bodies[idx].ValidatedState.AngularVelocity = Bodies[idx].ValidatedState.AngularVelocity * damp
+        Bodies[idx].ValidatedState.Tick = tick
+        Bodies[idx].DirtyForBroadcast = true
+
+        if vel.Length() < 0.02 && nextPos.Y <= minY + 0.02 {
+            Bodies[idx].ValidatedState.LinearVelocity = vec3(0.0, 0.0, 0.0)
+            Bodies[idx].ValidatedState.AngularVelocity = vec3(0.0, 0.0, 0.0)
+            Bodies[idx].ValidatedState.Sleeping = true
+        }
         return true
     }
 
@@ -220,14 +340,28 @@ QuaxelServerGameplayBodies
                 valid = false
             }
         }
+        // 6. Random 1% sampled re-simulation audit (§10.4): when coasting without a large
+        // contact impulse, compare reported position against damped integration from `prev`.
+        if valid && !prev.Sleeping && SampleAuditRatePercent > 0 && deltaV < 1.5 {
+            uint32 sampleHash = (state.NetId * (uint32)2654435761) ^ (state.Tick * (uint32)2246822519)
+            if (int)(sampleHash % (uint32)100) < SampleAuditRatePercent {
+                vec3 expectedPos = prev.Position + prev.LinearVelocity * dt
+                if (state.Position - expectedPos).Length() > SampleDivergenceMeters {
+                    valid = false
+                    TotalSampleMismatches++
+                }
+            }
+        }
 
         if !valid {
             Bodies[idx].RejectedUpdates++
+            TotalRejectedUpdates++
             outCorrectionNeeded = true
             outLastValid = prev
             int strikes = RecordStrike(senderClientId)
             if strikes >= StrikeThreshold {
                 FlagClient(senderClientId)
+                ServerFallbackCount++
                 QuaxelBodyOwnerChange fallback
                 CommitOwnerChange(idx, QuaxelBodyOwnerKind.Server, (uint32)0, prev.Tick, fallback)
                 outFallbackTriggered = true
@@ -236,6 +370,7 @@ QuaxelServerGameplayBodies
         }
 
         Bodies[idx].ValidatedState = state
+        Bodies[idx].DirtyForBroadcast = true
         return true
     }
 
@@ -261,6 +396,7 @@ QuaxelServerGameplayBodies
         } else {
             Bodies[idx].WitnessDisagreements++
             Bodies[idx].TotalWitnessDisagreements++
+            TotalWitnessDisagreements++
             if Bodies[idx].WitnessAgreements == 0 && Bodies[idx].WitnessDisagreements >= WitnessMinReporters {
                 Bodies[idx].ConsecutiveUnanimousDisagreements++
                 if Bodies[idx].ConsecutiveUnanimousDisagreements >= WitnessFlagRounds {
@@ -288,8 +424,13 @@ QuaxelServerGameplayBodies
         Bodies[idx].OwnerKind = newKind
         Bodies[idx].OwnerClientId = newClientId
         Bodies[idx].OwnershipChanges++
+        TotalOwnershipChanges++
+        Bodies[idx].DirtyForBroadcast = true
         outChange.Changed = true
         outChange.NetId = Bodies[idx].NetId
+        outChange.Kind = Bodies[idx].Kind
+        outChange.MultiPlayerStandable = Bodies[idx].MultiPlayerStandable
+        outChange.HalfExtents = Bodies[idx].HalfExtents
         outChange.OwnerKind = newKind
         outChange.OwnerClientId = newClientId
         outChange.FromTick = tick

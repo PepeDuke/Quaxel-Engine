@@ -1,0 +1,160 @@
+// Server-only deterministic .qrec v2 replay auditor (Multiplayer.md §13 & §19 Phase 10).
+// Replays recorded QuaxelPlayerCommand streams step by step, compares per-tick and
+// chained final QuaxelMoveStateHash values, and pinpoints the exact diverging tick.
+
+QuaxelReplayAuditResult
+{
+    bool Opened
+    bool Passed
+    uint32 AreaId
+    uint64 AreaSeed
+    int CommandsChecked
+    uint32 FirstMismatchTick
+    uint64 ExpectedHash
+    uint64 ActualHash
+    uint64 FinalHash
+}
+
+QuaxelReplayAuditor
+{
+    -QuaxelCommandReplayer Replayer
+    QuaxelCommandLogHeader Header
+    -bool Active
+    -int Checked
+    -bool HasMismatch
+    -uint32 MismatchTick
+    -uint64 MismatchExpected
+    -uint64 MismatchActual
+    -uint64 ChainedHash
+
+    bool Open(string path)
+    {
+        Close()
+        if !Replayer.Open(path) { return false }
+        Header = Replayer.Header
+        Active = true
+        Checked = 0
+        HasMismatch = false
+        MismatchTick = (uint32)0
+        MismatchExpected = (uint64)0
+        MismatchActual = (uint64)0
+        ChainedHash = (uint64)0
+        return true
+    }
+
+    bool NextCommand(QuaxelPlayerCommand& outCmd, uint64& outExpectedHash)
+    {
+        if !Active { return false }
+        return Replayer.ReadCommandWithHash(outCmd, outExpectedHash)
+    }
+
+    // Verifies one replayed tick's move state against the recorded per-tick hash.
+    bool VerifyTick(uint32 tick, QuaxelNetMoveState state, uint64 expectedHash)
+    {
+        uint64 actual = QuaxelMoveStateHash.Of(state)
+        ChainedHash = QuaxelMoveStateHash.Chain(ChainedHash, tick, state)
+        Checked++
+        if Header.HasStateHashes() && expectedHash != (uint64)0 && actual != expectedHash {
+            if !HasMismatch {
+                HasMismatch = true
+                MismatchTick = tick
+                MismatchExpected = expectedHash
+                MismatchActual = actual
+            }
+            return false
+        }
+        return true
+    }
+
+    Finish(QuaxelReplayAuditResult& outResult)
+    {
+        outResult.Opened = Active || Checked > 0
+        outResult.AreaId = Header.AreaId
+        outResult.AreaSeed = Header.AreaSeed
+        outResult.CommandsChecked = Checked
+        outResult.FirstMismatchTick = MismatchTick
+        outResult.ExpectedHash = MismatchExpected
+        outResult.ActualHash = MismatchActual
+        outResult.FinalHash = ChainedHash
+        bool finalOk = Header.ExpectedFinalHash == (uint64)0 || ChainedHash == Header.ExpectedFinalHash
+        if !finalOk && !HasMismatch {
+            HasMismatch = true
+            outResult.ExpectedHash = Header.ExpectedFinalHash
+            outResult.ActualHash = ChainedHash
+        }
+        outResult.Passed = outResult.Opened && Checked > 0 && !HasMismatch && finalOk
+        Close()
+    }
+
+    Close()
+    {
+        Active = false
+        Replayer.Close()
+    }
+}
+T{
+    ReplayAuditPassesCleanLogAndCatchesTamperedHash()
+    {
+        string cleanPath = ".duck/replay-audit-clean.qrec"
+        string badPath = ".duck/replay-audit-tampered.qrec"
+
+        // Record a 20-tick deterministic linear walk with per-tick hashes.
+        QuaxelCommandRecorder recClean
+        T.IsTrue(recClean.Open(cleanPath, (uint32)1, (uint64)7, true, (uint64)0))
+        QuaxelCommandRecorder recBad
+        T.IsTrue(recBad.Open(badPath, (uint32)1, (uint64)7, true, (uint64)0))
+
+        QuaxelNetMoveState sim
+        sim.Position = vec3(0.0, 0.0, 0.0)
+        sim.Velocity = vec3(3.0, 0.0, 0.0)
+        float dt = (float)Quaxel.FixedDeltaSeconds()
+        for t : 1; t <= 20; t++ {
+            QuaxelPlayerCommand cmd
+            cmd.Tick = (uint32)t
+            cmd.MoveX = (int16)32767
+            sim.Position = sim.Position + sim.Velocity * dt
+            uint64 h = QuaxelMoveStateHash.Of(sim)
+            T.IsTrue(recClean.WriteCommandWithHash(cmd, h))
+            // Tamper with tick 12's recorded hash in badPath.
+            T.IsTrue(recBad.WriteCommandWithHash(cmd, t == 12 ? h ^ (uint64)0xBEEF | h))
+        }
+        recClean.Close()
+        recBad.Close()
+
+        // Audit clean log -> Passed == true, 20 commands verified.
+        QuaxelReplayAuditor aud1
+        T.IsTrue(aud1.Open(cleanPath))
+        QuaxelNetMoveState replay1
+        replay1.Position = vec3(0.0, 0.0, 0.0)
+        replay1.Velocity = vec3(3.0, 0.0, 0.0)
+        QuaxelPlayerCommand c
+        uint64 expH = (uint64)0
+        while aud1.NextCommand(c, expH) {
+            replay1.Position = replay1.Position + replay1.Velocity * dt
+            aud1.VerifyTick(c.Tick, replay1, expH)
+        }
+        QuaxelReplayAuditResult r1
+        aud1.Finish(r1)
+        T.IsTrue(r1.Passed)
+        T.AreEqual(r1.CommandsChecked, 20)
+        T.AreEqual(r1.FirstMismatchTick, (uint32)0)
+
+        // Audit tampered log -> Passed == false, FirstMismatchTick == 12.
+        QuaxelReplayAuditor aud2
+        T.IsTrue(aud2.Open(badPath))
+        QuaxelNetMoveState replay2
+        replay2.Position = vec3(0.0, 0.0, 0.0)
+        replay2.Velocity = vec3(3.0, 0.0, 0.0)
+        while aud2.NextCommand(c, expH) {
+            replay2.Position = replay2.Position + replay2.Velocity * dt
+            aud2.VerifyTick(c.Tick, replay2, expH)
+        }
+        QuaxelReplayAuditResult r2
+        aud2.Finish(r2)
+        T.IsFalse(r2.Passed)
+        T.AreEqual(r2.FirstMismatchTick, (uint32)12)
+
+        QuaxelFiles.Remove(cleanPath)
+        QuaxelFiles.Remove(badPath)
+    }
+}
