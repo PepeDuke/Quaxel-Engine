@@ -334,7 +334,7 @@ QuaxelEngine
             shot.ShowCursor(ui)
             ui.Layout(width, height, mouseX, mouseY, QuaxelPlatform.IsMouseButtonDown())
 
-            game.RenderAlpha(stepper.Alpha())
+            game.RenderAlpha(world, stepper.Alpha())
             if RedrawFailed || !Render(world, ui, width, height) {
                 Print("Rendering failed")
                 success = false

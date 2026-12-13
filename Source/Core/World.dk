@@ -1803,7 +1803,7 @@ QuaxelGameInstance
 
     // Called before rendering with the leftover fraction [0, 1) of a fixed step
     // so presentation can interpolate local entities smoothly.
-    RenderAlpha(float alpha) {}
+    RenderAlpha(QuaxelWorld& world, float alpha) {}
 
     // Runs when a node's clip reaches a frame with a `call` line, or a call
     // added with world.AddAnimationCall, before FixedStep of the same step.

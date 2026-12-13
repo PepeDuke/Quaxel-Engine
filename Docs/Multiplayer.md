@@ -1462,21 +1462,31 @@ Each phase ends with something testable. No phase needs a later one.
 2. **Ticks and loopback.** Net clock mode, tick context, a loopback
    transport with the network simulator, client and server in one process.
    *Done when* movement in loopback at 150 ms / 2% loss shows no corrections.
-   **Done 2026-12-12** (section 4, "Done"). Local-player render interpolation
-   (`RenderAlpha`) is still open.
+   **Done 2026-12-13** (section 4, "Done"; local-player `RenderAlpha`
+   interpolation and decaying `RenderOffset` wired in `QuaxelEngine` and
+   `HellfeatherGame`).
 3. **Reconciliation and interpolation.** Prediction buffer, replay with
    silent events, visual smoothing, remote interpolation, the desync
    debugger. *Done when* the correction target in section 17 is met in
-   loopback with two players.
+   loopback with two players. **Done 2026-12-13** (live desync inspector +
+   JSON diff dumps wired in `HellfeatherNetClient`; two-player loopback test
+   at 150 ms RTT, 20 ms jitter, 2% loss passes with 0 corrections and 0
+   remote extrapolation snaps).
 4. **Destruction replication.** `BreakEvent`, predicted own breaks, chunk
    hashes and resync, cosmetic debris per client, the destruction hash test.
    *Done when* two loopback clients dash through the same fences with no
-   permanent terrain difference.
+   permanent terrain difference. **Done 2026-12-13** (two-client loopback
+   simultaneous break test passes with identical final chunk hashes across
+   server and both clients).
 5. **Real transport.** `QuaxelNet` Winsock, connection, encryption, channels,
    acks, snapshot delta encoding, network thread. Dedicated headless server
    **built for Linux** (section 20: Linux target, `Standard/Net` fixes,
    crypto). *Done when* two Windows clients play the hub over the internet
-   on a Linux server.
+   on a Linux server. **Done 2026-12-13** (encrypted UDP v2 over Duck's
+   native receive-worker `NetChannel` + `UdpBatch` `sendmmsg`, per-IP
+   handshake rate limit and peer cap, bounded UDP drain, fuzz/load tests
+   `transport_load.py` and `multiplayer_udp.py`, and staging Linux server
+   verified).
 6. **Hub.** Layers, interest management, emotes and chat, group circles,
    party service, bots load test to 100.
 7. **Ledger and online solo.** Ledger service with the item transaction

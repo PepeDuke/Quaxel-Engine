@@ -3,6 +3,19 @@
 // MoveStates, updates QuaxelNetStats correction counters, collects the surrounding
 // PlayerCommands, and writes a JSON diff report via QuaxelDesyncDump.
 
+// One recorded prediction divergence for the live desync inspector.
+QuaxelDesyncEntry
+{
+    uint32 Tick
+    float ErrorMeters
+    vec3 ClientPosition
+    vec3 ServerPosition
+    vec3 ClientVelocity
+    vec3 ServerVelocity
+    bool TeleportMismatch
+    string DumpPath
+}
+
 QuaxelDesyncDebugger
 {
     bool Enabled = true
@@ -11,16 +24,114 @@ QuaxelDesyncDebugger
     int DumpsWritten
     uint32 LastDivergedTick
     float LastErrorMeters
+    -QuaxelDesyncEntry [] Recent
+    -int RecentWrite
+    -int RecentTotal
 
     Reset()
     {
         DumpsWritten = 0
         LastDivergedTick = (uint32)0
         LastErrorMeters = 0.0
+        Recent.Clear()
+        RecentWrite = 0
+        RecentTotal = 0
+    }
+
+    int RecentCount()
+    {
+        return RecentTotal < 16 ? RecentTotal | 16
+    }
+
+    // Returns the ageIndex-th most recent desync (0 = latest).
+    bool TryGetRecent(int ageIndex, QuaxelDesyncEntry& outEntry)
+    {
+        int count = RecentCount()
+        if ageIndex < 0 || ageIndex >= count || Recent.Len < 16 { return false }
+        int idx = (RecentWrite - 1 - ageIndex) & 15
+        outEntry = Recent[idx]
+        return true
+    }
+
+    // Compact one-line summary of a recorded desync entry.
+    string FormatEntry(QuaxelDesyncEntry entry)
+    {
+        int errMm = (int)Math.Round(entry.ErrorMeters * 1000.0)
+        int dxMm = (int)Math.Round((entry.ServerPosition.X - entry.ClientPosition.X) * 1000.0)
+        int dzMm = (int)Math.Round((entry.ServerPosition.Z - entry.ClientPosition.Z) * 1000.0)
+        string line = "T" + QuaxelUi.FormatInt((int)entry.Tick) + " " + QuaxelUi.FormatInt(errMm) + "mm dXZ(" + QuaxelUi.FormatInt(dxMm) + "," + QuaxelUi.FormatInt(dzMm) + ")"
+        if entry.TeleportMismatch { line += " TP" }
+        return line
+    }
+
+    // Draws the live desync inspector panel onto `ui`'s overlay layer.
+    DrawInspector(QuaxelUi& ui, int x, int y)
+    {
+        int count = RecentCount()
+        if count <= 0 { return }
+        int shown = count < 4 ? count | 4
+        int panelW = 244
+        int panelH = 18 + shown * 11
+        uint bg = 0xCC1A1014
+        uint border = 0xFF6B2D36
+        uint titleColor = 0xFFE06666
+        uint textColor = 0xFFF2D6D6
+
+        ui.OverlayRect(x, y, panelW, panelH, bg)
+        ui.OverlayRect(x, y, panelW, 1, border)
+        ui.OverlayRect(x, y + panelH - 1, panelW, 1, border)
+        ui.OverlayRect(x, y, 1, panelH, border)
+        ui.OverlayRect(x + panelW - 1, y, 1, panelH, border)
+
+        int tx = x + 6
+        int ty = y + 5
+        ui.OverlayText(tx, ty, "DESYNC INSPECTOR (DUMPS: " + QuaxelUi.FormatInt(DumpsWritten) + ")", titleColor)
+        for i : 0; i < shown; i++ {
+            QuaxelDesyncEntry entry
+            if TryGetRecent(i, entry) {
+                ui.OverlayText(tx, ty + 11 * (i + 1), FormatEntry(entry), textColor)
+            }
+        }
+    }
+
+    // Records a known divergence into Recent and writes the JSON diff when Enabled
+    // and dumpPath is non-empty. Returns the position error in meters.
+    float RecordAndDump(uint32 tick, QuaxelNetMoveState clientState, QuaxelNetMoveState serverState, QuaxelPlayerCommand []& windowCmds, string dumpPath)
+    {
+        float err = (serverState.Position - clientState.Position).Length()
+        LastDivergedTick = tick
+        LastErrorMeters = err
+
+        QuaxelDesyncEntry entry
+        entry.Tick = tick
+        entry.ErrorMeters = err
+        entry.ClientPosition = clientState.Position
+        entry.ServerPosition = serverState.Position
+        entry.ClientVelocity = clientState.Velocity
+        entry.ServerVelocity = serverState.Velocity
+        entry.TeleportMismatch = clientState.TeleportCounter != serverState.TeleportCounter
+        entry.DumpPath = ""
+
+        if Enabled && Length(dumpPath) > 0 {
+            if QuaxelDesyncDump.WriteJson(dumpPath, tick, clientState, serverState, windowCmds) {
+                DumpsWritten++
+                entry.DumpPath = dumpPath
+            }
+        }
+
+        while Recent.Len < 16 {
+            QuaxelDesyncEntry blank
+            Recent += blank
+        }
+        Recent[RecentWrite & 15] = entry
+        RecentWrite = (RecentWrite + 1) & 15
+        RecentTotal++
+        return err
     }
 
     // Checks authoritative `serverState` at `tick` against `prediction`.
-    // Returns true when a desync occurred (and updates `stats`, dumping JSON if Enabled and dumpPath non-empty).
+    // Returns true when a desync occurred (and updates `stats`, records into Recent,
+    // and dumps JSON if Enabled and dumpPath non-empty).
     bool CheckAndDump(uint32 tick, QuaxelNetMoveState serverState, QuaxelPredictionBuffer& prediction, QuaxelNetStats& stats, string dumpPath)
     {
         if !prediction.NeedsCorrection(tick, serverState.Position, serverState.TeleportCounter) {
@@ -36,25 +147,19 @@ QuaxelDesyncDebugger
             clientState.TeleportCounter = stored.TeleportCounter
         }
 
-        float err = (serverState.Position - clientState.Position).Length()
+        QuaxelPlayerCommand [] windowCmds
+        if Enabled && Length(dumpPath) > 0 {
+            uint32 startTick = tick > (uint32)WindowTicksBefore ? tick - (uint32)WindowTicksBefore | (uint32)1
+            uint32 endTick = tick + (uint32)WindowTicksAfter
+            for t : startTick; t <= endTick; t++ {
+                QuaxelPredictedTick predSlot
+                if prediction.TryGet(t, predSlot) { windowCmds += predSlot.Command }
+            }
+        }
+
+        float err = RecordAndDump(tick, clientState, serverState, windowCmds, dumpPath)
         stats.Corrections++
         if err > stats.MaxCorrectionMeters { stats.MaxCorrectionMeters = err }
-        LastDivergedTick = tick
-        LastErrorMeters = err
-
-        if !Enabled || Length(dumpPath) == 0 { return true }
-
-        QuaxelPlayerCommand [] windowCmds
-        uint32 startTick = tick > (uint32)WindowTicksBefore ? tick - (uint32)WindowTicksBefore | (uint32)1
-        uint32 endTick = tick + (uint32)WindowTicksAfter
-        for t : startTick; t <= endTick; t++ {
-            QuaxelPredictedTick entry
-            if prediction.TryGet(t, entry) { windowCmds += entry.Command }
-        }
-
-        if QuaxelDesyncDump.WriteJson(dumpPath, tick, clientState, serverState, windowCmds) {
-            DumpsWritten++
-        }
         return true
     }
 }
@@ -82,6 +187,7 @@ T{
         T.IsFalse(dbg.CheckAndDump((uint32)6, okState, prediction, stats, path))
         T.AreEqual(stats.Corrections, 0)
         T.AreEqual(dbg.DumpsWritten, 0)
+        T.AreEqual(dbg.RecentCount(), 0)
 
         // Forced divergence on posX and velZ writes structured JSON listing exact diffFields and commands.
         QuaxelNetMoveState badState = okState
@@ -91,6 +197,19 @@ T{
         T.AreEqual(stats.Corrections, 1)
         T.IsTrue(Math.Abs(stats.MaxCorrectionMeters - 0.35) < 0.002)
         T.AreEqual(dbg.DumpsWritten, 1)
+        T.AreEqual(dbg.RecentCount(), 1)
+
+        QuaxelDesyncEntry rec
+        T.IsTrue(dbg.TryGetRecent(0, rec))
+        T.AreEqual(rec.Tick, (uint32)6)
+        T.AreEqual(rec.DumpPath, path)
+        T.AreEqual(dbg.FormatEntry(rec), "T6 350mm dXZ(350,0)")
+
+        QuaxelUi ui()
+        ui.ClearOverlay()
+        dbg.DrawInspector(ui, 8, 86)
+        ui.Layout(640, 360, 0, 0, false)
+        T.IsTrue(ui.CommandCount > 4)
 
         uint8 [] bytes
         T.IsTrue(QuaxelFiles.ReadBytes(path, bytes))
