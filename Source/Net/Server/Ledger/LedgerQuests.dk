@@ -363,6 +363,7 @@ QuaxelLedgerService
             }
             if at >= 0 { Quests[at] = progress }
             else { Quests += progress }
+            if Ledger.Store.IsOpen() { Ledger.Store.PersistQuestRow(progress) }
             QuaxelQuestUpdate update
             update.CharacterId = characterId
             update.QuestId = rule.QuestId

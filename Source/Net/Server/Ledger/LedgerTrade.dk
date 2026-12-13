@@ -57,6 +57,9 @@ QuaxelLedger
         if goldB > 0 && GetBalance(partyB, currencyId) < goldB { return false }
 
         // Commit Lock transaction atomically.
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 tradeId = NextTradeId
         NextTradeId = NextTradeId + (uint64)1
         uint64 txId = AllocateTxId()
@@ -109,6 +112,7 @@ QuaxelLedger
         tx.ResultTradeId = tradeId
         Transactions += tx
 
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, tradeId) { return false }
         outTradeId = tradeId
         outLockTxId = txId
         return true
@@ -136,9 +140,18 @@ QuaxelLedger
             return false
         }
 
-        if !Escrows[eIdx].ConfirmedA || !Escrows[eIdx].ConfirmedB { return true }
+        if !Escrows[eIdx].ConfirmedA || !Escrows[eIdx].ConfirmedB {
+            if Store.IsOpen() {
+                QuaxelLedgerEscrow escCopy = Escrows[eIdx]
+                if !Store.PersistEscrowOnly(escCopy) { return false }
+            }
+            return true
+        }
 
         // Both confirmed: swap escrowed items and currency atomically.
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         int idxA = Escrows[eIdx].HasItemA ? FindItemIndex(Escrows[eIdx].ItemA) | -1
         int idxB = Escrows[eIdx].HasItemB ? FindItemIndex(Escrows[eIdx].ItemB) | -1
         if Escrows[eIdx].HasItemA && (idxA < 0 || Items[idxA].OwnerKind != QuaxelItemOwnerKind.Escrow || Items[idxA].OwnerId != tradeId) {
@@ -183,6 +196,7 @@ QuaxelLedger
         tx.ResultTradeId = tradeId
         Transactions += tx
 
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, tradeId) { return false }
         outCommitTxId = txId
         return true
     }
@@ -200,6 +214,9 @@ QuaxelLedger
         int eIdx = FindEscrowIndex(tradeId)
         if eIdx < 0 || Escrows[eIdx].Closed { return false }
 
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 txId = AllocateTxId()
         int entryStart = (int)Journal.Len
         uint64 escrowVault = EscrowBalanceOwner(tradeId)
@@ -241,6 +258,7 @@ QuaxelLedger
         tx.ResultTradeId = tradeId
         Transactions += tx
 
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, tradeId) { return false }
         outCancelTxId = txId
         return true
     }

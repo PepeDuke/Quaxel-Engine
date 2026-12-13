@@ -79,6 +79,55 @@ QuaxelInstanceHandoff
     uint16 TeleportCounter
 }
 
+QuaxelPartyOp : uint8
+#@{
+    None,
+    Create,
+    Join,
+    Leave,
+    Launch,
+    JoinFriendLayer
+}
+
+QuaxelPartyPacketTag : uint8
+#@{
+    Request,
+    PartyState,
+    CircleStatus
+}
+
+QuaxelPartyRequest
+{
+    QuaxelPartyOp Op = QuaxelPartyOp.None
+    uint64 TargetId
+    uint32 ActNumber
+}
+
+QuaxelPartyStatePacket
+{
+    uint32 PartyId
+    uint32 CircleId
+    uint32 ActNumber
+    bool Launching
+    int MemberCount
+    QuaxelPartyMemberView [4] Members
+}
+
+QuaxelCircleStatusEntry
+{
+    uint32 CircleId
+    uint32 PartyId
+    uint8 MemberCount
+    uint8 MaxMembers
+    bool Launching
+}
+
+QuaxelCircleStatusPacket
+{
+    int Count
+    QuaxelCircleStatusEntry [6] Circles
+}
+
 // Compact binary codecs packing hub events into 256-byte QuaxelReliableMessage payloads.
 QuaxelHubCodec
 #{
@@ -238,6 +287,138 @@ QuaxelHubCodec
         for i : 0; i < textLen; i++ { outMsg.TextUtf8[i] = ReadU8(buf, cur) }
         return true
     }
+
+    string ChatText(QuaxelChatMessage msg)
+    {
+        if msg.TextLength <= 0 { return "" }
+        int n = msg.TextLength > 160 ? 160 | msg.TextLength
+        string out = ""
+        for i : 0; i < n; i++ {
+            int b = (int)msg.TextUtf8[i]
+            if b >= 32 && b < 127 { out += (string)char(b) }
+        }
+        return out
+    }
+
+    -WriteU64(uint8 [256]& buf, int& cur, uint64 v)
+    {
+        WriteU32(buf, cur, (uint32)(v & (uint64)0xFFFFFFFF))
+        WriteU32(buf, cur, (uint32)((v >> (uint64)32) & (uint64)0xFFFFFFFF))
+    }
+
+    -uint64 ReadU64(uint8 [256]& buf, int& cur)
+    {
+        uint64 lo = (uint64)ReadU32(buf, cur)
+        uint64 hi = (uint64)ReadU32(buf, cur)
+        return lo | (hi << (uint64)32)
+    }
+
+    QuaxelPartyPacketTag PartyTagOf(uint8 [256]& buf, int len)
+    {
+        if len < 1 { return QuaxelPartyPacketTag.Request }
+        uint8 raw = buf[0]
+        if !IsValid((QuaxelPartyPacketTag)raw) { return QuaxelPartyPacketTag.Request }
+        return (QuaxelPartyPacketTag)raw
+    }
+
+    bool EncodePartyRequest(QuaxelPartyRequest req, uint8 [256]& outBuf, int& outLen)
+    {
+        int cur = 0
+        WriteU8(outBuf, cur, (uint8)QuaxelPartyPacketTag.Request)
+        WriteU8(outBuf, cur, (uint8)req.Op)
+        WriteU64(outBuf, cur, req.TargetId)
+        WriteU32(outBuf, cur, req.ActNumber)
+        outLen = cur
+        return true
+    }
+
+    bool DecodePartyRequest(uint8 [256]& buf, int len, QuaxelPartyRequest& outReq)
+    {
+        if len != 14 || buf[0] != (uint8)QuaxelPartyPacketTag.Request { return false }
+        int cur = 1
+        uint8 opRaw = ReadU8(buf, cur)
+        if !IsValid((QuaxelPartyOp)opRaw) { return false }
+        outReq.Op = (QuaxelPartyOp)opRaw
+        outReq.TargetId = ReadU64(buf, cur)
+        outReq.ActNumber = ReadU32(buf, cur)
+        return true
+    }
+
+    bool EncodePartyState(QuaxelPartyStatePacket st, uint8 [256]& outBuf, int& outLen)
+    {
+        if st.MemberCount < 0 || st.MemberCount > 4 { return false }
+        int cur = 0
+        WriteU8(outBuf, cur, (uint8)QuaxelPartyPacketTag.PartyState)
+        WriteU32(outBuf, cur, st.PartyId)
+        WriteU32(outBuf, cur, st.CircleId)
+        WriteU32(outBuf, cur, st.ActNumber)
+        WriteU8(outBuf, cur, st.Launching ? (uint8)1 | (uint8)0)
+        WriteU8(outBuf, cur, (uint8)st.MemberCount)
+        for m : 0; m < st.MemberCount; m++ {
+            WriteU64(outBuf, cur, st.Members[m].CharacterId)
+            WriteU32(outBuf, cur, st.Members[m].NetId)
+            WriteU8(outBuf, cur, (uint8)st.Members[m].QuestStatus)
+            WriteU8(outBuf, cur, st.Members[m].IsLeader ? (uint8)1 | (uint8)0)
+        }
+        outLen = cur
+        return true
+    }
+
+    bool DecodePartyState(uint8 [256]& buf, int len, QuaxelPartyStatePacket& outSt)
+    {
+        if len < 15 || buf[0] != (uint8)QuaxelPartyPacketTag.PartyState { return false }
+        int cur = 1
+        outSt.PartyId = ReadU32(buf, cur)
+        outSt.CircleId = ReadU32(buf, cur)
+        outSt.ActNumber = ReadU32(buf, cur)
+        outSt.Launching = ReadU8(buf, cur) != (uint8)0
+        int count = (int)ReadU8(buf, cur)
+        if count < 0 || count > 4 || cur + count * 14 != len { return false }
+        outSt.MemberCount = count
+        for m : 0; m < count; m++ {
+            outSt.Members[m].CharacterId = ReadU64(buf, cur)
+            outSt.Members[m].NetId = ReadU32(buf, cur)
+            uint8 qsRaw = ReadU8(buf, cur)
+            if !IsValid((QuaxelQuestCreditStatus)qsRaw) { return false }
+            outSt.Members[m].QuestStatus = (QuaxelQuestCreditStatus)qsRaw
+            outSt.Members[m].IsLeader = ReadU8(buf, cur) != (uint8)0
+        }
+        return true
+    }
+
+    bool EncodeCircleStatus(QuaxelCircleStatusPacket pkt, uint8 [256]& outBuf, int& outLen)
+    {
+        if pkt.Count < 0 || pkt.Count > 6 { return false }
+        int cur = 0
+        WriteU8(outBuf, cur, (uint8)QuaxelPartyPacketTag.CircleStatus)
+        WriteU8(outBuf, cur, (uint8)pkt.Count)
+        for i : 0; i < pkt.Count; i++ {
+            WriteU32(outBuf, cur, pkt.Circles[i].CircleId)
+            WriteU32(outBuf, cur, pkt.Circles[i].PartyId)
+            WriteU8(outBuf, cur, pkt.Circles[i].MemberCount)
+            WriteU8(outBuf, cur, pkt.Circles[i].MaxMembers)
+            WriteU8(outBuf, cur, pkt.Circles[i].Launching ? (uint8)1 | (uint8)0)
+        }
+        outLen = cur
+        return true
+    }
+
+    bool DecodeCircleStatus(uint8 [256]& buf, int len, QuaxelCircleStatusPacket& outPkt)
+    {
+        if len < 2 || buf[0] != (uint8)QuaxelPartyPacketTag.CircleStatus { return false }
+        int cur = 1
+        int count = (int)ReadU8(buf, cur)
+        if count < 0 || count > 6 || cur + count * 11 != len { return false }
+        outPkt.Count = count
+        for i : 0; i < count; i++ {
+            outPkt.Circles[i].CircleId = ReadU32(buf, cur)
+            outPkt.Circles[i].PartyId = ReadU32(buf, cur)
+            outPkt.Circles[i].MemberCount = ReadU8(buf, cur)
+            outPkt.Circles[i].MaxMembers = ReadU8(buf, cur)
+            outPkt.Circles[i].Launching = ReadU8(buf, cur) != (uint8)0
+        }
+        return true
+    }
 }
 T{
     HubEventCodecsRoundTripCleanly()
@@ -270,6 +451,7 @@ T{
         T.IsTrue(QuaxelHubCodec.DecodeChat(buf, len, chatOut))
         T.AreEqual(chatOut.Scope, QuaxelChatScope.Party)
         T.AreEqual(chatOut.TextLength, chat.TextLength)
+        T.AreEqual(QuaxelHubCodec.ChatText(chatOut), "ready for boss")
 
         QuaxelEmoteEvent em
         em.SenderNetId = (uint32)7
@@ -280,5 +462,47 @@ T{
         T.IsTrue(QuaxelHubCodec.DecodeEmote(buf, len, emOut))
         T.AreEqual((int)emOut.EmoteId, 4)
         T.AreEqual(emOut.StartTick, (uint32)120)
+
+        QuaxelPartyRequest req
+        req.Op = QuaxelPartyOp.JoinFriendLayer
+        req.TargetId = (uint64)4242
+        req.ActNumber = (uint32)2
+        T.IsTrue(QuaxelHubCodec.EncodePartyRequest(req, buf, len))
+        QuaxelPartyRequest reqOut
+        T.IsTrue(QuaxelHubCodec.DecodePartyRequest(buf, len, reqOut))
+        T.AreEqual(reqOut.Op, QuaxelPartyOp.JoinFriendLayer)
+        T.AreEqual(reqOut.TargetId, (uint64)4242)
+
+        QuaxelPartyStatePacket pst
+        pst.PartyId = (uint32)3
+        pst.CircleId = (uint32)2
+        pst.ActNumber = (uint32)2
+        pst.MemberCount = 2
+        pst.Members[0].CharacterId = (uint64)10
+        pst.Members[0].NetId = (uint32)1
+        pst.Members[0].QuestStatus = QuaxelQuestCreditStatus.Counts
+        pst.Members[0].IsLeader = true
+        pst.Members[1].CharacterId = (uint64)20
+        pst.Members[1].NetId = (uint32)2
+        pst.Members[1].QuestStatus = QuaxelQuestCreditStatus.HelpOnly
+        T.IsTrue(QuaxelHubCodec.EncodePartyState(pst, buf, len))
+        QuaxelPartyStatePacket pstOut
+        T.IsTrue(QuaxelHubCodec.DecodePartyState(buf, len, pstOut))
+        T.AreEqual(pstOut.MemberCount, 2)
+        T.AreEqual(pstOut.Members[1].QuestStatus, QuaxelQuestCreditStatus.HelpOnly)
+
+        QuaxelCircleStatusPacket cst
+        cst.Count = 2
+        cst.Circles[0].CircleId = (uint32)1
+        cst.Circles[0].PartyId = (uint32)3
+        cst.Circles[0].MemberCount = (uint8)2
+        cst.Circles[0].MaxMembers = (uint8)4
+        cst.Circles[1].CircleId = (uint32)2
+        cst.Circles[1].MaxMembers = (uint8)4
+        T.IsTrue(QuaxelHubCodec.EncodeCircleStatus(cst, buf, len))
+        QuaxelCircleStatusPacket cstOut
+        T.IsTrue(QuaxelHubCodec.DecodeCircleStatus(buf, len, cstOut))
+        T.AreEqual(cstOut.Count, 2)
+        T.AreEqual((int)cstOut.Circles[0].MemberCount, 2)
     }
 }

@@ -57,6 +57,11 @@ QuaxelAccountService
     uint64 Generation
     // Where the accounts are saved; empty keeps them in memory only (tests).
     string Folder = ""
+    // Optional Duck Standard/DB URL ("sqlite:Data/ledger.db" or "postgres://...").
+    // When set, accounts persist in SQLite/Postgres (auto-importing any legacy
+    // Folder A/B file on first boot when the table is empty).
+    string DbUrl = ""
+    -DbConnection* Db :: null
     // Registrations one address may make per day. Raise only for tests on one machine.
     int RegistrationsPerDay = 1
     // Argon2id cost: OWASP's minimum for Argon2id (19 MiB, 2 passes).
@@ -349,8 +354,139 @@ QuaxelAccountService
 
     string FilePath(int which) { return Folder + (which == 0 ? "/accounts.a.bin" | "/accounts.b.bin") }
 
+    -bool EnsureDbOpen()
+    {
+        if Length(DbUrl) == 0 { return false }
+        existing : Db
+        if existing && existing.IsOpen() { return true }
+        string err = ""
+        conn :: QuaxelLedgerStore.OpenShared(DbUrl, err)
+        if !conn { return false }
+        this.Db :: conn
+        return true
+    }
+
+    CloseDatabase()
+    {
+        c : Db
+        if c { c.Close() }
+        this.Db = null
+    }
+
+    -bool SaveToDb()
+    {
+        if !EnsureDbOpen() { return false }
+        db : Db
+        if db.Execute("BEGIN") < 0 { return false }
+        bool ok = true
+        for a : Accounts {
+            string userName = a.UserName.Text()
+            string userLower = QuaxelAccountStore.LowerText(userName)
+            string email = a.Email.Text()
+            byte [16] salt
+            byte [32] hash
+            for i : 0; i < 16; i++ { salt[i] = (byte)a.Salt[i] }
+            for i : 0; i < 32; i++ { hash[i] = (byte)a.Hash[i] }
+            stmt :: db.Prepare("INSERT INTO accounts (id, username, username_lower, email, salt, hash, memory_kib, passes, created_sec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE username = VALUES(username), username_lower = VALUES(username_lower), email = VALUES(email), salt = VALUES(salt), hash = VALUES(hash), memory_kib = VALUES(memory_kib), passes = VALUES(passes)")
+            if !stmt.IsReady() {
+                ok = false
+                break
+            }
+            stmt.AddLong((long)a.Id)
+            stmt.AddString(userName)
+            stmt.AddString(userLower)
+            stmt.AddString(email)
+            stmt.AddBytes(&salt[0], 16)
+            stmt.AddBytes(&hash[0], 32)
+            stmt.AddLong((long)a.MemoryKiB)
+            stmt.AddLong((long)a.Passes)
+            stmt.AddLong(a.CreatedSeconds)
+            if stmt.Execute() < 0 {
+                ok = false
+                break
+            }
+        }
+        if ok && db.Execute("DELETE FROM account_registrations") < 0 { ok = false }
+        if ok {
+            for r : Registrations {
+                byte [16] keyBytes
+                for i : 0; i < 16; i++ { keyBytes[i] = (byte)r.Key[i] }
+                rStmt :: db.Prepare("INSERT INTO account_registrations (addr_key, seconds) VALUES (?, ?)")
+                if !rStmt.IsReady() {
+                    ok = false
+                    break
+                }
+                rStmt.AddBytes(&keyBytes[0], 16)
+                rStmt.AddLong(r.Seconds)
+                if rStmt.Execute() < 0 {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok && db.Execute("COMMIT") >= 0 { return true }
+        db.Execute("ROLLBACK")
+        return false
+    }
+
+    -bool LoadFromDb()
+    {
+        if !EnsureDbOpen() { return false }
+        db : Db
+        Accounts.Clear()
+        Registrations.Clear()
+        NextId = (uint64)1
+
+        rows :: db.Query("SELECT id, username, email, salt, hash, memory_kib, passes, created_sec FROM accounts ORDER BY id")
+        byte [16] salt
+        byte [32] hash
+        while rows.Next() {
+            QuaxelAccount a
+            a.Id = (uint64)rows.GetLong(0)
+            a.UserName.Set(rows.GetString(1))
+            a.Email.Set(rows.GetString(2))
+            if rows.GetBytes(3, &salt[0], 16) == 16 {
+                for i : 0; i < 16; i++ { a.Salt[i] = (uint8)salt[i] }
+            }
+            if rows.GetBytes(4, &hash[0], 32) == 32 {
+                for i : 0; i < 32; i++ { a.Hash[i] = (uint8)hash[i] }
+            }
+            a.MemoryKiB = rows.GetInt(5)
+            a.Passes = rows.GetInt(6)
+            a.CreatedSeconds = rows.GetLong(7)
+            Accounts += a
+            if a.Id >= NextId { NextId = a.Id + (uint64)1 }
+        }
+        if rows.Failed() { return false }
+
+        rRows :: db.Query("SELECT addr_key, seconds FROM account_registrations ORDER BY id")
+        byte [16] keyBytes
+        while rRows.Next() {
+            QuaxelAccountAddressMark m
+            if rRows.GetBytes(0, &keyBytes[0], 16) == 16 {
+                for i : 0; i < 16; i++ { m.Key[i] = (uint8)keyBytes[i] }
+            }
+            m.Seconds = rRows.GetLong(1)
+            Registrations += m
+        }
+        if rRows.Failed() { return false }
+
+        // One-time migration from legacy A/B binary files when DB is empty.
+        if Accounts.Len == 0 && Length(Folder) > 0 {
+            int which = NewestFile()
+            if which >= 0 {
+                uint8 [] bytes
+                if QuaxelFiles.ReadBytes(FilePath(which), bytes) && Restore(bytes) {
+                    SaveToDb()
+                }
+            }
+        }
+        return true
+    }
+
     bool Save()
     {
+        if Length(DbUrl) > 0 { return SaveToDb() }
         if Length(Folder) == 0 { return true }
         Generation = Generation + (uint64)1
         uint8 [] bytes
@@ -384,6 +520,7 @@ QuaxelAccountService
     // Loads the newest good copy. True when there was none (a new server) or it loaded.
     bool Load()
     {
+        if Length(DbUrl) > 0 { return LoadFromDb() }
         if Length(Folder) == 0 { return true }
         int which = NewestFile()
         if which < 0 { return true }
@@ -490,6 +627,16 @@ QuaxelAccountStore
     #uint32 FormatVersion = 2
 
     bool Has(long length, int at, int need) { return at >= 0 && need >= 0 && (long)at + (long)need <= length }
+
+    string LowerText(string text)
+    {
+        string out = ""
+        for i : 0; i < (int)Length(text); i++ {
+            int ch = QuaxelAccountRules.Lower((int)CodeUnitAt(text, (long)i))
+            out += (string)char(ch)
+        }
+        return out
+    }
 
     bool Header(uint8 []& bytes, uint64& outGeneration)
     {

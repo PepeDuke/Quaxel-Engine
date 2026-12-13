@@ -9,10 +9,42 @@ QuaxelLedger
     QuaxelLedgerTx [] Transactions
     QuaxelJournalEntry [] Journal
     QuaxelLedgerEscrow [] Escrows
+    QuaxelLedgerStore Store
     -uint64 [] ClosedInstances
     -uint64 NextTxId = 1
     -uint64 NextItemLo = 1
     -uint64 NextTradeId = 1
+
+    int ClosedInstanceCount() { return (int)ClosedInstances.Len }
+
+    uint64 ClosedInstanceAt(int index)
+    {
+        if index < 0 || index >= (int)ClosedInstances.Len { return (uint64)0 }
+        return ClosedInstances[index]
+    }
+
+    uint64 PeekNextTxId() { return NextTxId }
+    uint64 PeekNextItemLo() { return NextItemLo }
+    uint64 PeekNextTradeId() { return NextTradeId }
+
+    RestoreCounters(uint64 nextTx, uint64 nextItemLo, uint64 nextTrade)
+    {
+        NextTxId = nextTx > (uint64)0 ? nextTx | (uint64)1
+        NextItemLo = nextItemLo > (uint64)0 ? nextItemLo | (uint64)1
+        NextTradeId = nextTrade > (uint64)0 ? nextTrade | (uint64)1
+    }
+
+    RestoreClosedInstance(uint64 instanceId)
+    {
+        if instanceId != (uint64)0 && !IsInstanceClosed(instanceId) {
+            ClosedInstances += instanceId
+        }
+    }
+
+    -bool CommitStoreDelta(int prevTx, int prevJournal, int prevClosed, uint64 touchedTradeId)
+    {
+        return PersistDeltaToStore(prevTx, prevJournal, prevClosed, touchedTradeId)
+    }
 
     Reset()
     {
@@ -191,6 +223,9 @@ QuaxelLedger
         if ownerKind == QuaxelItemOwnerKind.Void || templateId == (uint32)0 { return false }
         if ownerKind == QuaxelItemOwnerKind.Ground && IsInstanceClosed(instanceId) { return false }
 
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 txId = AllocateTxId()
         QuaxelItemId itemId = AllocateItemId(txId)
         int entryStart = (int)Journal.Len
@@ -236,6 +271,7 @@ QuaxelLedger
         tx.ResultItemId = itemId
         Transactions += tx
 
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, (uint64)0) { return false }
         outTxId = txId
         outItemId = itemId
         return true
@@ -257,6 +293,9 @@ QuaxelLedger
         }
         if toOwnerKind == QuaxelItemOwnerKind.Ground && IsInstanceClosed(toOwnerId) { return false }
 
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 txId = AllocateTxId()
         int entryStart = (int)Journal.Len
         int fromSlot = Items[idx].LocationSlot
@@ -292,6 +331,7 @@ QuaxelLedger
         tx.EntryCount = 1
         Transactions += tx
 
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, (uint64)0) { return false }
         outTxId = txId
         return true
     }
@@ -306,6 +346,9 @@ QuaxelLedger
             return true
         }
         if amount <= 0 { return false }
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 txId = AllocateTxId()
         int entryStart = (int)Journal.Len
         ApplyBalanceDelta(txId, ownerId, currencyId, amount, true, false)
@@ -320,6 +363,7 @@ QuaxelLedger
         tx.EntryStart = entryStart
         tx.EntryCount = 1
         Transactions += tx
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, (uint64)0) { return false }
         outTxId = txId
         return true
     }
@@ -334,6 +378,9 @@ QuaxelLedger
             return true
         }
         if amount <= 0 || GetBalance(ownerId, currencyId) < amount { return false }
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 txId = AllocateTxId()
         int entryStart = (int)Journal.Len
         ApplyBalanceDelta(txId, ownerId, currencyId, -amount, true, false)
@@ -348,6 +395,7 @@ QuaxelLedger
         tx.EntryStart = entryStart
         tx.EntryCount = 1
         Transactions += tx
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, (uint64)0) { return false }
         outTxId = txId
         return true
     }
@@ -362,6 +410,9 @@ QuaxelLedger
             return true
         }
         if instanceId == (uint64)0 { return false }
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         if !IsInstanceClosed(instanceId) { ClosedInstances += instanceId }
 
         uint64 txId = AllocateTxId()
@@ -406,6 +457,7 @@ QuaxelLedger
         tx.EntryStart = entryStart
         tx.EntryCount = (int)Journal.Len - entryStart
         Transactions += tx
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, (uint64)0) { return false }
         outTxId = txId
         return true
     }

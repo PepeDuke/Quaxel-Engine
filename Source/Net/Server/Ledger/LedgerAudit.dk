@@ -127,6 +127,9 @@ QuaxelLedger
         CollectCascadePlan(badTxId, affectedTxs, taintedItems, refunds)
         if affectedTxs.Len == 0 { return false }
 
+        int prevTx = (int)Transactions.Len
+        int prevJournal = (int)Journal.Len
+        int prevClosed = (int)ClosedInstances.Len
         uint64 revertTxId = AllocateTxId()
         int entryStart = (int)Journal.Len
 
@@ -195,6 +198,7 @@ QuaxelLedger
         tx.EntryCount = (int)Journal.Len - entryStart
         Transactions += tx
 
+        if !CommitStoreDelta(prevTx, prevJournal, prevClosed, (uint64)0) { return false }
         outRevertTxId = revertTxId
         return true
     }
@@ -298,15 +302,26 @@ QuaxelLedger
             }
         }
 
-        // Compare rebuilt items against live cache.
+        // Compare rebuilt items against live cache (by ItemId, independent of storage order).
         if rebuiltItems.Len != Items.Len {
             outReport.JournalMismatchCount++
         } else {
             for i : 0; i < Items.Len; i++ {
                 QuaxelLedgerItem a = Items[i]
-                QuaxelLedgerItem b = rebuiltItems[i]
-                if !a.Id.Equals(b.Id) || a.OwnerKind != b.OwnerKind || a.OwnerId != b.OwnerId || a.LocationSlot != b.LocationSlot || a.Version != b.Version || a.Status != b.Status {
+                int matchIdx = -1
+                for k : 0; k < rebuiltItems.Len; k++ {
+                    if rebuiltItems[k].Id.Equals(a.Id) {
+                        matchIdx = (int)k
+                        break
+                    }
+                }
+                if matchIdx < 0 {
                     outReport.JournalMismatchCount++
+                } else {
+                    QuaxelLedgerItem b = rebuiltItems[matchIdx]
+                    if a.OwnerKind != b.OwnerKind || a.OwnerId != b.OwnerId || a.LocationSlot != b.LocationSlot || a.Version != b.Version || a.Status != b.Status {
+                        outReport.JournalMismatchCount++
+                    }
                 }
                 if a.Status == QuaxelItemStatus.Live && a.OwnerKind == QuaxelItemOwnerKind.Ground && IsInstanceClosed(a.OwnerId) {
                     outReport.StaleGroundItemCount++
@@ -314,16 +329,27 @@ QuaxelLedger
             }
         }
 
-        // Compare rebuilt balances against live cache and verify conservation.
+        // Compare rebuilt balances against live cache (by OwnerId + CurrencyId) and verify conservation.
         long currentTotal = 0
         if rebuiltBalances.Len != Balances.Len {
             outReport.JournalMismatchCount++
         } else {
             for i : 0; i < Balances.Len; i++ {
                 QuaxelLedgerBalance a = Balances[i]
-                QuaxelLedgerBalance b = rebuiltBalances[i]
-                if a.OwnerId != b.OwnerId || a.CurrencyId != b.CurrencyId || a.Amount != b.Amount || a.Debt != b.Debt || a.Version != b.Version {
+                int matchIdx = -1
+                for k : 0; k < rebuiltBalances.Len; k++ {
+                    if rebuiltBalances[k].OwnerId == a.OwnerId && rebuiltBalances[k].CurrencyId == a.CurrencyId {
+                        matchIdx = (int)k
+                        break
+                    }
+                }
+                if matchIdx < 0 {
                     outReport.JournalMismatchCount++
+                } else {
+                    QuaxelLedgerBalance b = rebuiltBalances[matchIdx]
+                    if a.Amount != b.Amount || a.Debt != b.Debt || a.Version != b.Version {
+                        outReport.JournalMismatchCount++
+                    }
                 }
                 if a.Amount < 0 || a.Debt < 0 { outReport.NegativeBalanceCount++ }
                 currentTotal += (a.Amount - a.Debt)

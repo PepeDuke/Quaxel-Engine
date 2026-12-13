@@ -270,4 +270,147 @@ T{
         svc.Ledger.RunInvariantAudit(5.0, audit)
         T.IsTrue(audit.IsClean())
     }
+
+    SqliteLedgerSurvivesRestartWithIdempotencyEscrowRecoveryAndCleanAudit()
+    {
+        string dbFile = ".duck/ledger-crash-test.db"
+        QuaxelFiles.Remove(dbFile)
+        QuaxelFiles.Remove(dbFile + "-wal")
+        QuaxelFiles.Remove(dbFile + "-shm")
+        string url = "sqlite:" + dbFile
+
+        uint64 alice = (uint64)801
+        uint64 bob = (uint64)802
+        uint64 gm = (uint64)999
+        uint32 gold = (uint32)1
+        QuaxelItemId sword
+        QuaxelItemId tainted
+        uint64 mintTx = (uint64)0
+        uint64 badTx = (uint64)0
+        uint64 midTradeId = (uint64)0
+
+        // Run 1: mint items, credit gold, save character record & quest progress,
+        // flag an implausible clear, complete one tainted trade, and leave a second
+        // trade open in escrow when the server crashes/closes.
+        {
+            QuaxelLedgerService svc1
+            T.IsTrue(svc1.OpenDatabase(url))
+            T.IsTrue(svc1.DefineArea((uint32)1, 2, 10.0, (uint32)0))
+            T.IsTrue(svc1.DefineQuest((uint32)77, (uint32)0))
+            T.IsTrue(svc1.AddNextQuestStep((uint32)77, QuaxelQuestTrigger.Talk, (uint32)3, 1) >= 0)
+            T.AreEqual(svc1.OnTalk(alice, (uint32)3, (uint32)0), 1)
+
+            uint8 [] saveBytes
+            saveBytes += (uint8)42
+            saveBytes += (uint8)99
+            saveBytes += (uint8)7
+            uint64 recVer = (uint64)0
+            T.IsTrue(svc1.WriteRecord(alice, (uint64)0, saveBytes, recVer))
+            T.AreEqual(recVer, (uint64)1)
+
+            // Implausible fast clear records a persistent plausibility flag.
+            QuaxelAreaTicket ticket = svc1.EnterArea(alice, (uint32)1, 1.0)
+            T.IsTrue(ticket.Accepted)
+            uint64 killTx1 = (uint64)0
+            uint64 killTx2 = (uint64)0
+            QuaxelItemId drop1
+            QuaxelItemId drop2
+            T.IsTrue(svc1.RecordKill(alice, ticket.InstanceId, (uint32)1, (uint32)10, (uint64)501, 1.5, killTx1, drop1))
+            T.IsTrue(svc1.RecordKill(alice, ticket.InstanceId, (uint32)2, (uint32)20, (uint64)502, 2.0, killTx2, drop2))
+            T.AreEqual(svc1.FlagCountFor(alice), 1)
+
+            T.IsTrue(svc1.Ledger.MintItem(alice, (uint64)10, 2.0, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, alice, 0, (uint32)500, (uint64)123, (uint32)1, ticket.InstanceId, mintTx, sword))
+            T.IsTrue(svc1.Ledger.MintItem(alice, (uint64)11, 2.1, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, alice, 1, (uint32)777, (uint64)456, (uint32)1, ticket.InstanceId, badTx, tainted))
+            uint64 gTx = (uint64)0
+            T.IsTrue(svc1.Ledger.CreditCurrency(bob, (uint64)20, 2.2, bob, gold, 600, gTx))
+
+            // Completed trade: Alice sells tainted item to Bob for 400 gold, then spends 300 gold.
+            QuaxelItemId noItem
+            uint64 t1 = (uint64)0
+            uint64 l1 = (uint64)0
+            uint64 c1 = (uint64)0
+            T.IsTrue(svc1.Ledger.LockTrade((uint64)30, 3.0, alice, bob, gold, tainted, (uint64)1, 0, noItem, (uint64)0, 400, t1, l1))
+            T.IsTrue(svc1.Ledger.ConfirmTrade(t1, alice, (uint64)31, 3.1, c1))
+            T.AreEqual(c1, (uint64)0)
+            T.IsTrue(svc1.Ledger.ConfirmTrade(t1, bob, (uint64)32, 3.2, c1))
+            T.IsTrue(c1 != (uint64)0)
+            uint64 spendTx = (uint64)0
+            T.IsTrue(svc1.Ledger.DebitCurrency(alice, (uint64)33, 3.5, alice, gold, 300, spendTx))
+
+            // Second trade locked mid-flight, Alice confirms, then server crashes before Bob confirms!
+            uint64 l2 = (uint64)0
+            uint64 c2 = (uint64)0
+            T.IsTrue(svc1.Ledger.LockTrade((uint64)40, 4.0, alice, bob, gold, sword, (uint64)1, 0, noItem, (uint64)0, 150, midTradeId, l2))
+            T.IsTrue(svc1.Ledger.ConfirmTrade(midTradeId, alice, (uint64)41, 4.2, c2))
+            T.AreEqual(c2, (uint64)0)
+            svc1.CloseDatabase()
+        }
+
+        // Run 2: brand-new QuaxelLedgerService opens the same SQLite DB after crash.
+        {
+            QuaxelLedgerService svc2
+            T.IsTrue(svc2.OpenDatabase(url))
+
+            // Character record, quest progress, and plausibility flag survived restart.
+            uint8 [] loadedBytes
+            uint64 loadedVer = (uint64)0
+            T.IsTrue(svc2.ReadRecord(alice, loadedBytes, loadedVer))
+            T.AreEqual(loadedVer, (uint64)1)
+            T.AreEqual(loadedBytes.Len, 3)
+            T.AreEqual((int)loadedBytes[0], 42)
+            T.AreEqual((int)loadedBytes[1], 99)
+            T.IsTrue(svc2.HasCompletedQuest(alice, (uint32)77))
+            T.AreEqual(svc2.FlagCountFor(alice), 1)
+
+            // Idempotent retry after restart returns the original TxId & ItemId without duping.
+            uint64 retryTx = (uint64)0
+            QuaxelItemId retrySword
+            T.IsTrue(svc2.Ledger.MintItem(alice, (uint64)10, 5.0, QuaxelTxKind.LootDrop, QuaxelItemOwnerKind.Character, alice, 0, (uint32)500, (uint64)123, (uint32)1, (uint64)1, retryTx, retrySword))
+            T.AreEqual(retryTx, mintTx)
+            T.IsTrue(retrySword.Equals(sword))
+
+            // Mid-trade crash recovers cleanly via SweepExpiredEscrows after timeout.
+            T.AreEqual(svc2.Ledger.SweepExpiredEscrows(70.0), 1)
+            QuaxelLedgerItem recoveredSword
+            T.IsTrue(svc2.Ledger.GetItem(sword, recoveredSword))
+            T.AreEqual(recoveredSword.OwnerKind, QuaxelItemOwnerKind.Character)
+            T.AreEqual(recoveredSword.OwnerId, alice)
+            T.AreEqual(svc2.Ledger.GetBalance(bob, gold), 200)
+
+            // Cascade unwind of Alice's tainted item: refunds Bob 400 gold, records 300 Debt on Alice.
+            QuaxelUnwindPreview preview
+            T.IsTrue(svc2.Ledger.PreviewCascadeUnwind(badTx, preview))
+            T.AreEqual(preview.TaintedItemCount, 1)
+            T.AreEqual(preview.TotalInnocentRefunds, 400)
+            uint64 revertTx = (uint64)0
+            T.IsTrue(svc2.Ledger.CommitCascadeUnwind(gm, (uint64)900, 75.0, badTx, false, revertTx))
+            T.IsTrue(revertTx != (uint64)0)
+
+            QuaxelLedgerAuditReport audit2
+            svc2.Ledger.RunInvariantAudit(76.0, audit2)
+            T.IsTrue(audit2.IsClean())
+            svc2.CloseDatabase()
+        }
+
+        // Run 3: second restart verifies unwind, debt, refunds, and journal-rebuild audit stay clean.
+        {
+            QuaxelLedgerService svc3
+            T.IsTrue(svc3.OpenDatabase(url))
+            T.AreEqual(svc3.Ledger.GetBalance(bob, gold), 600)
+            T.AreEqual(svc3.Ledger.GetBalance(alice, gold), 0)
+            T.AreEqual(svc3.Ledger.GetDebt(alice, gold), 300)
+            QuaxelLedgerItem destroyedTainted
+            T.IsTrue(svc3.Ledger.GetItem(tainted, destroyedTainted))
+            T.AreEqual(destroyedTainted.Status, QuaxelItemStatus.Destroyed)
+
+            QuaxelLedgerAuditReport audit3
+            svc3.Ledger.RunInvariantAudit(80.0, audit3)
+            T.IsTrue(audit3.IsClean())
+            svc3.CloseDatabase()
+        }
+
+        QuaxelFiles.Remove(dbFile)
+        QuaxelFiles.Remove(dbFile + "-wal")
+        QuaxelFiles.Remove(dbFile + "-shm")
+    }
 }

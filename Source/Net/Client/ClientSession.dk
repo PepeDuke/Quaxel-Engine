@@ -40,6 +40,8 @@ QuaxelNetClient
     QuaxelSessionCipher Cipher
     int RejectedUnencryptedCount
     int RejectedCryptoCount
+    int LastSnapshotRemoteCount
+    int MaxSnapshotRemoteCount
     -QuaxelPlayerCommand [8] RecentCommands
     -int RecentCommandCount
     -bool HasPendingSnapshot
@@ -370,6 +372,8 @@ QuaxelNetClient
                 if reader.Failed { return false }
                 if reader.Remaining() > 0 {
                     uint8 remoteCount = reader.ReadU8(openBuf)
+                    LastSnapshotRemoteCount = (int)remoteCount
+                    if (int)remoteCount > MaxSnapshotRemoteCount { MaxSnapshotRemoteCount = (int)remoteCount }
                     for r : 0; r < (int)remoteCount; r++ {
                         uint32 remoteNetId = reader.ReadU32(openBuf)
                         QuaxelNetMoveState remoteState = reader.ReadMoveState(openBuf)
@@ -565,6 +569,8 @@ QuaxelNetClient
                 if reader.Failed { return false }
                 if reader.Remaining() > 0 {
                     uint8 remoteCount = reader.ReadU8(openBuf)
+                    LastSnapshotRemoteCount = (int)remoteCount
+                    if (int)remoteCount > MaxSnapshotRemoteCount { MaxSnapshotRemoteCount = (int)remoteCount }
                     for r : 0; r < (int)remoteCount; r++ {
                         uint32 remoteNetId = reader.ReadU32(openBuf)
                         QuaxelNetMoveState remoteState = reader.ReadMoveState(openBuf)

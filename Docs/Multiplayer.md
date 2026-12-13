@@ -1488,7 +1488,15 @@ Each phase ends with something testable. No phase needs a later one.
    `transport_load.py` and `multiplayer_udp.py`, and staging Linux server
    verified).
 6. **Hub.** Layers, interest management, emotes and chat, group circles,
-   party service, bots load test to 100.
+   party service, bots load test to 100. **Done 2026-12-13** (`QuaxelHubServer`
+   wired live into `HellfeatherServerMain` and `HellfeatherNetClient`:
+   soft/hard layer caps 80/100 with friend co-location, 60 m interest
+   management and 24-entity prioritized snapshots via `QuaxelNetServer`,
+   reliable `EntitySpawn`/`EntityDespawn`, scoped rate-limited chat
+   `/say`/`/hub`/`/p`, floating emotes `/emote`, parties `/party` &
+   `/joinlayer`, live Orra's Crossing Chalk Yard 6-circle occupancy sync,
+   in-process 100-bot benchmark in `HubTests.dk`, and live 100-bot encrypted
+   UDP load test `Tests/hub_load_100.py` passing at 10 ms worst tick).
 7. **Ledger and online solo.** Ledger service with the item transaction
    model (journal, version checks, idempotent requests, escrow trades,
    compensating reverts, invariant audits), `RemoteAuthority`, kill events,
@@ -1496,7 +1504,11 @@ Each phase ends with something testable. No phase needs a later one.
    with retries, duplicate requests, killed connections, simultaneous trades
    of the same item and a ledger crash mid-trade ends with the invariant
    audits clean, and a cascade unwind of a test "cheater" previews and
-   commits correctly.
+   commits correctly. **Done 2026-12-13** (SQLite/Postgres persistence via
+   Duck `Standard/DB` in `QuaxelLedgerStore`, unified accounts/roster/records/
+   quests/flags/journal/escrows in `ledger.db` with one-time legacy A/B import,
+   startup/periodic invariant audits, operator `--audit` / `--unwind-preview` /
+   `--unwind-commit` CLI, and multi-restart crash-recovery stress test passing).
 8. **Co-op instances.** Server enemies, lag compensation, scheduled
    effects for enemy hits, predicted projectiles, quest credit per member.
 9. **Web.** WebTransport backend.

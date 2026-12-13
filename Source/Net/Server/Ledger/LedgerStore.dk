@@ -1,0 +1,677 @@
+// Server-only SQLite / Postgres persistence layer for QuaxelLedger and
+// QuaxelLedgerService built on Duck's Standard/DB (Multiplayer.md section 13).
+// Never compiled into client builds.
+
+QuaxelLedgerStore
+{
+    DbConnection* Conn :: null
+    string Url = ""
+    string LastError = ""
+
+    bool IsOpen()
+    {
+        c : Conn
+        return c != null && c.IsOpen()
+    }
+
+    Close()
+    {
+        c : Conn
+        if c { c.Close() }
+        this.Conn = null
+    }
+
+    // Opens a Duck DB URL ("sqlite:path.db", "sqlite::memory:", "postgres://...")
+    // and ensures all ledger, account, and roster tables exist.
+    bool Open(string url)
+    {
+        Close()
+        LastError = ""
+        Url = url
+        if Length(url) == 0 { return false }
+        EnsureParentFolder(url)
+        conn :: DB.Open((name)url)
+        if !conn.IsOpen() {
+            LastError = (string)conn.Error()
+            return false
+        }
+        this.Conn :: conn
+        if !EnsureSchema() {
+            c : Conn
+            if c { LastError = (string)c.Error() }
+            Close()
+            return false
+        }
+        return true
+    }
+
+    -EnsureParentFolder(string url)
+    {
+        if Length(url) <= 7 { return }
+        if CodeUnitAt(url, 0) != 115 || CodeUnitAt(url, 1) != 113 || CodeUnitAt(url, 2) != 108 || CodeUnitAt(url, 3) != 105 || CodeUnitAt(url, 4) != 116 || CodeUnitAt(url, 5) != 101 || CodeUnitAt(url, 6) != 58 {
+            return
+        }
+        if CodeUnitAt(url, 7) == 58 { return }
+        int lastSlash = -1
+        for i : 7; i < (int)Length(url); i++ {
+            int ch = (int)CodeUnitAt(url, i)
+            if ch == 47 || ch == 92 { lastSlash = i }
+        }
+        if lastSlash <= 7 { return }
+        string folder = ""
+        for i : 7; i < lastSlash; i++ {
+            folder += (string)char(CodeUnitAt(url, i))
+        }
+        if Length(folder) > 0 { QuaxelFiles.MakeFolders(folder) }
+    }
+
+    -bool EnsureSchema()
+    {
+        db : Conn
+        if !db || !db.IsOpen() { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_meta (k VARCHAR(64) PRIMARY KEY, v BIGINT NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_items (id_hi BIGINT NOT NULL, id_lo BIGINT NOT NULL, template_id BIGINT NOT NULL, roll_seed BIGINT NOT NULL, created_by_tx_id BIGINT NOT NULL, source_area_id BIGINT NOT NULL, source_instance_id BIGINT NOT NULL, owner_kind BIGINT NOT NULL, owner_id BIGINT NOT NULL, location_slot BIGINT NOT NULL, version BIGINT NOT NULL, status BIGINT NOT NULL, PRIMARY KEY (id_hi, id_lo))") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_balances (owner_id BIGINT NOT NULL, currency_id BIGINT NOT NULL, amount BIGINT NOT NULL, debt BIGINT NOT NULL, version BIGINT NOT NULL, PRIMARY KEY (owner_id, currency_id))") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_transactions (tx_id BIGINT PRIMARY KEY, kind BIGINT NOT NULL, actor_id BIGINT NOT NULL, request_id BIGINT NOT NULL, created_sec DOUBLE NOT NULL, state BIGINT NOT NULL, reverts_tx_id BIGINT NOT NULL, reverted_by_tx_id BIGINT NOT NULL, entry_start BIGINT NOT NULL, entry_count BIGINT NOT NULL, result_item_hi BIGINT NOT NULL, result_item_lo BIGINT NOT NULL, result_trade_id BIGINT NOT NULL, KEY idx_tx_actor_req (actor_id, request_id))") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_journal (seq BIGINT AUTO_INCREMENT PRIMARY KEY, tx_id BIGINT NOT NULL, kind BIGINT NOT NULL, item_hi BIGINT NOT NULL, item_lo BIGINT NOT NULL, template_id BIGINT NOT NULL, roll_seed BIGINT NOT NULL, source_area_id BIGINT NOT NULL, source_instance_id BIGINT NOT NULL, from_owner_kind BIGINT NOT NULL, from_owner_id BIGINT NOT NULL, from_slot BIGINT NOT NULL, to_owner_kind BIGINT NOT NULL, to_owner_id BIGINT NOT NULL, to_slot BIGINT NOT NULL, prev_version BIGINT NOT NULL, next_version BIGINT NOT NULL, balance_owner_id BIGINT NOT NULL, currency_id BIGINT NOT NULL, balance_delta BIGINT NOT NULL, debt_delta BIGINT NOT NULL, economy_mint_or_sink BOOLEAN NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_escrows (trade_id BIGINT PRIMARY KEY, party_a BIGINT NOT NULL, party_b BIGINT NOT NULL, item_a_hi BIGINT NOT NULL, item_a_lo BIGINT NOT NULL, has_item_a BOOLEAN NOT NULL, orig_slot_a BIGINT NOT NULL, gold_a BIGINT NOT NULL, item_b_hi BIGINT NOT NULL, item_b_lo BIGINT NOT NULL, has_item_b BOOLEAN NOT NULL, orig_slot_b BIGINT NOT NULL, gold_b BIGINT NOT NULL, currency_id BIGINT NOT NULL, lock_tx_id BIGINT NOT NULL, close_tx_id BIGINT NOT NULL, created_sec DOUBLE NOT NULL, timeout_sec DOUBLE NOT NULL, confirmed_a BOOLEAN NOT NULL, confirmed_b BOOLEAN NOT NULL, closed BOOLEAN NOT NULL, committed BOOLEAN NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_closed_instances (instance_id BIGINT PRIMARY KEY)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_character_records (character_id BIGINT PRIMARY KEY, version BIGINT NOT NULL, data BLOB NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_quest_progress (character_id BIGINT NOT NULL, quest_id BIGINT NOT NULL, steps_done BIGINT NOT NULL, completed BOOLEAN NOT NULL, counts BLOB NOT NULL, PRIMARY KEY (character_id, quest_id))") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS ledger_plausibility_flags (id BIGINT AUTO_INCREMENT PRIMARY KEY, character_id BIGINT NOT NULL, instance_id BIGINT NOT NULL, reason_code BIGINT NOT NULL, flagged_at DOUBLE NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS accounts (id BIGINT PRIMARY KEY, username VARCHAR(64) NOT NULL, username_lower VARCHAR(64) NOT NULL, email VARCHAR(128) NOT NULL, salt BLOB NOT NULL, hash BLOB NOT NULL, memory_kib BIGINT NOT NULL, passes BIGINT NOT NULL, created_sec BIGINT NOT NULL, KEY idx_accounts_user (username_lower), KEY idx_accounts_email (email))") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS account_registrations (id BIGINT AUTO_INCREMENT PRIMARY KEY, addr_key BLOB NOT NULL, seconds BIGINT NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS roster_characters (character_id BIGINT PRIMARY KEY, account_id BIGINT NOT NULL, nickname VARCHAR(64) NOT NULL, created_sec BIGINT NOT NULL, deleted BOOLEAN NOT NULL)") < 0 { return false }
+        return true
+    }
+
+    // Public single-row SQL helpers used by merged QuaxelLedger / QuaxelLedgerService
+    // persistence blocks below.
+    bool BeginImmediate()
+    {
+        db : Conn
+        if !db || !db.IsOpen() { return false }
+        if db.Execute("BEGIN") < 0 {
+            LastError = (string)db.Error()
+            return false
+        }
+        return true
+    }
+
+    bool CommitTx()
+    {
+        db : Conn
+        if !db || !db.IsOpen() { return false }
+        if db.Execute("COMMIT") < 0 {
+            LastError = (string)db.Error()
+            db.Execute("ROLLBACK")
+            return false
+        }
+        return true
+    }
+
+    RollbackTx()
+    {
+        db : Conn
+        if db && db.IsOpen() {
+            LastError = (string)db.Error()
+            db.Execute("ROLLBACK")
+        }
+    }
+
+    bool UpsertMeta(name key, long value)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT INTO ledger_meta (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)")
+        if !stmt.IsReady() { return false }
+        stmt.AddText(key)
+        stmt.AddLong(value)
+        return stmt.Execute() >= 0
+    }
+
+    bool UpsertItem(QuaxelLedgerItem& it)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT INTO ledger_items (id_hi, id_lo, template_id, roll_seed, created_by_tx_id, source_area_id, source_instance_id, owner_kind, owner_id, location_slot, version, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE owner_kind = VALUES(owner_kind), owner_id = VALUES(owner_id), location_slot = VALUES(location_slot), version = VALUES(version), status = VALUES(status)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)it.Id.Hi)
+        stmt.AddLong((long)it.Id.Lo)
+        stmt.AddLong((long)it.TemplateId)
+        stmt.AddLong((long)it.RollSeed)
+        stmt.AddLong((long)it.CreatedByTxId)
+        stmt.AddLong((long)it.SourceAreaId)
+        stmt.AddLong((long)it.SourceInstanceId)
+        stmt.AddLong((long)it.OwnerKind)
+        stmt.AddLong((long)it.OwnerId)
+        stmt.AddLong((long)it.LocationSlot)
+        stmt.AddLong((long)it.Version)
+        stmt.AddLong((long)it.Status)
+        return stmt.Execute() >= 0
+    }
+
+    bool UpsertBalance(QuaxelLedgerBalance& b)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT INTO ledger_balances (owner_id, currency_id, amount, debt, version) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE amount = VALUES(amount), debt = VALUES(debt), version = VALUES(version)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)b.OwnerId)
+        stmt.AddLong((long)b.CurrencyId)
+        stmt.AddLong(b.Amount)
+        stmt.AddLong(b.Debt)
+        stmt.AddLong((long)b.Version)
+        return stmt.Execute() >= 0
+    }
+
+    bool UpsertTx(QuaxelLedgerTx& tx)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT INTO ledger_transactions (tx_id, kind, actor_id, request_id, created_sec, state, reverts_tx_id, reverted_by_tx_id, entry_start, entry_count, result_item_hi, result_item_lo, result_trade_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE state = VALUES(state), reverted_by_tx_id = VALUES(reverted_by_tx_id)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)tx.TxId)
+        stmt.AddLong((long)tx.Kind)
+        stmt.AddLong((long)tx.ActorId)
+        stmt.AddLong((long)tx.RequestId)
+        stmt.AddDouble(tx.CreatedSeconds)
+        stmt.AddLong((long)tx.State)
+        stmt.AddLong((long)tx.RevertsTxId)
+        stmt.AddLong((long)tx.RevertedByTxId)
+        stmt.AddLong((long)tx.EntryStart)
+        stmt.AddLong((long)tx.EntryCount)
+        stmt.AddLong((long)tx.ResultItemId.Hi)
+        stmt.AddLong((long)tx.ResultItemId.Lo)
+        stmt.AddLong((long)tx.ResultTradeId)
+        return stmt.Execute() >= 0
+    }
+
+    bool InsertJournal(QuaxelJournalEntry& e)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT INTO ledger_journal (tx_id, kind, item_hi, item_lo, template_id, roll_seed, source_area_id, source_instance_id, from_owner_kind, from_owner_id, from_slot, to_owner_kind, to_owner_id, to_slot, prev_version, next_version, balance_owner_id, currency_id, balance_delta, debt_delta, economy_mint_or_sink) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)e.TxId)
+        stmt.AddLong((long)e.Kind)
+        stmt.AddLong((long)e.ItemId.Hi)
+        stmt.AddLong((long)e.ItemId.Lo)
+        stmt.AddLong((long)e.TemplateId)
+        stmt.AddLong((long)e.RollSeed)
+        stmt.AddLong((long)e.SourceAreaId)
+        stmt.AddLong((long)e.SourceInstanceId)
+        stmt.AddLong((long)e.FromOwnerKind)
+        stmt.AddLong((long)e.FromOwnerId)
+        stmt.AddLong((long)e.FromSlot)
+        stmt.AddLong((long)e.ToOwnerKind)
+        stmt.AddLong((long)e.ToOwnerId)
+        stmt.AddLong((long)e.ToSlot)
+        stmt.AddLong((long)e.PrevVersion)
+        stmt.AddLong((long)e.NextVersion)
+        stmt.AddLong((long)e.BalanceOwnerId)
+        stmt.AddLong((long)e.CurrencyId)
+        stmt.AddLong(e.BalanceDelta)
+        stmt.AddLong(e.DebtDelta)
+        stmt.AddBool(e.EconomyMintOrSink)
+        return stmt.Execute() >= 0
+    }
+
+    bool UpsertEscrow(QuaxelLedgerEscrow& e)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT INTO ledger_escrows (trade_id, party_a, party_b, item_a_hi, item_a_lo, has_item_a, orig_slot_a, gold_a, item_b_hi, item_b_lo, has_item_b, orig_slot_b, gold_b, currency_id, lock_tx_id, close_tx_id, created_sec, timeout_sec, confirmed_a, confirmed_b, closed, committed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE close_tx_id = VALUES(close_tx_id), confirmed_a = VALUES(confirmed_a), confirmed_b = VALUES(confirmed_b), closed = VALUES(closed), committed = VALUES(committed)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)e.TradeId)
+        stmt.AddLong((long)e.PartyA)
+        stmt.AddLong((long)e.PartyB)
+        stmt.AddLong((long)e.ItemA.Hi)
+        stmt.AddLong((long)e.ItemA.Lo)
+        stmt.AddBool(e.HasItemA)
+        stmt.AddLong((long)e.OrigSlotA)
+        stmt.AddLong(e.GoldA)
+        stmt.AddLong((long)e.ItemB.Hi)
+        stmt.AddLong((long)e.ItemB.Lo)
+        stmt.AddBool(e.HasItemB)
+        stmt.AddLong((long)e.OrigSlotB)
+        stmt.AddLong(e.GoldB)
+        stmt.AddLong((long)e.CurrencyId)
+        stmt.AddLong((long)e.LockTxId)
+        stmt.AddLong((long)e.CloseTxId)
+        stmt.AddDouble(e.CreatedSeconds)
+        stmt.AddDouble(e.TimeoutSeconds)
+        stmt.AddBool(e.ConfirmedA)
+        stmt.AddBool(e.ConfirmedB)
+        stmt.AddBool(e.Closed)
+        stmt.AddBool(e.Committed)
+        return stmt.Execute() >= 0
+    }
+
+    bool InsertClosedInstance(uint64 instanceId)
+    {
+        db : Conn
+        stmt :: db.Prepare("INSERT IGNORE INTO ledger_closed_instances (instance_id) VALUES (?)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)instanceId)
+        return stmt.Execute() >= 0
+    }
+
+    bool UpsertCharacterRecordRaw(uint64 characterId, uint64 version, uint8 []& data)
+    {
+        db : Conn
+        int len = (int)data.Len
+        byte [65536] buf
+        if len > 65536 { return false }
+        for i : 0; i < len; i++ { buf[i] = (byte)data[i] }
+        stmt :: db.Prepare("INSERT INTO ledger_character_records (character_id, version, data) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version), data = VALUES(data)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)characterId)
+        stmt.AddLong((long)version)
+        stmt.AddBytes(&buf[0], (long)len)
+        return stmt.Execute() >= 0
+    }
+
+    bool UpsertQuestInTx(QuaxelQuestProgress& row)
+    {
+        db : Conn
+        byte [64] countsRaw
+        for c : 0; c < 16; c++ {
+            uint32 v = (uint32)row.Counts[c]
+            countsRaw[c * 4 + 0] = (byte)(v & (uint32)255)
+            countsRaw[c * 4 + 1] = (byte)((v >> (uint32)8) & (uint32)255)
+            countsRaw[c * 4 + 2] = (byte)((v >> (uint32)16) & (uint32)255)
+            countsRaw[c * 4 + 3] = (byte)((v >> (uint32)24) & (uint32)255)
+        }
+        stmt :: db.Prepare("INSERT INTO ledger_quest_progress (character_id, quest_id, steps_done, completed, counts) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE steps_done = VALUES(steps_done), completed = VALUES(completed), counts = VALUES(counts)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)row.CharacterId)
+        stmt.AddLong((long)row.QuestId)
+        stmt.AddLong((long)row.StepsDone)
+        stmt.AddBool(row.Completed)
+        stmt.AddBytes(&countsRaw[0], 64)
+        return stmt.Execute() >= 0
+    }
+
+    bool PersistEscrowOnly(QuaxelLedgerEscrow& esc)
+    {
+        if !IsOpen() { return true }
+        if !BeginImmediate() { return false }
+        if UpsertEscrow(esc) && CommitTx() { return true }
+        RollbackTx()
+        return false
+    }
+
+    bool PersistQuestRow(QuaxelQuestProgress& row)
+    {
+        if !IsOpen() { return true }
+        if !BeginImmediate() { return false }
+        if UpsertQuestInTx(row) && CommitTx() { return true }
+        RollbackTx()
+        return false
+    }
+
+    bool PersistPlausibilityFlag(QuaxelPlausibilityFlag& flag)
+    {
+        db : Conn
+        if !db || !db.IsOpen() { return true }
+        stmt :: db.Prepare("INSERT INTO ledger_plausibility_flags (character_id, instance_id, reason_code, flagged_at) VALUES (?, ?, ?, ?)")
+        if !stmt.IsReady() { return false }
+        stmt.AddLong((long)flag.CharacterId)
+        stmt.AddLong((long)flag.InstanceId)
+        stmt.AddLong((long)flag.ReasonCode)
+        stmt.AddDouble(flag.FlaggedAtSeconds)
+        return stmt.Execute() >= 0
+    }
+
+    bool PersistServiceMeta(uint64 nextInstanceId, uint64 rngState)
+    {
+        if !IsOpen() { return true }
+        if !BeginImmediate() { return false }
+        if UpsertMeta("next_instance_id", (long)nextInstanceId) && UpsertMeta("rng_state", (long)rngState) && CommitTx() { return true }
+        RollbackTx()
+        return false
+    }
+}
+#{
+    // Opens a Duck DB URL with all ledger, account, and roster tables created,
+    // returning an owning DbConnection* for AccountService / HellfeatherRoster.
+    DbConnection* OpenShared(string url, string& outError)
+    {
+        QuaxelLedgerStore tmp
+        if !tmp.Open(url) {
+            outError = tmp.LastError
+            return null
+        }
+        conn :: tmp.Conn
+        return ::conn
+    }
+}
+
+QuaxelLedger
+{
+    // Atomically persists every change produced by one committed transaction.
+    bool PersistDeltaToStore(int prevTxCount, int prevJournalCount, int prevClosedCount, uint64 touchedTradeId)
+    {
+        if !Store.IsOpen() { return true }
+        if !Store.BeginImmediate() { return false }
+        if WriteDeltaRows(prevTxCount, prevJournalCount, prevClosedCount, touchedTradeId) && Store.CommitTx() {
+            return true
+        }
+        Store.RollbackTx()
+        return false
+    }
+
+    -bool WriteDeltaRows(int prevTxCount, int prevJournalCount, int prevClosedCount, uint64 touchedTradeId)
+    {
+        for i : prevTxCount; i < (int)Transactions.Len; i++ {
+            QuaxelLedgerTx tx = Transactions[i]
+            if !Store.UpsertTx(tx) { return false }
+            if tx.RevertsTxId != (uint64)0 {
+                int rIdx = FindTxIndex(tx.RevertsTxId)
+                if rIdx >= 0 {
+                    QuaxelLedgerTx rTx = Transactions[rIdx]
+                    if !Store.UpsertTx(rTx) { return false }
+                }
+            }
+            if tx.ResultTradeId != (uint64)0 {
+                int eIdx = FindEscrowIndex(tx.ResultTradeId)
+                if eIdx >= 0 {
+                    QuaxelLedgerEscrow esc = Escrows[eIdx]
+                    if !Store.UpsertEscrow(esc) { return false }
+                }
+            }
+        }
+        if touchedTradeId != (uint64)0 {
+            int eIdx = FindEscrowIndex(touchedTradeId)
+            if eIdx >= 0 {
+                QuaxelLedgerEscrow esc = Escrows[eIdx]
+                if !Store.UpsertEscrow(esc) { return false }
+            }
+        }
+        for i : prevJournalCount; i < (int)Journal.Len; i++ {
+            QuaxelJournalEntry e = Journal[i]
+            if !Store.InsertJournal(e) { return false }
+            if e.Kind == QuaxelJournalEntryKind.BalanceChanged {
+                int bIdx = FindBalanceIndex(e.BalanceOwnerId, e.CurrencyId)
+                if bIdx >= 0 {
+                    QuaxelLedgerBalance bal = Balances[bIdx]
+                    if !Store.UpsertBalance(bal) { return false }
+                }
+            } else {
+                int itIdx = FindItemIndex(e.ItemId)
+                if itIdx >= 0 {
+                    QuaxelLedgerItem it = Items[itIdx]
+                    if !Store.UpsertItem(it) { return false }
+                }
+            }
+        }
+        int closedCount = ClosedInstanceCount()
+        for i : prevClosedCount; i < closedCount; i++ {
+            if !Store.InsertClosedInstance(ClosedInstanceAt(i)) { return false }
+        }
+        if !Store.UpsertMeta("next_tx_id", (long)PeekNextTxId()) { return false }
+        if !Store.UpsertMeta("next_item_lo", (long)PeekNextItemLo()) { return false }
+        if !Store.UpsertMeta("next_trade_id", (long)PeekNextTradeId()) { return false }
+        return true
+    }
+
+    bool LoadFromStore()
+    {
+        db : Store.Conn
+        if !db || !db.IsOpen() { return false }
+        Reset()
+
+        uint64 nextTx = (uint64)1
+        uint64 nextItemLo = (uint64)1
+        uint64 nextTrade = (uint64)1
+        metaRows :: db.Query("SELECT k, v FROM ledger_meta")
+        while metaRows.Next() {
+            string k = metaRows.GetString(0)
+            uint64 v = (uint64)metaRows.GetLong(1)
+            if k == "next_tx_id" && v > nextTx { nextTx = v }
+            else if k == "next_item_lo" && v > nextItemLo { nextItemLo = v }
+            else if k == "next_trade_id" && v > nextTrade { nextTrade = v }
+        }
+        if metaRows.Failed() {
+            Store.LastError = (string)metaRows.Error()
+            return false
+        }
+
+        itemRows :: db.Query("SELECT id_hi, id_lo, template_id, roll_seed, created_by_tx_id, source_area_id, source_instance_id, owner_kind, owner_id, location_slot, version, status FROM ledger_items ORDER BY created_by_tx_id, id_lo")
+        while itemRows.Next() {
+            QuaxelLedgerItem it
+            it.Id.Hi = (uint64)itemRows.GetLong(0)
+            it.Id.Lo = (uint64)itemRows.GetLong(1)
+            it.TemplateId = (uint32)itemRows.GetLong(2)
+            it.RollSeed = (uint64)itemRows.GetLong(3)
+            it.CreatedByTxId = (uint64)itemRows.GetLong(4)
+            it.SourceAreaId = (uint32)itemRows.GetLong(5)
+            it.SourceInstanceId = (uint64)itemRows.GetLong(6)
+            it.OwnerKind = (QuaxelItemOwnerKind)itemRows.GetLong(7)
+            it.OwnerId = (uint64)itemRows.GetLong(8)
+            it.LocationSlot = itemRows.GetInt(9)
+            it.Version = (uint64)itemRows.GetLong(10)
+            it.Status = (QuaxelItemStatus)itemRows.GetLong(11)
+            Items += it
+            if it.Id.Lo >= nextItemLo { nextItemLo = it.Id.Lo + (uint64)1 }
+        }
+        if itemRows.Failed() {
+            Store.LastError = (string)itemRows.Error()
+            return false
+        }
+
+        balRows :: db.Query("SELECT owner_id, currency_id, amount, debt, version FROM ledger_balances ORDER BY owner_id, currency_id")
+        while balRows.Next() {
+            QuaxelLedgerBalance b
+            b.OwnerId = (uint64)balRows.GetLong(0)
+            b.CurrencyId = (uint32)balRows.GetLong(1)
+            b.Amount = balRows.GetLong(2)
+            b.Debt = balRows.GetLong(3)
+            b.Version = (uint64)balRows.GetLong(4)
+            Balances += b
+        }
+        if balRows.Failed() {
+            Store.LastError = (string)balRows.Error()
+            return false
+        }
+
+        txRows :: db.Query("SELECT tx_id, kind, actor_id, request_id, created_sec, state, reverts_tx_id, reverted_by_tx_id, entry_start, entry_count, result_item_hi, result_item_lo, result_trade_id FROM ledger_transactions ORDER BY tx_id")
+        while txRows.Next() {
+            QuaxelLedgerTx tx
+            tx.TxId = (uint64)txRows.GetLong(0)
+            tx.Kind = (QuaxelTxKind)txRows.GetLong(1)
+            tx.ActorId = (uint64)txRows.GetLong(2)
+            tx.RequestId = (uint64)txRows.GetLong(3)
+            tx.CreatedSeconds = txRows.GetDouble(4)
+            tx.State = (QuaxelTxState)txRows.GetLong(5)
+            tx.RevertsTxId = (uint64)txRows.GetLong(6)
+            tx.RevertedByTxId = (uint64)txRows.GetLong(7)
+            tx.EntryStart = txRows.GetInt(8)
+            tx.EntryCount = txRows.GetInt(9)
+            tx.ResultItemId.Hi = (uint64)txRows.GetLong(10)
+            tx.ResultItemId.Lo = (uint64)txRows.GetLong(11)
+            tx.ResultTradeId = (uint64)txRows.GetLong(12)
+            Transactions += tx
+            if tx.TxId >= nextTx { nextTx = tx.TxId + (uint64)1 }
+        }
+        if txRows.Failed() {
+            Store.LastError = (string)txRows.Error()
+            return false
+        }
+
+        jRows :: db.Query("SELECT tx_id, kind, item_hi, item_lo, template_id, roll_seed, source_area_id, source_instance_id, from_owner_kind, from_owner_id, from_slot, to_owner_kind, to_owner_id, to_slot, prev_version, next_version, balance_owner_id, currency_id, balance_delta, debt_delta, economy_mint_or_sink FROM ledger_journal ORDER BY seq")
+        while jRows.Next() {
+            QuaxelJournalEntry e
+            e.TxId = (uint64)jRows.GetLong(0)
+            e.Kind = (QuaxelJournalEntryKind)jRows.GetLong(1)
+            e.ItemId.Hi = (uint64)jRows.GetLong(2)
+            e.ItemId.Lo = (uint64)jRows.GetLong(3)
+            e.TemplateId = (uint32)jRows.GetLong(4)
+            e.RollSeed = (uint64)jRows.GetLong(5)
+            e.SourceAreaId = (uint32)jRows.GetLong(6)
+            e.SourceInstanceId = (uint64)jRows.GetLong(7)
+            e.FromOwnerKind = (QuaxelItemOwnerKind)jRows.GetLong(8)
+            e.FromOwnerId = (uint64)jRows.GetLong(9)
+            e.FromSlot = jRows.GetInt(10)
+            e.ToOwnerKind = (QuaxelItemOwnerKind)jRows.GetLong(11)
+            e.ToOwnerId = (uint64)jRows.GetLong(12)
+            e.ToSlot = jRows.GetInt(13)
+            e.PrevVersion = (uint64)jRows.GetLong(14)
+            e.NextVersion = (uint64)jRows.GetLong(15)
+            e.BalanceOwnerId = (uint64)jRows.GetLong(16)
+            e.CurrencyId = (uint32)jRows.GetLong(17)
+            e.BalanceDelta = jRows.GetLong(18)
+            e.DebtDelta = jRows.GetLong(19)
+            e.EconomyMintOrSink = jRows.GetBool(20)
+            Journal += e
+        }
+        if jRows.Failed() {
+            Store.LastError = (string)jRows.Error()
+            return false
+        }
+
+        eRows :: db.Query("SELECT trade_id, party_a, party_b, item_a_hi, item_a_lo, has_item_a, orig_slot_a, gold_a, item_b_hi, item_b_lo, has_item_b, orig_slot_b, gold_b, currency_id, lock_tx_id, close_tx_id, created_sec, timeout_sec, confirmed_a, confirmed_b, closed, committed FROM ledger_escrows ORDER BY trade_id")
+        while eRows.Next() {
+            QuaxelLedgerEscrow esc
+            esc.TradeId = (uint64)eRows.GetLong(0)
+            esc.PartyA = (uint64)eRows.GetLong(1)
+            esc.PartyB = (uint64)eRows.GetLong(2)
+            esc.ItemA.Hi = (uint64)eRows.GetLong(3)
+            esc.ItemA.Lo = (uint64)eRows.GetLong(4)
+            esc.HasItemA = eRows.GetBool(5)
+            esc.OrigSlotA = eRows.GetInt(6)
+            esc.GoldA = eRows.GetLong(7)
+            esc.ItemB.Hi = (uint64)eRows.GetLong(8)
+            esc.ItemB.Lo = (uint64)eRows.GetLong(9)
+            esc.HasItemB = eRows.GetBool(10)
+            esc.OrigSlotB = eRows.GetInt(11)
+            esc.GoldB = eRows.GetLong(12)
+            esc.CurrencyId = (uint32)eRows.GetLong(13)
+            esc.LockTxId = (uint64)eRows.GetLong(14)
+            esc.CloseTxId = (uint64)eRows.GetLong(15)
+            esc.CreatedSeconds = eRows.GetDouble(16)
+            esc.TimeoutSeconds = eRows.GetDouble(17)
+            esc.ConfirmedA = eRows.GetBool(18)
+            esc.ConfirmedB = eRows.GetBool(19)
+            esc.Closed = eRows.GetBool(20)
+            esc.Committed = eRows.GetBool(21)
+            Escrows += esc
+            if esc.TradeId >= nextTrade { nextTrade = esc.TradeId + (uint64)1 }
+        }
+        if eRows.Failed() {
+            Store.LastError = (string)eRows.Error()
+            return false
+        }
+
+        cRows :: db.Query("SELECT instance_id FROM ledger_closed_instances")
+        while cRows.Next() {
+            RestoreClosedInstance((uint64)cRows.GetLong(0))
+        }
+        if cRows.Failed() {
+            Store.LastError = (string)cRows.Error()
+            return false
+        }
+
+        RestoreCounters(nextTx, nextItemLo, nextTrade)
+        return true
+    }
+}
+
+QuaxelLedgerService
+{
+    bool PersistRecordToStore(uint64 characterId, uint64 version, uint8 []& data)
+    {
+        if !Ledger.Store.IsOpen() { return true }
+        if !Ledger.Store.BeginImmediate() { return false }
+        bool ok = Ledger.Store.UpsertCharacterRecordRaw(characterId, version, data)
+        if ok {
+            for q : 0; q < (int)Quests.Len; q++ {
+                if Quests[q].CharacterId != characterId { continue }
+                QuaxelQuestProgress row = Quests[q]
+                if !Ledger.Store.UpsertQuestInTx(row) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok && Ledger.Store.CommitTx() { return true }
+        Ledger.Store.RollbackTx()
+        return false
+    }
+
+    bool LoadServiceFromStore()
+    {
+        db : Ledger.Store.Conn
+        if !db || !db.IsOpen() { return false }
+
+        uint64 nextInst = (uint64)1
+        uint64 rngState = (uint64)88172645463325252
+        metaRows :: db.Query("SELECT k, v FROM ledger_meta")
+        while metaRows.Next() {
+            string k = metaRows.GetString(0)
+            uint64 v = (uint64)metaRows.GetLong(1)
+            if k == "next_instance_id" && v > nextInst { nextInst = v }
+            else if k == "rng_state" && v != (uint64)0 { rngState = v }
+        }
+        if metaRows.Failed() {
+            Ledger.Store.LastError = (string)metaRows.Error()
+            return false
+        }
+        RestoreServiceCounters(nextInst, rngState)
+
+        recRows :: db.Query("SELECT character_id, version, data FROM ledger_character_records ORDER BY character_id")
+        byte [65536] buf
+        while recRows.Next() {
+            uint64 cid = (uint64)recRows.GetLong(0)
+            uint64 ver = (uint64)recRows.GetLong(1)
+            long size = recRows.GetBytes(2, &buf[0], 65536)
+            if size > 0 && size <= 65536 {
+                QuaxelCharacterRecord rec
+                rec.CharacterId = cid
+                rec.Version = ver
+                for i : 0; i < (int)size; i++ { rec.Data += (uint8)buf[i] }
+                Records += ::rec
+            }
+        }
+        if recRows.Failed() {
+            Ledger.Store.LastError = (string)recRows.Error()
+            return false
+        }
+
+        qRows :: db.Query("SELECT character_id, quest_id, steps_done, completed, counts FROM ledger_quest_progress ORDER BY character_id, quest_id")
+        byte [64] countsRaw
+        while qRows.Next() {
+            QuaxelQuestProgress qp
+            qp.CharacterId = (uint64)qRows.GetLong(0)
+            qp.QuestId = (uint32)qRows.GetLong(1)
+            qp.StepsDone = (uint32)qRows.GetLong(2)
+            qp.Completed = qRows.GetBool(3)
+            long cLen = qRows.GetBytes(4, &countsRaw[0], 64)
+            if cLen == 64 {
+                for c : 0; c < 16; c++ {
+                    uint32 v = (uint32)(uint8)countsRaw[c * 4 + 0]
+                    v = v | (((uint32)(uint8)countsRaw[c * 4 + 1]) << (uint32)8)
+                    v = v | (((uint32)(uint8)countsRaw[c * 4 + 2]) << (uint32)16)
+                    v = v | (((uint32)(uint8)countsRaw[c * 4 + 3]) << (uint32)24)
+                    qp.Counts[c] = (int)v
+                }
+            }
+            Quests += qp
+        }
+        if qRows.Failed() {
+            Ledger.Store.LastError = (string)qRows.Error()
+            return false
+        }
+
+        fRows :: db.Query("SELECT character_id, instance_id, reason_code, flagged_at FROM ledger_plausibility_flags ORDER BY id")
+        while fRows.Next() {
+            QuaxelPlausibilityFlag f
+            f.CharacterId = (uint64)fRows.GetLong(0)
+            f.InstanceId = (uint64)fRows.GetLong(1)
+            f.ReasonCode = fRows.GetInt(2)
+            f.FlaggedAtSeconds = fRows.GetDouble(3)
+            Flags += f
+        }
+        if fRows.Failed() {
+            Ledger.Store.LastError = (string)fRows.Error()
+            return false
+        }
+
+        return true
+    }
+}

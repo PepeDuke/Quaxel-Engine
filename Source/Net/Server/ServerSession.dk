@@ -33,6 +33,10 @@ QuaxelServerPeer
     uint64 ConnectTokenNonce
     // The character the peer's signed connect token names; 0 without one.
     uint64 CharacterId
+    // When true, EndTickUdp only sends remote poses listed in VisibleNetIds
+    // (populated per snapshot by QuaxelHubServer interest management).
+    bool UseInterestFilter
+    uint32 [] VisibleNetIds
 }
 
 // Authoritative headless server session (hub layer or co-op instance).
@@ -221,6 +225,31 @@ QuaxelNetServer
     {
         if slot < 0 || slot >= (int)Peers.Len || !Peers[slot].Active { return (uint32)0 }
         return Peers[slot].EntityNetId
+    }
+
+    int FindPeerSlotByNetId(uint32 netId)
+    {
+        if netId == (uint32)0 { return -1 }
+        int count = (int)Peers.Len
+        for i : 0; i < count; i++ {
+            if Peers[i].Active && Peers[i].EntityNetId == netId { return i }
+        }
+        return -1
+    }
+
+    SetPeerInterestFilter(int slot, bool enabled)
+    {
+        if slot < 0 || slot >= (int)Peers.Len { return }
+        Peers[slot].UseInterestFilter = enabled
+        if !enabled { Peers[slot].VisibleNetIds.Clear() }
+    }
+
+    SetPeerVisibleNetIds(int slot, uint32 []& netIds)
+    {
+        if slot < 0 || slot >= (int)Peers.Len { return }
+        Peers[slot].VisibleNetIds.Clear()
+        int n = (int)netIds.Len
+        for k : 0; k < n; k++ { Peers[slot].VisibleNetIds += netIds[k] }
     }
 
     QuaxelNetMoveState PeerAuthStateAt(int slot)
@@ -620,20 +649,42 @@ QuaxelNetServer
                 writer.WriteU32(Peers[i].Reliable.ReceiveAckBits())
                 writer.WriteU32(Peers[i].Reliable.DeliveredThrough())
                 writer.WriteMoveState(Peers[i].AuthState)
-                // Append other connected peers' authoritative poses for remote interpolation.
-                int remoteCount = 0
-                for j : 0; j < count; j++ {
-                    if j == i || !Peers[j].Active || Peers[j].State != QuaxelNetConnectionState.Connected { continue }
-                    if remoteCount >= 32 || writer.Length + 1 + (remoteCount + 1) * 26 > 1164 { break }
-                    remoteCount++
-                }
-                writer.WriteU8((uint8)remoteCount)
-                int writtenRemotes = 0
-                for j : 0; j < count && writtenRemotes < remoteCount; j++ {
-                    if j == i || !Peers[j].Active || Peers[j].State != QuaxelNetConnectionState.Connected { continue }
-                    writer.WriteU32(Peers[j].EntityNetId)
-                    writer.WriteMoveState(Peers[j].AuthState)
-                    writtenRemotes++
+                // Append remote peers' authoritative poses for remote interpolation.
+                // When UseInterestFilter is enabled (Hub mode), send ONLY the prioritized
+                // same-layer entities within interest range selected by QuaxelHubServer.
+                if Peers[i].UseInterestFilter {
+                    int visLen = (int)Peers[i].VisibleNetIds.Len
+                    int remoteCount = 0
+                    for k : 0; k < visLen; k++ {
+                        int j = FindPeerSlotByNetId(Peers[i].VisibleNetIds[k])
+                        if j < 0 || j == i || !Peers[j].Active || Peers[j].State != QuaxelNetConnectionState.Connected { continue }
+                        if remoteCount >= 32 || writer.Length + 1 + (remoteCount + 1) * 26 > 1164 { break }
+                        remoteCount++
+                    }
+                    writer.WriteU8((uint8)remoteCount)
+                    int writtenRemotes = 0
+                    for k : 0; k < visLen && writtenRemotes < remoteCount; k++ {
+                        int j = FindPeerSlotByNetId(Peers[i].VisibleNetIds[k])
+                        if j < 0 || j == i || !Peers[j].Active || Peers[j].State != QuaxelNetConnectionState.Connected { continue }
+                        writer.WriteU32(Peers[j].EntityNetId)
+                        writer.WriteMoveState(Peers[j].AuthState)
+                        writtenRemotes++
+                    }
+                } else {
+                    int remoteCount = 0
+                    for j : 0; j < count; j++ {
+                        if j == i || !Peers[j].Active || Peers[j].State != QuaxelNetConnectionState.Connected { continue }
+                        if remoteCount >= 32 || writer.Length + 1 + (remoteCount + 1) * 26 > 1164 { break }
+                        remoteCount++
+                    }
+                    writer.WriteU8((uint8)remoteCount)
+                    int writtenRemotes = 0
+                    for j : 0; j < count && writtenRemotes < remoteCount; j++ {
+                        if j == i || !Peers[j].Active || Peers[j].State != QuaxelNetConnectionState.Connected { continue }
+                        writer.WriteU32(Peers[j].EntityNetId)
+                        writer.WriteMoveState(Peers[j].AuthState)
+                        writtenRemotes++
+                    }
                 }
                 if !writer.Overflow {
                     uint8 [1200] wireBuf
@@ -755,6 +806,8 @@ QuaxelNetServer
         Peers[slot].ChunkTransfer.Reset()
         Peers[slot].Snapshots.Reset()
         Peers[slot].Cipher.Reset()
+        Peers[slot].UseInterestFilter = false
+        Peers[slot].VisibleNetIds.Clear()
         ClearPeerState(slot)
         PeerCount++
         return slot

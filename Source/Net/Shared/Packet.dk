@@ -56,7 +56,9 @@ QuaxelPacketKind : uint8
     Travel,
     // The fingerprint of the ground under a player (client to server) and
     // whether the server's is the same (server to client). The payload is the game's.
-    GroundPrint
+    GroundPrint,
+    // Hub party, group-circle occupancy, and layer-switch requests/updates.
+    Party
 }
 
 // Common unreliable/reliable packet header with 32-bit ack bitfield (section 16).

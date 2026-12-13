@@ -22,6 +22,24 @@ QuaxelInterestManager
 
     int Count() { return (int)Entries.Len }
 
+    bool ContainsNetId(uint32 netId) { return FindIndex(netId) >= 0 }
+
+    uint32 NetIdAt(int index)
+    {
+        if index < 0 || index >= (int)Entries.Len { return (uint32)0 }
+        return Entries[index].NetId
+    }
+
+    bool RemoveNetId(uint32 netId)
+    {
+        int idx = FindIndex(netId)
+        if idx < 0 { return false }
+        int last = (int)Entries.Len - 1
+        if idx != last { Entries[idx] = Entries[last] }
+        Entries--
+        return true
+    }
+
     // Updates an entity's distance from the observer and accumulates snapshot priority.
     // Returns true while the entity remains within interest range.
     bool UpdateEntity(uint32 netId, vec3 observerPos, vec3 entityPos)
@@ -29,7 +47,11 @@ QuaxelInterestManager
         float dist = (entityPos - observerPos).Length()
         int existing = FindIndex(netId)
         if dist > RadiusMeters {
-            if existing >= 0 { Entries -= [existing] }
+            if existing >= 0 {
+                int last = (int)Entries.Len - 1
+                if existing != last { Entries[existing] = Entries[last] }
+                Entries--
+            }
             return false
         }
 

@@ -65,6 +65,46 @@ QuaxelLedgerService
     -uint64 NextInstanceId = 1
     -uint64 LedgerRngState = 88172645463325252
 
+    bool HasDatabase()
+    {
+        return Ledger.Store.IsOpen()
+    }
+
+    string DatabaseError()
+    {
+        return Ledger.Store.LastError
+    }
+
+    RestoreServiceCounters(uint64 nextInstanceId, uint64 rngState)
+    {
+        NextInstanceId = nextInstanceId > (uint64)0 ? nextInstanceId | (uint64)1
+        if rngState != (uint64)0 { LedgerRngState = rngState }
+    }
+
+    // Opens a Duck Standard/DB database ("sqlite:path.db", "sqlite::memory:",
+    // or "postgres://..."), creates any missing tables, and hydrates all ledger
+    // and service state into memory.
+    bool OpenDatabase(string url)
+    {
+        CloseDatabase()
+        Reset()
+        if !Ledger.Store.Open(url) { return false }
+        if !Ledger.LoadFromStore() {
+            Ledger.Store.Close()
+            return false
+        }
+        if !LoadServiceFromStore() {
+            Ledger.Store.Close()
+            return false
+        }
+        return true
+    }
+
+    CloseDatabase()
+    {
+        Ledger.Store.Close()
+    }
+
     Reset()
     {
         Ledger.Reset()
@@ -189,6 +229,7 @@ QuaxelLedgerService
         inst.LastEventSeconds = nowSec
         inst.MinPlausibleClearSeconds = minClearSeconds
         Instances += inst
+        if Ledger.Store.IsOpen() { Ledger.Store.PersistServiceMeta(NextInstanceId, LedgerRngState) }
 
         ticket.Accepted = true
         ticket.AreaId = areaId
@@ -238,11 +279,13 @@ QuaxelLedgerService
                 flag.ReasonCode = 1
                 flag.FlaggedAtSeconds = nowSec
                 Flags += flag
+                if Ledger.Store.IsOpen() { Ledger.Store.PersistPlausibilityFlag(flag) }
             }
         }
 
         // Server-side loot roll (client never chooses template or rolls).
         uint64 roll = NextLedgerRand()
+        if Ledger.Store.IsOpen() { Ledger.Store.PersistServiceMeta(NextInstanceId, LedgerRngState) }
         uint32 templateId = Instances[idx].AreaId * (uint32)100 + (uint32)(roll % (uint64)10) + (uint32)1
         return Ledger.MintItem(
             characterId,

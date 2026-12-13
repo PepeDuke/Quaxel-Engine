@@ -70,7 +70,11 @@ QuaxelLedgerService
         Records[i].Version = current + (uint64)1
         outNewVersion = Records[i].Version
         RecordsWritten++
-        if Length(RecordFolder) > 0 { PersistRecord(i) }
+        if Ledger.Store.IsOpen() {
+            if !PersistRecordToStore(characterId, outNewVersion, data) {
+                Print("A character record could not be written to the database")
+            }
+        } else if Length(RecordFolder) > 0 { PersistRecord(i) }
         return true
     }
 

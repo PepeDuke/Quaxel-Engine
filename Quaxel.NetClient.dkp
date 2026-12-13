@@ -1,0 +1,11 @@
+version = 1
+references = ["Quaxel.dkp"]
+
+[project]
+name = "QuaxelNetClient"
+kind = "library"
+build_dir = ".duck/build/netclient"
+
+[modules.quaxel_net_client]
+sources = ["Source/Net/Client/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]
