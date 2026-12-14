@@ -291,6 +291,60 @@ QuaxelLedgerService
         return true
     }
 
+    // Copies every persisted quest progress row belonging to `characterId`
+    // (loaded from SQLite/Postgres ledger_quest_progress on boot).
+    CopyCharacterQuests(uint64 characterId, QuaxelQuestProgress []& outRows)
+    {
+        outRows.Clear()
+        if characterId == (uint64)0 { return }
+        for i : 0; i < Quests.Len; i++ {
+            if Quests[i].CharacterId == characterId {
+                outRows += Quests[i]
+            }
+        }
+    }
+
+    // Queues QuaxelQuestUpdate notices for every persisted quest row of `characterId`
+    // (used on login so the client receives every individual step bit and partial count).
+    int QueueQuestSnapshot(uint64 characterId)
+    {
+        if characterId == (uint64)0 { return 0 }
+        int queued = 0
+        for i : 0; i < Quests.Len; i++ {
+            if Quests[i].CharacterId != characterId { continue }
+            QuaxelQuestProgress p = Quests[i]
+            bool sentAnyCount = false
+            for s : 0; s < QuaxelLedgerService.MaxQuestSteps; s++ {
+                if p.Counts[s] > 0 {
+                    QuaxelQuestUpdate u
+                    u.CharacterId = characterId
+                    u.QuestId = p.QuestId
+                    u.Step = s
+                    u.Count = p.Counts[s]
+                    u.StepDone = (p.StepsDone & ((uint32)1 << (uint32)s)) != (uint32)0
+                    u.StepsDone = p.StepsDone
+                    u.Completed = p.Completed
+                    QuestUpdates += u
+                    queued++
+                    sentAnyCount = true
+                }
+            }
+            if !sentAnyCount && (p.StepsDone != (uint32)0 || p.Completed) {
+                QuaxelQuestUpdate u
+                u.CharacterId = characterId
+                u.QuestId = p.QuestId
+                u.Step = 0
+                u.Count = p.Counts[0]
+                u.StepDone = (p.StepsDone & (uint32)1) != (uint32)0
+                u.StepsDone = p.StepsDone
+                u.Completed = p.Completed
+                QuestUpdates += u
+                queued++
+            }
+        }
+        return queued
+    }
+
     // Whether a step is valid for a character right now: its quest open and
     // not completed, the step not done, what it needs done, nothing that
     // shuts it out, and the event the one it waits for.

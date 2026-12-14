@@ -2194,3 +2194,33 @@ A trip used to freeze the client for as long as its new ground took to build (ab
 - **No freeze:** the client builds a trip's ground a piece per tick behind the loading screen (`StepClientTrip`, `TripBudget`), sending idle commands meanwhile.
 - **Server patience:** the server drops a silent player after 15 s (`peerTimeoutSeconds`).
 - **Client notices:** the client counts the connection lost after 8 s with nothing from the server (`HellfeatherOnlineServer.SilenceSeconds`). It disconnects and returns to the start screen, saying "Connection to the server was lost".
+
+---
+
+## 25. Live playtest issues (2026-12-13, release `20261213-200359-f230a65bda`)
+
+Live test on `0.0.0.0:7777` confirmed that connection stability and waypoint teleportation work well, but surfaced **three major solo-online blockers** before 2-player co-op was even tested:
+
+### 1. Quest progress does not save and does not track individual steps — **Fixed (2026-12-14)**
+- **Observed:** Picking up a quest from Mat (and advancing dialogue/quest actions) is not tracked step by step and does not persist across sessions.
+- **Requirement:** Quest tracking online must persist and sync **individual sub-steps** (every quest pickup, talk stage, and objective step), not only coarse top-level milestones.
+- **Root causes fixed:**
+  - `QuaxelLedgerService` (`LedgerQuests.dk` / `LedgerStore.dk`) already persisted `ledger_quest_progress` (`steps_done`, `completed`, 64-byte per-step `counts`) in SQLite, but `HearQuestNotice` (`QuestSignals.dk`) only wrote to unused `LedgerSteps`/`LedgerDone` arrays instead of projecting every step and partial count into `Quests`.
+  - Added `CopyCharacterQuests` and `QueueQuestSnapshot` on `QuaxelLedgerService`, `ApplyLedgerQuest` + `SyncQuestSpots` on `HellfeatherSim`, and `HellfeatherQuestBook.ApplyLedgerToSim` to hydrate all 12 quests' individual sub-steps, partial kill counts (`DucksCleared`, `HangedCut`), and quest-gated NPC visibility/positions from SQLite on both server and client.
+  - Wired `HellfeatherAreaRuns` (`ClaimRun`, `Talk`, `StepRun`/`Step`) and `HellfeatherCoopRuns` (`Open`, `LoadMemberRecord`, `Talk`) to hydrate `Quests` from the ledger, apply server-witnessed `EarnReply` grants (e.g., Mat's 25 gold, XP, and reward offers) with ledger gold conservation, flag `RecordToSend`, and save immediately to SQLite (`SaveSlot` / `SaveMember`); added `+1.5 m` horizontal latency slack in `HellfeatherQuestService.SubjectInReach` and quest-talk logging in `HellfeatherServerMain.dk`.
+  - Wired `HellfeatherServerMain.dk` `Play` to queue a full `QueueQuestSnapshot(playId)` on login, preserved `QuestUpdate` notices across `OnlineMenuOnly` menu-to-game handover (`HeldQuestNotices` in `HellfeatherNetClient.dk`), and extended `Saves.dk` `LoadItems` to also sync `LoadProgress` (XP/level) and `LoadRewards` (NPC reward offers).
+- **Verified:** `Quaxel.Server.dkp` (41/41 including `QuestSnapshotPreservesIndividualStepsAndPartialCountsAcrossRestart`), `Hellfeather.Server.dkp` (11/11 + sim suite including `QuestProgressPersistsAcrossServerRestartAndHydratesBothServerAndClient`), `Hellfeather.Loopback.dkp --filter QuestBook` (2/2), live encrypted UDP restart test `Tests/quest_persistence_udp.py` (talk to Mat → 25g + `QuestUpdate` → server restart on same SQLite DB → relog restores `moult=1 active=1 ledgerSteps=1 gold=25 notices=1`, `--audit` clean), plus `multiplayer_udp.py`, `coop_udp.py`, and `physics_ownership_udp.py`.
+
+### 2. Cannot leave Ravenford in online solo mode
+- **Observed:** Starting online solo play and trying to walk out of Ravenford blocks the player from leaving the town area, even though solo online play is expected to play through the world normally.
+- **Root cause found:** In `Hellfeather/Net/Server/HellfeatherServerMain.dk`, movement on Fenmarch uses the server's shared `game.Terrain`, which is only initialized around spawn and **never calls `game.Terrain.Stream(...)`** as the player walks away from Ravenford. Walking past the initial loaded chunks hits unloaded terrain boundaries on the server and blocks movement (and solo Fenmarch movement should either stream chunks around active players or run on each solo player's streamed area terrain).
+
+### 3. Breaking anything causes massive desyncing (destruction & physics split)
+- **Observed:** Breaking any breakable object in live play causes severe rubber-banding and desync. Live server logs (`2026-12-13 20:12:28–20:13:16`) recorded **`133–274 ms` server tick stalls (`sim=129–271 ms`)** on breaks while `game.Terrain.ApplyBreak(world, req)` ran full voxel carving/connectivity/chunk-hash/delta work synchronously on the main tick (`HellfeatherServerMain.dk:149`), starving snapshots and diverging client vs. server physics/collision state.
+- **Direction — split destruction & physics into three clear tiers:**
+  1. **Client-only visual effects (for show):** Flying debris, voxel splinters, rubble piles, and visual shatter effects stay strictly client-side. The server never simulates, carves, or syncs them.
+  2. **Gameplay-affecting world changes (server-tracked, lightweight):** When breaking something removes an obstacle or opens a path, track and replicate the **logical obstacle/footprint removal** (so client and server agree on walkability without heavy voxel carving or physics stalling the server tick).
+  3. **Future real server physics (opt-in):** Keep a clean, isolated path for true server-simulated/validated gameplay physics objects if future gameplay mechanics specifically require them.
+
+### Still untested live
+- **2-player co-op live playtest:** Not yet exercised on live; should be playtested end-to-end once the three solo-online blockers above are resolved.

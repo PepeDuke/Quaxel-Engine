@@ -413,4 +413,59 @@ T{
         QuaxelFiles.Remove(dbFile + "-wal")
         QuaxelFiles.Remove(dbFile + "-shm")
     }
+
+    QuestSnapshotPreservesIndividualStepsAndPartialCountsAcrossRestart()
+    {
+        string dbFile = ".duck/ledger-quest-snapshot-test.db"
+        QuaxelFiles.Remove(dbFile)
+        QuaxelFiles.Remove(dbFile + "-wal")
+        QuaxelFiles.Remove(dbFile + "-shm")
+        string url = "sqlite:" + dbFile
+
+        uint64 hero = (uint64)812
+        {
+            QuaxelLedgerService svc1
+            T.IsTrue(svc1.OpenDatabase(url))
+            T.IsTrue(svc1.DefineQuest((uint32)2, (uint32)0))
+            int s0 = svc1.AddQuestStep((uint32)2, QuaxelQuestTrigger.Talk, (uint32)5)
+            int s1 = svc1.AddQuestStep((uint32)2, QuaxelQuestTrigger.Kill, (uint32)99)
+            svc1.SetStepCount((uint32)2, s1, 12)
+            svc1.StepNeeds((uint32)2, s1, s0)
+
+            T.AreEqual(svc1.OnTalk(hero, (uint32)5, (uint32)0), 1)
+            T.AreEqual(svc1.OnKill(hero, (uint32)99, (uint32)0), 1)
+            T.AreEqual(svc1.OnKill(hero, (uint32)99, (uint32)0), 1)
+            T.AreEqual(svc1.OnKill(hero, (uint32)99, (uint32)0), 1)
+            svc1.CloseDatabase()
+        }
+
+        {
+            QuaxelLedgerService svc2
+            T.IsTrue(svc2.OpenDatabase(url))
+            QuaxelQuestProgress [] rows
+            svc2.CopyCharacterQuests(hero, rows)
+            T.AreEqual(rows.Len, (long)1)
+            T.AreEqual(rows[0].QuestId, (uint32)2)
+            T.AreEqual(rows[0].StepsDone, (uint32)1)
+            T.AreEqual(rows[0].Counts[0], 0)
+            T.AreEqual(rows[0].Counts[1], 3)
+            T.IsFalse(rows[0].Completed)
+
+            T.AreEqual(svc2.QueueQuestSnapshot(hero), 1)
+            QuaxelQuestUpdate snap
+            T.IsTrue(svc2.PopQuestUpdate(snap))
+            T.AreEqual(snap.QuestId, (uint32)2)
+            T.AreEqual(snap.Step, 1)
+            T.AreEqual(snap.Count, 3)
+            T.IsFalse(snap.StepDone)
+            T.AreEqual(snap.StepsDone, (uint32)1)
+            T.IsFalse(snap.Completed)
+            T.IsFalse(svc2.PopQuestUpdate(snap))
+            svc2.CloseDatabase()
+        }
+
+        QuaxelFiles.Remove(dbFile)
+        QuaxelFiles.Remove(dbFile + "-wal")
+        QuaxelFiles.Remove(dbFile + "-shm")
+    }
 }
