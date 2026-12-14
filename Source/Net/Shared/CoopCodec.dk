@@ -1,44 +1,7 @@
 // Shared co-op instance wire types and compact binary codecs (Multiplayer.md §§ 9, 11, 13).
-// Covers batched 20 Hz enemy state snapshots (unreliable), instance handoffs,
+// Covers instance handoffs,
 // lag-compensated hit confirmations, scheduled movement effects, projectile spawns,
 // and hybrid personal/public ground loot events.
-
-QuaxelEnemyClipTag : uint8
-#@{
-    Idle,
-    Walk,
-    Attack,
-    Hit,
-    Death
-}
-
-QuaxelEnemyWireFlags
-#{
-    #uint8 Awake = 1
-    #uint8 Alive = 2
-    #uint8 Boss = 4
-}
-
-// 30 bytes on the wire; up to 32 enemies fit in one 1200-byte encrypted UDP datagram.
-QuaxelEnemyWireState
-{
-    uint32 NetId
-    uint16 KindIndex
-    vec3 Position
-    vec3 Velocity
-    uint16 Yaw
-    int Health
-    int MaxHealth
-    QuaxelEnemyClipTag Clip
-    uint8 Flags
-}
-
-QuaxelEnemyBatchPacket
-{
-    uint32 ServerTick
-    int Count
-    QuaxelEnemyWireState [32] Enemies
-}
 
 QuaxelInstanceHandoffPacket
 {
@@ -156,61 +119,6 @@ QuaxelCoopCodec
     -float ReadFloatMm(uint8 [256]& buf, int& cur)
     {
         return (float)(int)ReadU32(buf, cur) * 0.001
-    }
-
-    // Packs up to 32 enemies into an unreliable Server->Client datagram body.
-    bool WriteEnemyBatch(QuaxelPacketWriter& w, QuaxelEnemyBatchPacket pkt)
-    {
-        if pkt.Count < 0 || pkt.Count > 32 { return false }
-        w.WriteU32(pkt.ServerTick)
-        w.WriteU8((uint8)pkt.Count)
-        for i : 0; i < pkt.Count; i++ {
-            QuaxelEnemyWireState e = pkt.Enemies[i]
-            w.WriteU32(e.NetId)
-            w.WriteU16(e.KindIndex)
-            w.WriteI32((int)Math.Round(e.Position.X * 1000.0))
-            w.WriteI32((int)Math.Round(e.Position.Y * 1000.0))
-            w.WriteI32((int)Math.Round(e.Position.Z * 1000.0))
-            w.WriteI16((int16)Math.Clamp((int)Math.Round(e.Velocity.X * 100.0), -32767, 32767))
-            w.WriteI16((int16)Math.Clamp((int)Math.Round(e.Velocity.Y * 100.0), -32767, 32767))
-            w.WriteI16((int16)Math.Clamp((int)Math.Round(e.Velocity.Z * 100.0), -32767, 32767))
-            w.WriteU16(e.Yaw)
-            w.WriteU16((uint16)Math.Clamp(e.Health, 0, 65535))
-            w.WriteU16((uint16)Math.Clamp(e.MaxHealth, 0, 65535))
-            w.WriteU8((uint8)e.Clip)
-            w.WriteU8(e.Flags)
-        }
-        return !w.Overflow
-    }
-
-    bool ReadEnemyBatch(QuaxelPacketReader& r, uint8 [1200]& data, QuaxelEnemyBatchPacket& outPkt)
-    {
-        outPkt.ServerTick = r.ReadU32(data)
-        int count = (int)r.ReadU8(data)
-        if r.Failed || count < 0 || count > 32 { return false }
-        outPkt.Count = count
-        for i : 0; i < count; i++ {
-            QuaxelEnemyWireState e
-            e.NetId = r.ReadU32(data)
-            e.KindIndex = r.ReadU16(data)
-            float px = (float)r.ReadI32(data) * 0.001
-            float py = (float)r.ReadI32(data) * 0.001
-            float pz = (float)r.ReadI32(data) * 0.001
-            e.Position = vec3(px, py, pz)
-            float vx = (float)r.ReadI16(data) * 0.01
-            float vy = (float)r.ReadI16(data) * 0.01
-            float vz = (float)r.ReadI16(data) * 0.01
-            e.Velocity = vec3(vx, vy, vz)
-            e.Yaw = r.ReadU16(data)
-            e.Health = (int)r.ReadU16(data)
-            e.MaxHealth = (int)r.ReadU16(data)
-            uint8 clipRaw = r.ReadU8(data)
-            e.Flags = r.ReadU8(data)
-            if r.Failed || !IsValid((QuaxelEnemyClipTag)clipRaw) { return false }
-            e.Clip = (QuaxelEnemyClipTag)clipRaw
-            outPkt.Enemies[i] = e
-        }
-        return !r.Failed
     }
 
     bool EncodeHandoff(QuaxelInstanceHandoffPacket pkt, uint8 [256]& outBuf, int& outLen)
@@ -376,38 +284,10 @@ QuaxelCoopCodec
 T{
     CoopCodecsRoundTripCleanly()
     {
-        // 1. Batched EnemyState (32 enemies fits comfortably under 1200-byte MTU).
-        QuaxelEnemyBatchPacket batch
-        batch.ServerTick = (uint32)900
-        batch.Count = 32
-        for i : 0; i < 32; i++ {
-            batch.Enemies[i].NetId = (uint32)(1000 + i)
-            batch.Enemies[i].KindIndex = (uint16)(i % 8)
-            batch.Enemies[i].Position = vec3((float)i * 1.25, 0.5, -(float)i * 0.75)
-            batch.Enemies[i].Velocity = vec3(1.5, 0.0, -0.5)
-            batch.Enemies[i].Yaw = (uint16)(i * 256)
-            batch.Enemies[i].Health = 120 - i
-            batch.Enemies[i].MaxHealth = 180
-            batch.Enemies[i].Clip = QuaxelEnemyClipTag.Walk
-            batch.Enemies[i].Flags = QuaxelEnemyWireFlags.Awake | QuaxelEnemyWireFlags.Alive
-        }
-        QuaxelPacketWriter w
-        T.IsTrue(QuaxelCoopCodec.WriteEnemyBatch(w, batch))
-        T.IsTrue(w.Length < 1100)
-        QuaxelPacketReader r
-        r.Begin(w.Length)
-        QuaxelEnemyBatchPacket batchOut
-        T.IsTrue(QuaxelCoopCodec.ReadEnemyBatch(r, w.Data, batchOut))
-        T.AreEqual(batchOut.ServerTick, (uint32)900)
-        T.AreEqual(batchOut.Count, 32)
-        T.AreEqual(batchOut.Enemies[31].NetId, (uint32)1031)
-        T.AreEqual(batchOut.Enemies[31].Health, 89)
-        T.AreEqual(batchOut.Enemies[31].Clip, QuaxelEnemyClipTag.Walk)
-
         uint8 [256] buf
         int len = 0
 
-        // 2. InstanceHandoff
+        // 1. InstanceHandoff (enemies travel as the game's own frames, GameState)
         QuaxelInstanceHandoffPacket hp
         hp.Handoff.Valid = true
         hp.Handoff.PartyId = (uint32)4

@@ -1279,30 +1279,25 @@ portals).
 - After her actions the server sends her items as it has them: her record,
   in a transfer whose id carries the number of the last action it did. Her
   client takes the items from it (`LoadItems`: bag, worn, belt, quiver,
-  gold, portals, chest, vault, runes) only when no action of hers is still
+  gold, portals, chest, vault, runes, and since 2026-12-14 more, below) only when no action of hers is still
   on its way, so a refused move snaps back and nothing flickers. The first
   record, as she joins, is loaded whole.
 
+Since 2026-12-14 the same channel carries her passives, action bar,
+cutscenes and tips seen, rewards taken and shop trades, and corrections
+carry her action bar, lit waypoints, the merchants' shelves and her quests
+(forward only); see section 25, item 5.
+
 Not yet:
-- **Items from outside her own** don't go through the server yet: shop
-  buys, sells and rerolls, ground pickups and drops, quest rewards, rune
-  carving and identifying still change only her client, and the next
-  correction takes them back. Each needs the server to send what it has
-  first: shop stock (her client stocks from its own seeds), the ground
-  (loot from the server's enemies lands only in its copy) and reward
-  offers.
-- **Her quest stage and level** on her client still come from her own
-  game after she joins: corrections carry her items only. The server's copy
-  doesn't play her talks through the story, so the game's quest stage in
-  her record doesn't move online; the ledger's quest progress does.
+- **Items from outside her own** all go through the server since
+  2026-12-14: the ground, identifying and the rest (section 25, item 6).
 - **What she sees.** The copy's enemies aren't sent to the client, which
   still runs its own; the two can disagree about what was hit.
 - **Level travel.** The client doesn't ask the server to travel, so the copy
   stays in the overworld and level arrivals don't happen online yet.
-- **Rewards.** Kills in a copy reach the quest ledger, but loot, XP and gold
-  aren't recorded or sent to the client yet.
-- The online client still runs its own quest code for dialogue and the log;
-  the ledger's record should drive both.
+- The online client still runs its own quest code for dialogue and the log
+  during a session; the server's copy plays the same replies and the
+  corrections bring its quests back forward-only.
 
 ---
 
@@ -1864,47 +1859,46 @@ Sections above describe what is done; this is what isn't.
 
 ### Items and rewards online
 
-- **Shops.** Her client stocks shelves from its own seeds, which differ from
-  the server's, and buys, sells, rerolls and Shift-sells change only her
-  client. The next item correction takes them back. The server must send
-  the stock and do the trade.
-- **The ground.** Picking up and dropping items changes only her client.
-  Loot from the server's enemies lands only in the server's copy of her
-  area; it is not sent to her client, so she can't see or take it.
-- **Quest rewards.** Reward offers and taking from the reward window are
-  client-only.
-- **Rune carving and identifying** are not item actions yet. Online the
-  vault that holds sealed mods is her client's, which a modified client can
-  read.
-- **XP, gold and loot from the server's kills** reach her record but not
-  her client until she joins again: after joining, corrections carry her
-  items only, and a record is sent only at join and after her item
-  actions, not after autosaves.
+- **Enemies** run only on the server, solo and co-op (section 25, item 7;
+  section 26). Items themselves are only ever made by the server
+  (section 25, item 6).
+- **XP, gold and loot from the server's kills** reach her client with the
+  next record sent: at join, after an item action or a played reply, and
+  when her copy levels up. Not after an autosave alone.
 - **Two item models.** The ledger's item rows (minted loot, trades, escrow,
   provenance, cascade unwinds) and the character record (her save, holding
   her items as the game sees them) are separate. Trading between players
   needs one model, or a defined bridge, first.
-- **Health and potions.** The server's copy uses up a potion but nothing
-  heals on the server: health is not authoritative online.
+- **Health and potions.** Her health in solo online is the server's (it
+  comes in every frame header). Co-op keeps its members' health apart in
+  the instance, and the frames it sends carry none (section 26).
 
 ### Quests online
 
-- The server's copy never plays her talks through the story, so the game's
-  quest stage in her record doesn't move online; only the ledger's quest
-  progress does.
-- Her client still runs its own quest code for dialogue and the quest log.
-  The ledger's record should drive both.
-- The server checks that the person she talks to is in reach and the
-  ledger checks step order, but not whether that reply was offered in the
-  conversation she was having.
+- Her client still runs its own quest code for dialogue and the quest log
+  during a session. Corrections now carry her quests too, but only forward
+  (section 25.5), so a step her client took that the server refused stays
+  on her client until she joins again.
+- A reply the ledger moves a step for is played even when the server's copy
+  would not offer it, because her copy can lag behind her client (feathers
+  picked off the ground never reach it). So `GiveFeathers` at Edda is still
+  taken on the ledger's word alone, as before. Replies with no quest step are
+  played only when offered.
+- Replies the server leaves to other messages: roads (`TakeTheRoad`, and
+  the trip after Act I's interlude) are her client's travel request; the
+  Ravens' hoard and `Browse` open a shop, whose trades are item actions;
+  `TryHome` is a look inside; the tavern's rest only heals.
 - Quest rewards for a step still come from the game's grant rules, not
   from the ledger completing the step.
 
 ### The server's areas
 
-- **Enemies aren't sent to clients.** Each client runs its own enemies;
-  the server's copy runs its own. They can disagree about what was hit, and
-  kills on the client count for nothing online.
+- **Lag compensation for her solo blows** is not done: her area judges a
+  blow where its enemies are when the command arrives. Co-op rewinds up to
+  12 ticks. A blow her client showed that the server's copy missed is
+  counted (`hitsUnconfirmed`) and its number fades.
+- **Predicted blows** cover swings, the thrust and arrows. Summons,
+  fireball, ring and burn damage show only when the server's frames do.
 - **Level travel.** The client doesn't ask the server to travel, so the
   copy stays outdoors and level arrivals don't happen online.
 - **Soft player cap** (`HellfeatherAreaRuns.Limit`, `--max-players`, default
@@ -2221,6 +2215,248 @@ Live test on `0.0.0.0:7777` confirmed that connection stability and waypoint tel
   1. **Client-only visual effects (for show):** Flying debris, voxel splinters, rubble piles, and visual shatter effects stay strictly client-side. The server never simulates, carves, or syncs them.
   2. **Gameplay-affecting world changes (server-tracked, lightweight):** When breaking something removes an obstacle or opens a path, track and replicate the **logical obstacle/footprint removal** (so client and server agree on walkability without heavy voxel carving or physics stalling the server tick).
   3. **Future real server physics (opt-in):** Keep a clean, isolated path for true server-simulated/validated gameplay physics objects if future gameplay mechanics specifically require them.
+
+### 4. Talks and dialogue choices are not remembered online — **Fixed (2026-12-14)**
+- **Observed:** Compared with an offline save, an online character forgot
+  much of what she said and to whom (Edda telling her of the hoard, the
+  pilgrims told, Jessa's boots, bearers freed, frames cut, how the
+  checkpoint went). Only the quest fields the ledger's steps map to
+  (`ApplyLedgerQuest`) reached her record.
+- **Root cause:** replies were carried out in `Answer`/`AnswerActOne`,
+  which lived in `Source/Show/**` and are left out of the server build. The
+  server's copy only applied the ledger's steps and `EarnReply` when a step
+  moved, so the rest stayed in her client's memory until she logged out.
+- **Fix:**
+  - `Answer` and `AnswerStory` are the sim's (`Source/Story/Replies.dk`),
+    and Act I's replies are too (`AnswerActOne` in
+    `Source/Acts/ActOne/ActOneQuests.dk`). Jessa's death clip, the mark's
+    visuals and the close-up go through the hook `ShowJessaDying`; her pain
+    hold (`MarkSeconds`) is the sim's. Offline play is unchanged.
+  - Her client sends every reply, farewells too (`SignalTalk`).
+  - The server (`HellfeatherQuestService.OnReply`, used by
+    `HellfeatherAreaRuns.Talk`) finds the spot in reach, rebuilds the
+    conversation her copy would show there (`ReplyOffered`: the one still
+    open, as an interlude, or the one `OpenTalkAt` opens, which keeps what
+    opening it changes, such as `HoardTold`), feeds the ledger as before,
+    and plays the reply through the same story code (`ReplayReply`) when it
+    was offered or the ledger moved a step. Then it saves her record and
+    flags it to send.
+  - A reply that was not offered and moves no step is refused and counted
+    (`RepliesNotOffered`). A repeat is no longer offered, so nothing is
+    granted twice.
+- **Verified:** `TalksAreRememberedInHerRecordAcrossServerRestart` (Edda's
+  farewell remembered across a restart into a joining client's record,
+  boots claimed at Edda's refused, Matthew's commission granted once),
+  `Hellfeather.Server.dkp` 171 + 12, `Hellfeather.dkp` 539,
+  `Hellfeather.Loopback.dkp --filter QuestBook` 2/2, and live
+  `quest_persistence_udp.py`, `multiplayer_udp.py` and `coop_udp.py`.
+
+### 5. What her offline save keeps but her online record did not — **Fixed (2026-12-14)**
+- **Observed:** Compared side by side, the offline save kept things the
+  online record lost or took only from her client: passive points, the
+  action bar, cutscenes and tips seen, rewards taken from the reward
+  window, shop trades (the shelves were even stocked from different seeds),
+  buying a home, carving a rune, and in co-op every reply the ledger did not
+  move a step for. Corrections carried her items but not her quests, the
+  action bar or lit waypoints.
+- **Fix:**
+  - New item actions (`Source/Game/ItemActions.dk`): `AllocatePassive`,
+    `RefundPassive`, `AssignAction`, `SeeCutscene`, `SeeTip`, `AskTopic`, `TakeReward`,
+    `ShopBuy`, `ShopSell`, `ShopReroll`. The passive screen and action bar
+    log theirs like the bag does; `EndCutscene`, `MarkTip`, `TakeReward`
+    and the trades log as they happen. The server does each again in her
+    copy: a passive must touch the tree, a slot only takes a known action, a
+    trade needs her within reach of that merchant. Gold a trade moves goes
+    to the ledger (`HellfeatherAreaRuns.DoItem`).
+  - Trades (`ApplyShopRequests`, `BuyFromHoard`, `SellAtHoard`,
+    `SellFeathers`) and reward taking moved into the sim
+    (`Source/Items/Trades.dk`, `Source/Items/Rewards.dk`); sounds and the
+    reward window go through the hooks `TradeSound`, `QueueUiSound` and
+    `CloseRewardWindow`.
+  - Her record carries every merchant's shelves (`"shelves"`, written by
+    `HellfeatherShop.WriteShelves`). Online only the server's copy restocks
+    on a level-up, and the level-up flags her record to send, so her client
+    trades from the server's shelves at the same indices.
+  - `LoadItems` (each correction) also loads the action bar, the lit
+    waypoints and the shelves, and merges her quests forward only: the
+    larger number, true over false, the bits of both (`HellfeatherSaveFields.Merging`).
+    Whether the checkpoint's Cuffs stand is the server's word.
+  - `BuyHome` and `Carve` are replayed on the server (`ReplayReply`); a
+    door for sale opens its offer there (`OpenTalkAt` → `OfferHome`).
+  - Co-op: a member's reply is checked and played as in a solo area, in the
+    instance's game with her own quests, items, level, rewards and home put
+    in for the call; foes it calls up join the instance's tracking.
+    Item actions sent from inside an instance are done on her member record
+    (`HellfeatherCoopRuns.DoItem`); chest and shop actions are refused there.
+  - Topics she has asked about are now kept in the save, offline too
+    (`HellfeatherQuests.TopicsAsked`, `"topicsAsked"`): before, the dialogue
+    marked them asked only for one conversation. `Discuss` marks the topic
+    (`MarkTopic`), and `AddTopics` shows one asked before as asked. Online
+    it goes as an `AskTopic` item action, since a talk message carries only
+    the reply, not which topic.
+- **Still not kept online:** nothing her save keeps. The ground and
+  identifying followed in item 6.
+- **Verified:** `TopicsAskedAreRememberedInTheSave`,
+  `WhatOnlyHerSaveKeptIsKeptOnline` (passive, action bar,
+  cutscene, tip, topic, reward, a sale out of reach refused, a sale and buy-back at
+  Marra with gold in the ledger, then a client correction with all of it
+  and the same shelves, and quests not taken back),
+  `BuyingAHomeIsPlayedByTheServer`, `Hellfeather.Server.dkp` 173 + 13,
+  `Hellfeather.dkp` 541, `Hellfeather.Loopback.dkp --filter QuestBook` 2/2,
+  and live `quest_persistence_udp.py`, `multiplayer_udp.py` (its item-action
+  counts now allow the tips she sees) and `coop_udp.py`.
+
+### 6. Items made anywhere but the server — **Fixed (2026-12-14)**
+- **Rule:** online (solo and co-op) only the server makes items. Her client
+  shows what the server sends and asks for everything else.
+- **Observed:** online, loot from the server's kills lay only on the
+  server's ground and was never sent; picking up and dropping changed only
+  her client and the next correction took it back; feathers from a
+  featherfall were made by her client; identifying used the vault in her
+  client's copy of her record, so a modified client could read a find's
+  mods before identifying it; co-op showed mods re-rolled from a seed that
+  could differ from the server's, and its unidentified finds were never
+  sealed; and the dev-only duck-trophy scene left a second, real hand axe
+  on the ground.
+- **Every way an item comes to be, and how it goes online:**
+
+  | Where an item comes from | Online | Test |
+  |---|---|---|
+  | Loot and feathers from a kill | The server's copy rolls it (`Earn` is skipped on her client); it reaches her client in the ground snapshot | `TheServerMakesEveryItemAndHerClientOnlyShowsThem` |
+  | Feathers settling in a featherfall | Only the server places them (`Cast.dk`) | same |
+  | Picking up, gold walked over, dropping | `GroundPickUp` / `GroundDrop` item actions, checked for reach and for a drop the server made; gold is picked up by the server's copy as she walks | same |
+  | Identifying | `Identify` item action; the server reveals from its vault, which is never sent to her client (`WriteRecordForClient`) | same, and `CoopFindsAreSealedAndIdentifiedByTheServer` |
+  | Shop buys, sells, rerolls, hoard finds | Item actions (item 5) | `WhatOnlyHerSaveKeptIsKeptOnline` |
+  | Quest rewards, reply items | The server plays the reply; overflow lands on its ground and is sent | same, `TalksAreRemembered...` |
+  | Carving a rune, buying a home | Replies the server plays | `BuyingAHomeIsPlayedByTheServer` |
+  | Chest, bag, belt, runes, what an action uses up | Item actions (section 13) | existing item-action tests |
+  | Her starting gear | The server makes her record (`HerCharacterComesFromTheLedgerAndGoesBackToIt`) | existing |
+  | Co-op loot | Rolled by the instance; its mods are the seed's (`RollAs`), the same her client shows; an unidentified find sends no seed and is sealed into her vault when taken | `CoopFindsAreSealedAndIdentifiedByTheServer`, `coop_udp.py` |
+  | Dev tools (console spawns, `--elements`, the hoard on start, the duck-trophy prop) | Dev-only. Online anything her client makes alone is taken away by the next ground snapshot or correction, and the server never takes it | the last part of the ground test |
+
+- **The ground snapshot** (`Source/Items/ServerGround.dk`): her area gives
+  every ground entry a drop id; when the ground changes, the server sends
+  all of it (drop id, place, amount, and the item as a save writes it) as
+  a fragmented transfer (`HellfeatherSaves.GroundTransfer`), one at a time
+  so the newest wins. Her client lays its ground out to match: what is
+  gone goes, what is new is placed, and anything of its own is removed. A
+  lost or reordered message cannot leave the two grounds apart.
+- **Verified:** server tests above (`Hellfeather.Server.dkp` 173 + 15),
+  `Hellfeather.dkp` 541, `Hellfeather.Loopback.dkp --filter QuestBook`
+  2/2, and live `quest_persistence_udp.py`, `coop_udp.py` and
+  `multiplayer_udp.py`, which now requires each client to lay out the
+  server's ground (`grounds=1`).
+
+### 7. Enemies run on her client as well as on the server — **Fixed (2026-12-14)**
+- **Rule:** online (solo and co-op) only the server spawns, steps, hurts,
+  heals and slays enemies, as plain data with no nodes. Her client shows
+  the server's enemies with the offline show code and runs no enemy rules.
+- **Observed:** in solo online the enemies ran twice, on her client and in
+  the server's copy of her area, and nothing about them was sent: spawns,
+  moves, blows and deaths disagreed, and a kill her client saw counted for
+  nothing unless the server's copy died too. Co-op drew enemies through a
+  second, thin list (`HellfeatherRemoteEnemy`) that showed a model and five
+  clip tags, with no health bars, statuses, shots or summons.
+- **What changed** (details in section 26):
+  - One way in and out: every enemy joins through `AddMember` with a
+    session-stable `NetId`; every blow, heal, kill and removal goes through
+    the sim's damage path, refused where enemies are only mirrored
+    (`EnemiesRunHere`, `MirrorsEnemies`).
+  - The server sends each player a 20 Hz frame of every enemy, enemy shot
+    and summon near her, nearest first, split over as many datagrams as it
+    needs; her client applies it to the same `Enemies` records the show
+    code draws (`Sim/ActorMirror.dk`, `Sim/BodyMirror.dk`).
+  - Her blows show at once from a server-made roll pool, with no shared
+    seed (`Sim/HitRolls.dk`, engine `RollPool.dk`); the server's hit notes
+    settle them.
+  - Co-op uses the same frames; `RemoteEnemies`, `EnsureCoopRemoteEnemy`,
+    `ClipTagFor`, the engine's `QuaxelEnemyWireState`,
+    `QuaxelEnemyBatchPacket`, `SendEnemyBatch(Udp)`, `ConsumeEnemyBatch` and
+    the `EnemyState` packet kind are gone. Co-op's crit roll is now the
+    instance's own `QuaxelRandom`, seeded from the system's randomness, in
+    place of a hash of tick, member and press that a client could work out.
+    Its blow damage was already the member's, computed on the server from
+    the items in her record (`ValidateMemberAttack` takes no damage from a
+    client's message).
+- **Exceptions, named:**
+  - Co-op keeps its own simplified rules (chase and attack AI, flat member
+    damage, its projectiles) on the instance's `run.Game`; only the way its
+    enemies are sent and shown is shared. Moving co-op onto the full sim
+    rules needs one sim with several players in it.
+  - Her co-op client has no roll blocks, so its blows show only when the
+    frames do (`hitRollsMissing` counts them).
+  - Dev and test spawns (`SpawnTestEnemy`, `--area-test-enemies`, shot
+    hooks) go through `AddMember` and work only where enemies run.
+- **Verified:** `Hellfeather.Server.dkp` 185 + 15, `Hellfeather.dkp`
+  553, `Hellfeather.Loopback.dkp` 7 + 561, engine `Quaxel.Server.dkp` 41
+  and `Quaxel.NetClient.dkp` 7. Live: `multiplayer_udp.py` 5/5 (both
+  clients mirror the server's enemies; client 2 fights them: 4–6 blows
+  predicted per run, all confirmed, none corrected, 2 unpredicted in one
+  run, no missing rolls, no events dropped), `coop_udp.py` 2/2 (both
+  members ~148 frames, none refused, hits and loot as before) and
+  `quest_persistence_udp.py`.
+- **Offline cost:** none. Windows Ravenford benchmark, release, 6 runs
+  each, alternated: main-thread CPU 0.644 → 0.564 ms, GPU 2.295 → 2.296
+  ms, frame 2.507 → 2.513 ms (within noise).
+- **Recount:** no `Enemies +=` outside `AddMember` (the kept-level list
+  is a copy, not a spawn); every rule write to an enemy's health is in
+  the damage path and refused where enemies are mirrored; the only write
+  on her client is applying the server's view; 0 uses of the deleted
+  co-op and engine enemy types.
+
+## 26. The actor stream and the roll pool (2026-12-14)
+
+### Who runs enemies
+`HellfeatherSim.EnemiesRunHere()` is true offline and on the server (the
+server's copy of each player's area, and each co-op instance's `run.Game`);
+`MirrorsEnemies()` is true on every online client. Spawning, encounter
+rolls, enemy steps, respawns, enemy blows against her, kills, XP and loot
+run only where enemies run. The server's enemies are records with a clip
+clock (`QuaxelAnimator`) and no nodes (`WakeEnemyUnseen`).
+
+### Frames (GameState, unreliable)
+- Engine: `QuaxelPacketKind.GameState` and `GameEvent` carry the game's
+  own bytes (`Net/Shared/GameChannel.dk`); the server seals and sends them
+  with `SendGameUdp` / `SendReliable`, her client takes them with
+  `TakeGameDatagram` / `PopReliable`.
+- Game format (`Source/Sim/ActorView.dk`, version byte 2): a 46-byte
+  header (stream, tick, part, parts, her health, mana and hindrance, the
+  item sequence) and per actor a kind byte, then a 63-byte enemy view
+  (id, kind, place, facing, health, move and phase, statuses, flags, clip
+  and clip time) or a 39-byte body view (enemy spit and bolts, raised
+  skeletons, crows).
+- The server writes one frame per player at 20 Hz: every actor within her
+  wake radius plus a margin, nearest first, packed by bytes (up to 1100 per
+  datagram, at most 12 parts). A complete frame is the roster: an id
+  missing from it leaves her client.
+- Each area or instance has its own stream id; co-op's set the top bit.
+  A new stream makes her client forget what it mirrored.
+- A frame whose health is `NoPlayerState` (-1) carries none of her own
+  state; co-op sends that, since an instance keeps its members' health.
+
+### The roll pool (GameEvent, reliable)
+- No seed is ever shared. The server's `QuaxelRollPool` is seeded from the
+  system's randomness (`Crypto.Random`; `rollSeedsFromClock` counts the
+  fallback). It makes a block of 32 rolls per press, keyed by her 32-bit
+  press count (`ActionSeq`, now `uint32` in the command; protocol 3).
+- The server sends blocks for up to 8 presses ahead of the last it has
+  seen, so her client can read the rolls of the presses she is about to
+  make and nothing further.
+- A blow reads roll slots by the enemy (`NetId % 12`, a pair: dodge and
+  damage) and then sequential slots from 24 (arrow, thrust). Offline the
+  same calls read the game's own `CombatRandom`, so offline play and the
+  benchmark are unchanged.
+- Her client shows the number, the flinch and a predicted loss on the
+  health bar at once (`PredictHit`), never a death. The server's hit notes
+  (`HitEvent`: press, enemy, blow) settle each one: kept, corrected, or a
+  miss that fades. Counters: `hitsPredicted`, `hitsConfirmed`,
+  `hitsCorrected`, `hitsUnconfirmed`, `hitsUnpredicted`, `hitRollsMissing`.
+
+### Shots and summons
+Enemy shots, raised skeletons and crows are made only where enemies run,
+each with a `NetId`, and travel as body views. Her client makes the bodies
+the frames name with the same `Make*Body` calls and removes the ones that
+leave (a skeleton leaves with its bone burst).
 
 ### Still untested live
 - **2-player co-op live playtest:** Not yet exercised on live; should be playtested end-to-end once the three solo-online blockers above are resolved.

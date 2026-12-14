@@ -115,7 +115,7 @@ QuaxelCommandRecorder
         rec[0] = cmd.Tick
         rec[1] = ((uint32)(uint16)cmd.MoveX) | (((uint32)(uint16)cmd.MoveZ) << (uint32)16)
         rec[2] = ((uint32)cmd.AimYaw) | (((uint32)cmd.AimDistance) << (uint32)16)
-        rec[3] = ((uint32)cmd.Buttons) | (((uint32)cmd.ActionSeq) << (uint32)16)
+        rec[3] = ((uint32)cmd.Buttons) | ((cmd.ActionSeq & (uint32)65535) << (uint32)16)
         if IncludeHashes {
             rec[4] = (uint32)(stateHash & (uint64)0xFFFFFFFF)
             rec[5] = (uint32)((stateHash >> (uint64)32) & (uint64)0xFFFFFFFF)
@@ -183,7 +183,8 @@ QuaxelCommandReplayer
         outCmd.AimYaw = (uint16)(rec[2] & (uint32)65535)
         outCmd.AimDistance = (uint16)((rec[2] >> (uint32)16) & (uint32)65535)
         outCmd.Buttons = (uint16)(rec[3] & (uint32)65535)
-        outCmd.ActionSeq = (uint8)((rec[3] >> (uint32)16) & (uint32)255)
+        // The log keeps the press count's low 16 bits: enough to tell presses apart.
+        outCmd.ActionSeq = (rec[3] >> (uint32)16) & (uint32)65535
         if Header.HasStateHashes() {
             outStateHash = (uint64)rec[4] | ((uint64)rec[5] << (uint64)32)
         }
@@ -292,7 +293,7 @@ T{
         c1.AimYaw = (uint16)8192
         c1.AimDistance = (uint16)350
         c1.Buttons = (uint16)QuaxelCommandButtons.Dash
-        c1.ActionSeq = (uint8)1
+        c1.ActionSeq = (uint32)1
 
         QuaxelNetMoveState s1
         s1.Position = vec3(1.25, 0.0, -0.5)

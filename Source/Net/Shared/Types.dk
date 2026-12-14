@@ -91,8 +91,9 @@ QuaxelPlayerCommand
     uint16 AimYaw
     uint16 AimDistance
     uint16 Buttons
-    // Increments on each new press edge so brief taps survive packet loss.
-    uint8 ActionSeq
+    // Counts every press edge so brief taps survive packet loss; it never
+    // wraps, so it also names the press (the roll pool keys her blows by it).
+    uint32 ActionSeq
 
     bool HasButton(QuaxelCommandButtons button)
     {

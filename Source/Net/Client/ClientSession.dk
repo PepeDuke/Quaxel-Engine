@@ -47,9 +47,10 @@ QuaxelNetClient
     -bool HasPendingSnapshot
     -uint32 PendingSnapshotTick
     -QuaxelNetMoveState PendingSnapshotState
-    -bool HasPendingEnemyBatch
-    -uint32 LastEnemyBatchTick
-    -QuaxelEnemyBatchPacket PendingEnemyBatch
+    // The game's state datagrams as they came, oldest first (TakeGameDatagram).
+    -QuaxelGameDatagram [] GameInbox
+    // Datagrams dropped because the game had not taken the ones before.
+    int GameInboxOverflows
     -bool HasPendingBodyBatch
     -uint32 LastBodyBatchTick
     -QuaxelBodyStateBatchPacket PendingBodyBatch
@@ -74,8 +75,7 @@ QuaxelNetClient
         DepthSeen = 0
         HasPendingSnapshot = false
         PendingSnapshotTick = (uint32)0
-        HasPendingEnemyBatch = false
-        LastEnemyBatchTick = (uint32)0
+        GameInbox.Clear()
         HasPendingBodyBatch = false
         LastBodyBatchTick = (uint32)0
         Commands.Reset()
@@ -447,15 +447,8 @@ QuaxelNetClient
                 }
                 return true
 
-            case QuaxelPacketKind.EnemyState:
-                QuaxelEnemyBatchPacket batch
-                if !QuaxelCoopCodec.ReadEnemyBatch(reader, openBuf, batch) { return false }
-                if batch.ServerTick >= LastEnemyBatchTick {
-                    LastEnemyBatchTick = batch.ServerTick
-                    PendingEnemyBatch = batch
-                    HasPendingEnemyBatch = true
-                }
-                return true
+            case QuaxelPacketKind.GameState:
+                return KeepGameDatagram(reader, openBuf, header.Kind)
 
             case QuaxelPacketKind.BodyState:
                 QuaxelBodyStateBatchPacket bodyBatch
@@ -487,12 +480,24 @@ QuaxelNetClient
         return Reliable.Enqueue(kind, data, length)
     }
 
-    // Consumes the most recent server co-op enemy state batch if one arrived.
-    bool ConsumeEnemyBatch(QuaxelEnemyBatchPacket& outBatch)
+    // The oldest of the game's state datagrams not yet taken.
+    bool TakeGameDatagram(QuaxelGameDatagram& outDatagram)
     {
-        if !HasPendingEnemyBatch { return false }
-        outBatch = PendingEnemyBatch
-        HasPendingEnemyBatch = false
+        if GameInbox.Len == 0 { return false }
+        outDatagram = GameInbox[0]
+        GameInbox -= [0]
+        return true
+    }
+
+    -bool KeepGameDatagram(QuaxelPacketReader& reader, uint8 [1200]& data, QuaxelPacketKind kind)
+    {
+        QuaxelGameDatagram datagram
+        if !QuaxelGameDatagram.Read(reader, data, kind, datagram) { return false }
+        if GameInbox.Len >= QuaxelGameDatagram.InboxLimit {
+            GameInbox -= [0]
+            GameInboxOverflows++
+        }
+        GameInbox += datagram
         return true
     }
 
@@ -712,15 +717,8 @@ QuaxelNetClient
                 SendChunkAck(tid, fIdx, link)
                 return true
 
-            case QuaxelPacketKind.EnemyState:
-                QuaxelEnemyBatchPacket batch
-                if !QuaxelCoopCodec.ReadEnemyBatch(reader, openBuf, batch) { return false }
-                if batch.ServerTick >= LastEnemyBatchTick {
-                    LastEnemyBatchTick = batch.ServerTick
-                    PendingEnemyBatch = batch
-                    HasPendingEnemyBatch = true
-                }
-                return true
+            case QuaxelPacketKind.GameState:
+                return KeepGameDatagram(reader, openBuf, header.Kind)
 
             case QuaxelPacketKind.BodyState:
                 QuaxelBodyStateBatchPacket bodyBatch

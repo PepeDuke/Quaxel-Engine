@@ -1,0 +1,79 @@
+// The game's own state stream (Multiplayer.md section 26). The engine seals,
+// sequences and routes these datagrams; the game alone knows their bytes, so
+// what it sends about its actors (enemies, shots, summons) can grow without
+// a new engine type for each. A state datagram is unreliable and sequenced: a
+// lost one is replaced by the next. Events that must arrive go as reliable
+// GameEvent messages instead.
+QuaxelGameDatagram
+{
+    QuaxelPacketKind Kind
+    int Length
+    // Sized as a packet, so the game can write it with a QuaxelPacketWriter's
+    // layout and read it with a QuaxelPacketReader; only Length is sent.
+    uint8 [1200] Data
+
+    // Appends bytes; false (and nothing written) past MaxPayload.
+    bool Put(uint8 [1200]& bytes, int count)
+    {
+        if count < 0 || Length + count > QuaxelGameDatagram.MaxPayload { return false }
+        for i : 0; i < count; i++ { Data[Length + i] = bytes[i] }
+        Length += count
+        return true
+    }
+}
+#{
+    // What fits in one sealed datagram after the header, the length and the tag.
+    #int MaxPayload = 1100
+    // Datagrams a client keeps before the game takes them; older ones go first.
+    #int InboxLimit = 96
+
+    bool Write(QuaxelPacketWriter& w, QuaxelGameDatagram& datagram)
+    {
+        if datagram.Length < 0 || datagram.Length > QuaxelGameDatagram.MaxPayload { return false }
+        w.WriteU16((uint16)datagram.Length)
+        for i : 0; i < datagram.Length; i++ { w.WriteU8(datagram.Data[i]) }
+        return !w.Overflow
+    }
+
+    bool Read(QuaxelPacketReader& r, uint8 [1200]& data, QuaxelPacketKind kind, QuaxelGameDatagram& outDatagram)
+    {
+        int length = (int)r.ReadU16(data)
+        if r.Failed || length < 0 || length > QuaxelGameDatagram.MaxPayload { return false }
+        outDatagram.Kind = kind
+        outDatagram.Length = length
+        for i : 0; i < length; i++ { outDatagram.Data[i] = r.ReadU8(data) }
+        return !r.Failed
+    }
+}
+T{
+    AGameDatagramCrossesTheWireByteForByte()
+    {
+        QuaxelGameDatagram sent
+        sent.Kind = QuaxelPacketKind.GameState
+        for i : 0; i < QuaxelGameDatagram.MaxPayload; i++ { sent.Data[i] = (uint8)(i & 255) }
+        sent.Length = QuaxelGameDatagram.MaxPayload
+        QuaxelPacketWriter w
+        QuaxelPacketHeader header
+        header.Kind = QuaxelPacketKind.GameState
+        w.WriteHeader(header)
+        T.IsTrue(QuaxelGameDatagram.Write(w, sent))
+        T.IsTrue(w.Length + QuaxelNetSecurity.TagBytes <= 1200)
+        QuaxelPacketReader r
+        r.Begin(w.Length)
+        QuaxelPacketHeader read = r.ReadHeader(w.Data)
+        QuaxelGameDatagram got
+        T.IsTrue(QuaxelGameDatagram.Read(r, w.Data, read.Kind, got))
+        T.AreEqual(got.Length, QuaxelGameDatagram.MaxPayload)
+        T.AreEqual((int)got.Data[1099], 1099 & 255)
+        T.AreEqual(got.Kind, QuaxelPacketKind.GameState)
+    }
+
+    ADatagramPastItsRoomIsRefused()
+    {
+        QuaxelGameDatagram d
+        uint8 [1200] bytes
+        T.IsTrue(d.Put(bytes, 1000))
+        T.IsFalse(d.Put(bytes, 101))
+        T.AreEqual(d.Length, 1000)
+    }
+}

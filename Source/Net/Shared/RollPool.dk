@@ -1,0 +1,166 @@
+// Rolls the server makes ahead of a player's actions, so her client can show
+// what an action of hers does the moment she takes it (Multiplayer.md section
+// 26). There is no seed to share: the server rolls each block from its own
+// random stream when it is first needed, and lets her client see only the
+// blocks of her next few actions. Each action has a block of its own, so the
+// order things happen in on either side cannot change which roll a hit gets;
+// the game picks a block's slots by what is hit (an enemy's id).
+//
+// The server keeps every block it made until the action is long past; her
+// client keeps what the server sent it. Both find a block by the action's
+// index, which counts every action she pressed.
+QuaxelRollPool
+{
+    // Each block: its action (0 for none) and its rolls, 0..65535 each.
+    -uint32 [32] Actions
+    -uint16 [32][32] Rolls
+    // The server's stream, and the newest action it made a block for.
+    -QuaxelRandom Random
+    -bool Seeded
+    uint32 Made
+
+    // The server's pool starts from a seed of its own, never sent.
+    Begin(uint seed)
+    {
+        Random.Begin(seed)
+        Seeded = true
+        Made = (uint32)0
+        for b : 0; b < 32; b++ { Actions[b] = (uint32)0 }
+    }
+
+    // The server starts over from an action: her client began counting its
+    // presses again (a new process), so the blocks made are of no use.
+    Restart(uint32 from)
+    {
+        Made = from
+        for b : 0; b < 32; b++ { Actions[b] = (uint32)0 }
+    }
+
+    // Her client forgets every block (the server's pool for her is a new one).
+    Forget()
+    {
+        for b : 0; b < 32; b++ { Actions[b] = (uint32)0 }
+    }
+
+    // The server makes blocks up to action through (older ones are kept until
+    // their place is needed again, a whole Capacity later). Returns the first
+    // action made this call, or 0 when none was.
+    uint32 MakeThrough(uint32 through)
+    {
+        if !Seeded || through <= Made { return (uint32)0 }
+        // An action far ahead skips the blocks no one could have used.
+        if through - Made > (uint32)QuaxelRollPool.Capacity { Made = through - (uint32)QuaxelRollPool.Capacity }
+        uint32 first = Made + (uint32)1
+        while Made < through {
+            Made++
+            int b = (int)(Made % (uint32)QuaxelRollPool.Capacity)
+            Actions[b] = Made
+            for s : 0; s < QuaxelRollPool.RollsPerBlock; s++ { Rolls[b][s] = (uint16)Random.Below(65536) }
+        }
+        return first
+    }
+
+    // Her client keeps a block the server sent.
+    Keep(uint32 action, uint16 [32]& rolls)
+    {
+        if action == (uint32)0 { return }
+        int b = (int)(action % (uint32)QuaxelRollPool.Capacity)
+        Actions[b] = action
+        for s : 0; s < QuaxelRollPool.RollsPerBlock; s++ { Rolls[b][s] = rolls[s] }
+    }
+
+    // Whether the block of an action is here.
+    bool Has(uint32 action)
+    {
+        if action == (uint32)0 { return false }
+        return Actions[(int)(action % (uint32)QuaxelRollPool.Capacity)] == action
+    }
+
+    // The block of an action, to send. False when it is not here.
+    bool Block(uint32 action, uint16 [32]& outRolls)
+    {
+        if !Has(action) { return false }
+        int b = (int)(action % (uint32)QuaxelRollPool.Capacity)
+        for s : 0; s < QuaxelRollPool.RollsPerBlock; s++ { outRolls[s] = Rolls[b][s] }
+        return true
+    }
+
+    // A roll in 0..1, excluding 1, from slot of the action's block. False when
+    // the block is not here (her client then shows nothing ahead of the server).
+    bool TryRoll(uint32 action, int slot, float& outUnit)
+    {
+        if !Has(action) { return false }
+        int b = (int)(action % (uint32)QuaxelRollPool.Capacity)
+        int s = Math.Clamp(slot, 0, QuaxelRollPool.RollsPerBlock - 1)
+        outUnit = (float)Rolls[b][s] / 65536.0
+        return true
+    }
+}
+#{
+    // Blocks kept, and rolls in each.
+    #int Capacity = 32
+    #int RollsPerBlock = 32
+    // Blocks of her coming actions her client may hold.
+    #int Window = 8
+}
+T{
+    // The server's block and the copy her client keeps give the same rolls.
+    AKeptBlockRollsAsTheServers()
+    {
+        QuaxelRollPool server
+        server.Begin((uint)12345)
+        T.AreEqual(server.MakeThrough((uint32)8), (uint32)1)
+        T.AreEqual(server.Made, (uint32)8)
+        QuaxelRollPool client
+        T.IsFalse(client.Has((uint32)3))
+        uint16 [32] block
+        T.IsTrue(server.Block((uint32)3, block))
+        client.Keep((uint32)3, block)
+        for s : 0; s < QuaxelRollPool.RollsPerBlock; s++ {
+            float a = 0.0
+            float b = 0.0
+            T.IsTrue(server.TryRoll((uint32)3, s, a))
+            T.IsTrue(client.TryRoll((uint32)3, s, b))
+            T.IsTrue(a (0.0)== b)
+            T.IsTrue(a >= 0.0 && a < 1.0)
+        }
+        // Not sent, not known.
+        float c = 0.0
+        T.IsFalse(client.TryRoll((uint32)4, 0, c))
+    }
+
+    // Blocks are made once, in order; a block's place goes to the action a
+    // whole Capacity later.
+    BlocksAreMadeOnceAndAgeOut()
+    {
+        QuaxelRollPool pool
+        pool.Begin((uint)7)
+        pool.MakeThrough((uint32)4)
+        float first = 0.0
+        T.IsTrue(pool.TryRoll((uint32)2, 5, first))
+        T.AreEqual(pool.MakeThrough((uint32)4), (uint32)0)
+        float again = 0.0
+        T.IsTrue(pool.TryRoll((uint32)2, 5, again))
+        T.IsTrue(first (0.0)== again)
+        pool.MakeThrough((uint32)(2 + QuaxelRollPool.Capacity))
+        T.IsFalse(pool.Has((uint32)2))
+        T.IsTrue(pool.Has((uint32)(2 + QuaxelRollPool.Capacity)))
+    }
+
+    // Rolls spread over the whole range.
+    RollsAreEven()
+    {
+        QuaxelRollPool pool
+        pool.Begin((uint)99)
+        int [4] quarter
+        for a : 1; a <= 64; a++ {
+            pool.MakeThrough((uint32)a)
+            for s : 0; s < QuaxelRollPool.RollsPerBlock; s++ {
+                float u = 0.0
+                pool.TryRoll((uint32)a, s, u)
+                quarter[Math.Min(3, (int)(u * 4.0))]++
+            }
+        }
+        for q : 0; q < 4; q++ { T.IsTrue(quarter[q] > 400 && quarter[q] < 620) }
+    }
+}

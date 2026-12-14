@@ -4,19 +4,19 @@
 QuaxelCommandBuilder
 {
     -uint16 PreviousButtons
-    -uint8 ActionSeq
+    -uint32 ActionSeq
 
     Reset()
     {
         PreviousButtons = (uint16)0
-        ActionSeq = (uint8)0
+        ActionSeq = (uint32)0
     }
 
     // Builds one world-space command for `tick`. Any newly pressed button advances ActionSeq.
     QuaxelPlayerCommand Build(uint32 tick, vec3 worldMove, float aimYawRadians, float aimDistanceMeters, uint16 buttons)
     {
         uint16 newPresses = buttons & ~PreviousButtons
-        if newPresses != (uint16)0 { ActionSeq = (uint8)((ActionSeq + (uint8)1) & (uint8)255) }
+        if newPresses != (uint16)0 { ActionSeq++ }
         PreviousButtons = buttons
 
         vec3 planar = vec3(worldMove.X, 0.0, worldMove.Z)

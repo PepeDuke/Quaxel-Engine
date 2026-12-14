@@ -330,22 +330,17 @@ QuaxelNetServer
         return Math.Clamp(lead, 4, 24)
     }
 
-    // Sends a sealed unreliable 20 Hz batch of awake co-op enemies over UDP.
-    bool SendEnemyBatchUdp(uint32 clientId, QuaxelEnemyBatchPacket batch, double nowSeconds, QuaxelPacketOutbox& outbox)
+    // Sends one of the game's state datagrams, sealed, unreliable and
+    // sequenced, over UDP.
+    bool SendGameUdp(uint32 clientId, QuaxelGameDatagram& datagram, double nowSeconds, QuaxelPacketOutbox& outbox)
     {
         int slot = FindPeerSlot(clientId)
         if slot < 0 || !Peers[slot].Active || Peers[slot].State != QuaxelNetConnectionState.Connected { return false }
         if !Peers[slot].RemoteEndpoint.IsValid() { return false }
         QuaxelPacketWriter writer
-        QuaxelPacketHeader header
-        header.Protocol = QuaxelNetConstants.ProtocolVersion
-        header.Kind = QuaxelPacketKind.EnemyState
-        header.Channel = QuaxelNetChannel.UnreliableSequenced
-        header.Sequence = TakePeerSequence(slot)
-        header.Ack = Peers[slot].LastRemoteSequence
-        header.AckBits = Peers[slot].RemoteAckBits
+        QuaxelPacketHeader header = GameHeader(slot, datagram.Kind)
         writer.WriteHeader(header)
-        if !QuaxelCoopCodec.WriteEnemyBatch(writer, batch) { return false }
+        if !QuaxelGameDatagram.Write(writer, datagram) { return false }
         uint8 [1200] wireBuf
         int wireLen = 0
         if !SealPeerOutgoing(slot, writer, header.Sequence, wireBuf, wireLen, nowSeconds) { return false }
@@ -356,21 +351,15 @@ QuaxelNetServer
         return true
     }
 
-    // Sends a sealed unreliable batch of awake co-op enemies over loopback.
-    bool SendEnemyBatch(uint32 clientId, QuaxelEnemyBatchPacket batch, QuaxelLoopbackLink& link)
+    // The same over loopback.
+    bool SendGame(uint32 clientId, QuaxelGameDatagram& datagram, QuaxelLoopbackLink& link)
     {
         int slot = FindPeerSlot(clientId)
         if slot < 0 || !Peers[slot].Active || Peers[slot].State != QuaxelNetConnectionState.Connected { return false }
         QuaxelPacketWriter writer
-        QuaxelPacketHeader header
-        header.Protocol = QuaxelNetConstants.ProtocolVersion
-        header.Kind = QuaxelPacketKind.EnemyState
-        header.Channel = QuaxelNetChannel.UnreliableSequenced
-        header.Sequence = TakePeerSequence(slot)
-        header.Ack = Peers[slot].LastRemoteSequence
-        header.AckBits = Peers[slot].RemoteAckBits
+        QuaxelPacketHeader header = GameHeader(slot, datagram.Kind)
         writer.WriteHeader(header)
-        if !QuaxelCoopCodec.WriteEnemyBatch(writer, batch) { return false }
+        if !QuaxelGameDatagram.Write(writer, datagram) { return false }
         uint8 [1200] wireBuf
         int wireLen = 0
         if !SealPeerOutgoing(slot, writer, header.Sequence, wireBuf, wireLen, link.NowSeconds) { return false }
@@ -379,6 +368,18 @@ QuaxelNetServer
         Stats.PacketsSent++
         Stats.BytesSent += wireLen
         return true
+    }
+
+    -QuaxelPacketHeader GameHeader(int slot, QuaxelPacketKind kind)
+    {
+        QuaxelPacketHeader header
+        header.Protocol = QuaxelNetConstants.ProtocolVersion
+        header.Kind = kind
+        header.Channel = QuaxelNetChannel.UnreliableSequenced
+        header.Sequence = TakePeerSequence(slot)
+        header.Ack = Peers[slot].LastRemoteSequence
+        header.AckBits = Peers[slot].RemoteAckBits
+        return header
     }
 
     // Consumes the latest gameplay physics BodyState batch received from peer `slot`.

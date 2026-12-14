@@ -3,7 +3,7 @@
 
 QuaxelNetConstants
 #{
-    #uint16 ProtocolVersion = 2
+    #uint16 ProtocolVersion = 3
     // Conservative UDP payload ceiling to stay below Ethernet/IPv6 MTU fragmentation.
     #int MaxPacketBytes = 1200
     // Client-side command redundancy per packet (Multiplayer.md section 7.1).
@@ -59,10 +59,14 @@ QuaxelPacketKind : uint8
     GroundPrint,
     // Hub party, group-circle occupancy, and layer-switch requests/updates.
     Party,
-    // Unreliable 20 Hz batched snapshot of awake co-op enemies.
-    EnemyState,
     // Reliable co-op ground loot events (personal kill drops and public player drops).
-    GroundLoot
+    GroundLoot,
+    // The game's own state, unreliable and sequenced (QuaxelGameDatagram):
+    // what the server's actors look like now. The payload is the game's.
+    GameState,
+    // A reliable event of the game's (a death, a hit confirmed, a roll pool
+    // block). The payload is the game's; its first byte names the event.
+    GameEvent
 }
 
 // Common unreliable/reliable packet header with 32-bit ack bitfield (section 16).
@@ -142,7 +146,7 @@ QuaxelPacketWriter
         WriteU16(command.AimYaw)
         WriteU16(command.AimDistance)
         WriteU16(command.Buttons)
-        WriteU8(command.ActionSeq)
+        WriteU32(command.ActionSeq)
     }
 
     WriteI32(int value) { WriteU32((uint32)value) }
@@ -253,7 +257,7 @@ QuaxelPacketReader
         command.AimYaw = ReadU16(data)
         command.AimDistance = ReadU16(data)
         command.Buttons = ReadU16(data)
-        command.ActionSeq = ReadU8(data)
+        command.ActionSeq = ReadU32(data)
         return command
     }
 
@@ -313,11 +317,11 @@ T{
         outCmd.AimYaw = (uint16)12345
         outCmd.AimDistance = (uint16)450
         outCmd.Buttons = (uint16)QuaxelCommandButtons.Dash | (uint16)QuaxelCommandButtons.Primary
-        outCmd.ActionSeq = (uint8)9
+        outCmd.ActionSeq = (uint32)70009
         writer.WriteCommand(outCmd)
 
         T.IsFalse(writer.Overflow)
-        T.AreEqual(writer.Length, 33)
+        T.AreEqual(writer.Length, 36)
 
         QuaxelPacketReader reader
         reader.Begin(writer.Length)
@@ -335,7 +339,7 @@ T{
         T.AreEqual((int)inCmd.AimYaw, 12345)
         T.AreEqual((int)inCmd.AimDistance, 450)
         T.AreEqual((int)inCmd.Buttons, (int)outCmd.Buttons)
-        T.AreEqual((int)inCmd.ActionSeq, 9)
+        T.AreEqual((int)inCmd.ActionSeq, 70009)
     }
 }
 
