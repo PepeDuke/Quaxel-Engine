@@ -2410,6 +2410,13 @@ Live test on `0.0.0.0:7777` confirmed that connection stability and waypoint tel
   on her client is applying the server's view; 0 uses of the deleted
   co-op and engine enemy types.
 
+### 8. Cutscenes shake her, and online they kick her — **Fixed (2026-12-15)**
+Both came from the same hole: whatever held a step early (a cutscene, the
+pause menu, the options, the command line, lying dead) skipped the end of
+the step. She was drawn swinging over the last step she ran, and online
+nothing was sent, so the server dropped her after `--peer-timeout` (15 s)
+while the opening runs up to 20.5 s. See section 27.
+
 ## 26. The actor stream and the roll pool (2026-12-14)
 
 ### Who runs enemies
@@ -2466,3 +2473,34 @@ leave (a skeleton leaves with its bone burst).
 
 ### Still untested live
 - **2-player co-op live playtest:** Not yet exercised on live; should be playtested end-to-end once the three solo-online blockers above are resolved.
+
+## 27. Held steps and cutscenes (2026-12-15)
+
+### What every step owes
+`HellfeatherGame.FixedStep` wraps the step's work (`StepFront`), which may
+return wherever something holds the game. Whatever it did:
+- She is drawn from where the step started (`NotePlayerStepStart`), so a
+  held step draws her still.
+- An online client speaks to the server once (`SpeakToServer`). A step that
+  was held before it spoke ends in `HoldOnline` (`Source/Show/Game/
+  OnlineHold.dk`): the next tick, an idle command, and her own move step on
+  it (`StepHerMove`, the one `SimStep` takes). She brakes to the same spot
+  on both sides, so nothing is corrected.
+
+A new screen or hold needs no networking of its own.
+
+### Cutscenes
+- Online a scene waits for her to come to a stop (`SceneAhead`), then her
+  client logs `StartCutscene` (scene, first tick) with her item actions.
+- The server checks it (`Source/Story/ServerScene.dk`): her place, her
+  quests, not seen before. From that tick her area holds still as the game
+  does offline, so nothing can hurt her.
+- The server ends it on `SeeCutscene` (over or skipped), when she moves or
+  acts, or at the scene's longest. It is then in her record, so in the
+  ledger, and the opening's three spared ducks are made there. Her client
+  keeps the scene's ducks standing until the server's show.
+- Gone before its end, she sees it again at the next login, as after
+  quitting offline.
+- In a co-op instance no scene plays; it waits for her own world.
+- A new scene that plays online needs its place in `StartServerScene`, its
+  length in `Longest`, and what it leaves behind in `FinishServerScene`.
