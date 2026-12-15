@@ -254,7 +254,9 @@ QuaxelScheduledEffectKind : uint8
     Stun,
     Root,
     Knockback,
-    Teleport
+    Teleport,
+    // Moves her by Vector, in metres, at once on its tick.
+    Shove
 }
 
 QuaxelScheduledEffect

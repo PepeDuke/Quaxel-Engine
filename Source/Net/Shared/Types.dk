@@ -94,6 +94,9 @@ QuaxelPlayerCommand
     // Counts every press edge so brief taps survive packet loss; it never
     // wraps, so it also names the press (the roll pool keys her blows by it).
     uint32 ActionSeq
+    // Never on the wire: the server made this one up, hers for the tick being
+    // late or lost. It says nothing about what she does.
+    bool Guessed
 
     bool HasButton(QuaxelCommandButtons button)
     {

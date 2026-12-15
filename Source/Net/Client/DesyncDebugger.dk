@@ -2,6 +2,8 @@
 // When a server snapshot diverges from QuaxelPredictionBuffer, captures both
 // MoveStates, updates QuaxelNetStats correction counters, collects the surrounding
 // PlayerCommands, and writes a JSON diff report via QuaxelDesyncDump.
+// It also watches the game's own state stream (NoteStream): that can stop
+// being applied while snapshots, and so prediction and the round trip, are fine.
 
 // One recorded prediction divergence for the live desync inspector.
 QuaxelDesyncEntry
@@ -24,6 +26,14 @@ QuaxelDesyncDebugger
     int DumpsWritten
     uint32 LastDivergedTick
     float LastErrorMeters
+    // Times the game's state stream stood still for StallSeconds, whether it
+    // does now, and the longest it did, in seconds.
+    int StreamStalls
+    bool StreamStalled
+    double LongestStallSeconds
+    -int StreamFrames
+    // When the last new frame was seen, or -1 while none are due.
+    -double StreamFrameAt = -1.0
     -QuaxelDesyncEntry [] Recent
     -int RecentWrite
     -int RecentTotal
@@ -33,9 +43,34 @@ QuaxelDesyncDebugger
         DumpsWritten = 0
         LastDivergedTick = (uint32)0
         LastErrorMeters = 0.0
+        StreamStalls = 0
+        StreamStalled = false
+        LongestStallSeconds = 0.0
+        StreamFrames = 0
+        StreamFrameAt = -1.0
         Recent.Clear()
         RecentWrite = 0
         RecentTotal = 0
+    }
+
+    // Called once a frame, after what arrived was applied, with the count of
+    // the game's state frames applied so far. due says whether any should come
+    // now. True once per stall, as it is found.
+    bool NoteStream(bool due, int framesApplied, double nowSeconds)
+    {
+        if !due || StreamFrameAt < 0.0 || framesApplied != StreamFrames {
+            StreamFrames = framesApplied
+            StreamFrameAt = due ? nowSeconds | -1.0
+            StreamStalled = false
+            return false
+        }
+        double still = nowSeconds - StreamFrameAt
+        if still < QuaxelDesyncDebugger.StallSeconds { return false }
+        if still > LongestStallSeconds { LongestStallSeconds = still }
+        if StreamStalled { return false }
+        StreamStalled = true
+        StreamStalls++
+        return true
     }
 
     int RecentCount()
@@ -68,10 +103,11 @@ QuaxelDesyncDebugger
     DrawInspector(QuaxelUi& ui, int x, int y)
     {
         int count = RecentCount()
-        if count <= 0 { return }
+        if count <= 0 && StreamStalls <= 0 { return }
         int shown = count < 4 ? count | 4
+        int stallRows = StreamStalls > 0 ? 1 | 0
         int panelW = 244
-        int panelH = 18 + shown * 11
+        int panelH = 18 + (shown + stallRows) * 11
         uint bg = 0xCC1A1014
         uint border = 0xFF6B2D36
         uint titleColor = 0xFFE06666
@@ -86,6 +122,9 @@ QuaxelDesyncDebugger
         int tx = x + 6
         int ty = y + 5
         ui.OverlayText(tx, ty, "DESYNC INSPECTOR (DUMPS: " + QuaxelUi.FormatInt(DumpsWritten) + ")", titleColor)
+        if stallRows > 0 {
+            ui.OverlayText(tx, ty + 11 * (shown + 1), (StreamStalled ? "STATE STALLED NOW: " | "STATE STALLS: ") + QuaxelUi.FormatInt(StreamStalls) + " (MAX " + QuaxelUi.FormatInt((int)(LongestStallSeconds * 1000.0)) + "ms)", StreamStalled ? titleColor | textColor)
+        }
         for i : 0; i < shown; i++ {
             QuaxelDesyncEntry entry
             if TryGetRecent(i, entry) {
@@ -163,7 +202,42 @@ QuaxelDesyncDebugger
         return true
     }
 }
+#{
+    // Seconds without a new state frame, while some are due, that are a stall.
+    #double StallSeconds = 0.5
+}
 T{
+    // Frames that stop being applied are one stall however long it lasts; none
+    // being due (a trip, the menu) is none, nor is the wait for the first after.
+    AStateStreamThatStandsStillIsReportedOnce()
+    {
+        QuaxelDesyncDebugger dbg
+        T.IsFalse(dbg.NoteStream(true, 1, 10.0))
+        T.IsFalse(dbg.NoteStream(true, 1, 10.4))
+        T.IsFalse(dbg.NoteStream(true, 2, 10.45))
+        T.IsFalse(dbg.NoteStream(true, 2, 10.9))
+        T.IsTrue(dbg.NoteStream(true, 2, 11.0))
+        T.IsFalse(dbg.NoteStream(true, 2, 13.45))
+        T.IsTrue(dbg.StreamStalled)
+        T.AreEqual(dbg.StreamStalls, 1)
+        T.IsTrue(Math.Abs(dbg.LongestStallSeconds - 3.0) < 0.001)
+
+        // With no prediction error to list, the inspector still shows it.
+        QuaxelUi ui()
+        ui.ClearOverlay()
+        dbg.DrawInspector(ui, 8, 86)
+        ui.Layout(640, 360, 0, 0, false)
+        T.IsTrue(ui.CommandCount > 4)
+
+        T.IsFalse(dbg.NoteStream(true, 3, 13.5))
+        T.IsFalse(dbg.StreamStalled)
+        T.IsFalse(dbg.NoteStream(false, 3, 13.6))
+        T.IsFalse(dbg.NoteStream(false, 3, 20.0))
+        T.IsFalse(dbg.NoteStream(true, 3, 20.1))
+        T.IsFalse(dbg.NoteStream(true, 3, 20.5))
+        T.AreEqual(dbg.StreamStalls, 1)
+    }
+
     DesyncDebuggerDetectsMismatchUpdatesStatsAndDumpsDiffJson()
     {
         QuaxelPredictionBuffer prediction

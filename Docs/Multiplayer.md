@@ -2496,11 +2496,55 @@ A new screen or hold needs no networking of its own.
   quests, not seen before. From that tick her area holds still as the game
   does offline, so nothing can hurt her.
 - The server ends it on `SeeCutscene` (over or skipped), when she moves or
-  acts, or at the scene's longest. It is then in her record, so in the
-  ledger, and the opening's three spared ducks are made there. Her client
-  keeps the scene's ducks standing until the server's show.
+  acts, or at the scene's longest, counted in commands she sent. It is then
+  in her record, so in the ledger, and only then are the opening's three
+  spared ducks made. Her client keeps the scene's ducks standing until the
+  server's show.
+- A command the server makes up for a late or lost one (`Guessed`) ends no
+  scene. It also keeps her `ActionSeq` and aim: a made-up count of 0 read as
+  a press, so one hitch over 6 ticks used to end the scene and set the
+  spared ducks on her while it still played.
 - Gone before its end, she sees it again at the next login, as after
   quitting offline.
 - In a co-op instance no scene plays; it waits for her own world.
 - A new scene that plays online needs its place in `StartServerScene`, its
   length in `Longest`, and what it leaves behind in `FinishServerScene`.
+
+### Falling and getting up
+- Her client falls when the server's health for her reaches 0
+  (`TakeServerHealth`) and lies there until the server has her up; its own
+  clock doesn't count.
+- Her area raises her after `RespawnSeconds` (`RevivePlayer`) and the server
+  takes her there (`HellfeatherAreaRuns.TakeRaised`) through
+  `HellfeatherServerMoves.PutAt`, the one way the server puts her anywhere
+  (trips and co-op landings too). Its `TeleportCounter` tells her client to go
+  along, and, fallen, to get up (`TakeServerTeleport`): she rises and arrives
+  in the same step. `Tests/respawn_udp.py` plays it live.
+- Her area's own changes to her place are otherwise overwritten by the move
+  state each step. Whatever should move her must go through the move state.
+
+### Pushes and pulls
+- `Knock` is the one way an enemy (or the first Severing) moves her. Offline
+  it moves her at once. On the server it is kept (`PuppetPushes`) and sent
+  as a `Shove` scheduled effect for a tick her client has yet to reach
+  (`HellfeatherAreaRuns.TakePush`); her client alone never pushes her.
+- Both sides apply it on that tick in the shared move step
+  (`HellfeatherMoveState.Shove`), as far as offline, so nothing is corrected.
+  One that arrives late comes as an ordinary correction.
+- A trip or getting up after a fall cancels those on their way.
+- Her client keeps effects for `ReplayTicks` after they land, so a
+  correction's replay pushes her again. `Tests/knock_udp.py` plays it live.
+
+### Ticks on the wire
+- A tick a client compares with another must come from a count nothing sets
+  back. An area's frames go by `FrameTick`; numbered by the step count that the
+  minute's status line clears, they were stale to her client until it caught
+  up, and her enemies and her health stood still meanwhile.
+- A co-op instance has no clock of its own: `HellfeatherCoopRun.ServerTick` is
+  the server's tick. Knockback is scheduled on it, and body batches carry it.
+- A part 2 s behind its stream's newest means the count started over, and her
+  client follows it from there (`MirrorRestarts`).
+- `QuaxelDesyncDebugger.NoteStream` reports 0.5 s without an applied frame: a
+  `STREAM_STALL` line, and the desync inspector on the net overlay.
+- A teammate's shot is drawn from its origin on arrival, not fast-forwarded,
+  since the enemies it flies at are shown as late (`HearRemoteShot`).

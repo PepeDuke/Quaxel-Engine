@@ -1,7 +1,7 @@
 // Server-only per-player command jitter buffer (Multiplayer.md section 7.2).
 // Enforces exactly one command per server tick (blocking speed hacks), drops
 // stale ticks, caps future buffering, and repeats the last command without
-// button edges for up to 6 missing ticks before falling back to an empty command.
+// button edges for up to 6 missing ticks before falling back to an idle one.
 
 QuaxelCommandSlot
 {
@@ -112,11 +112,17 @@ QuaxelServerCommandBuffer
             ConsecutiveGuesses++
             QuaxelPlayerCommand repeated = LastExecuted.WithoutEdges()
             repeated.Tick = expectedTick
+            repeated.Guessed = true
             return repeated
         }
 
+        // Her count of presses and where she looks stay as they were: a count
+        // that fell to zero would read as a press, and its return as another.
         QuaxelPlayerCommand idle
         idle.Tick = expectedTick
+        idle.ActionSeq = LastExecuted.ActionSeq
+        idle.AimYaw = LastExecuted.AimYaw
+        idle.Guessed = true
         return idle
     }
 }
@@ -150,6 +156,33 @@ T{
         QuaxelPlayerCommand got = buffer.Consume((uint32)5, guessed)
         T.IsFalse(guessed)
         T.IsTrue(got.MoveX < (int16)0)
+    }
+
+    // However long nothing comes from her, the commands made up in between
+    // press nothing: her count stands still and she keeps looking one way.
+    ALongSilencePressesNothing()
+    {
+        QuaxelServerCommandBuffer buffer
+        buffer.Reset((uint32)0)
+        QuaxelPlayerCommand swing
+        swing.Tick = (uint32)1
+        swing.MoveX = (int16)16000
+        swing.AimYaw = (uint16)9000
+        swing.Buttons = (uint16)QuaxelCommandButtons.Primary
+        swing.ActionSeq = (uint32)5
+        T.IsTrue(buffer.Push(swing))
+        bool guessed = false
+        QuaxelPlayerCommand hers = buffer.Consume((uint32)1, guessed)
+        T.IsFalse(hers.Guessed)
+        for t : 2; t <= 40; t++ {
+            QuaxelPlayerCommand made = buffer.Consume((uint32)t, guessed)
+            T.IsTrue(guessed)
+            T.IsTrue(made.Guessed)
+            T.AreEqual(made.ActionSeq, (uint32)5)
+            T.AreEqual((int)made.AimYaw, 9000)
+            T.AreEqual((int)made.Buttons, 0)
+            if t > 1 + QuaxelNetConstants.MaxGuessedCommandTicks { T.AreEqual((int)made.MoveX, 0) }
+        }
     }
 
     JitterBufferConsumesInOrderAndRepeatsWithoutEdges()

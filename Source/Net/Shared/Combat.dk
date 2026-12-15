@@ -78,6 +78,16 @@ QuaxelScheduledEffectQueue
         }
         return impulse
     }
+
+    // How far the shoves that land on `tick` move her, together.
+    vec3 ShoveAt(uint32 tick)
+    {
+        vec3 shove = vec3(0.0, 0.0, 0.0)
+        for i : 0; i < Effects.Len; i++ {
+            if Effects[i].Kind == QuaxelScheduledEffectKind.Shove && Effects[i].StartTick == tick { shove = shove + Effects[i].Vector }
+        }
+        return shove
+    }
 }
 
 // Replicated projectile spawn event (section 11).
@@ -199,6 +209,19 @@ T{
         T.IsTrue(Math.Abs(kb50.X - 6.0) < 0.001)
         vec3 kb51 = q.KnockbackImpulseAt((uint32)51)
         T.AreEqual(kb51.Length(), 0.0)
+
+        QuaxelScheduledEffect shove
+        shove.Kind = QuaxelScheduledEffectKind.Shove
+        shove.StartTick = (uint32)50
+        shove.EndTick = (uint32)51
+        shove.Vector = vec3(0.0, 0.0, -1.2)
+        q.Add(shove)
+        q.Add(shove)
+        vec3 shoved = q.ShoveAt((uint32)50)
+        T.IsTrue(Math.Abs(shoved.Z + 2.4) < 0.001)
+        T.AreEqual(q.ShoveAt((uint32)51).Length(), 0.0)
+        // It is no impulse, and an impulse no shove.
+        T.IsTrue(Math.Abs(q.KnockbackImpulseAt((uint32)50).Length() - 6.0) < 0.001)
 
         q.PruneBefore((uint32)80)
         T.AreEqual(q.Count(), 0)
