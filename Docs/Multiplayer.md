@@ -1182,7 +1182,7 @@ from that player's commands (`StepPuppet`, `Source/Game/ServerPuppet.dk`):
   goes to the ledger through the quest book. Talks are checked in her own
   area, against where the server has her.
 - Areas live in a growable array (`Runs`) bounded by a soft cap
-  `--max-players` (default `64`; `--areas` is kept as an alias). Areas open on
+  `--max-players` (default `64`; the old `--areas` is ignored). Areas open on
   demand via `PrepareFromTemplate` (~37–42 ms local debug, ~79–81 ms staging
   VPS debug, with 10/10 spawn chunks reused from `QuaxelTerrainShapes` and
   0 ms in `EnsureFootprints` via `QuaxelTerrainFootprints`) and reset
@@ -1902,7 +1902,7 @@ Sections above describe what is done; this is what isn't.
 - **Level travel.** The client doesn't ask the server to travel, so the
   copy stays outdoors and level arrivals don't happen online.
 - **Soft player cap** (`HellfeatherAreaRuns.Limit`, `--max-players`, default
-  64; `--areas` alias). Areas open on demand in milliseconds against the
+  64; `--areas` is ignored). Areas open on demand in milliseconds against the
   server's single shared `QuaxelWorld` and `HellfeatherServerTemplate` and
   release their ground holds immediately on `Close` (no `Warm`, no `Refill`).
 - **Startup and memory.** Staging idle memory is ~186 MB (down from 565 MB);
@@ -2149,11 +2149,15 @@ and play; it also checks no password reached the accounts file.
 - Each connection uses a random client id unless `--client-id` is given.
   Before this, every client used id 1, so a second player took over the
   first one's slot on the server.
+- **Main Menu keeps her logged in** (`Leave`): the server saves her character
+  and takes her out of the world as if she had disconnected, then sends her
+  list once nothing about that character is still on its way. The client shows
+  it over the world she played in; playing again is a new run that takes the
+  same connection over. Only Log out on that list ends the session. Live test:
+  `Tests/menu_rejoin_udp.py`.
 
 ### Gaps
 
-- **One server area** on the release server (`--areas 1`): a second player
-  playing at the same time is refused with "the server is full".
 - **Deleted characters** are only marked deleted in the roster; their
   records stay on disk.
 - **No rename.** A nickname can't be changed once made.
