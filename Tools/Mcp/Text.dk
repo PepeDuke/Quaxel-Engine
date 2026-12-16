@@ -1,0 +1,103 @@
+// Text helpers of the bridge.
+McpText
+#{
+    // Lines without their line ends.
+    string [] Lines(string text)
+    {
+        string [] lines
+        string line = ""
+        long length = Length(text)
+        for i : (long)0; i < length; i++ {
+            int c = (int)CodeUnitAt(text, i)
+            if c == 13 { continue }
+            if c == 10 {
+                lines += line
+                line = ""
+                continue
+            }
+            line = line + (string)char(c)
+        }
+        if Length(line) > 0 { lines += line }
+        return lines
+    }
+
+    // The first word of a .qshot line in lower case, or "" for a blank or a comment.
+    string FirstWord(string line)
+    {
+        string word = ""
+        for i : (long)0; i < Length(line); i++ {
+            int c = (int)CodeUnitAt(line, i)
+            if c == 35 { break }
+            if c == 32 || c == 9 {
+                if Length(word) > 0 { break }
+                continue
+            }
+            word = word + (string)char(c)
+        }
+        return QuaxelShot.Lower(word)
+    }
+
+    // Whether any line starts with this word.
+    bool HasCommand(string text, string word)
+    {
+        lines : McpText.Lines(text)
+        for line : lines {
+            if McpText.FirstWord(line) == word { return true }
+        }
+        return false
+    }
+
+    // Where part first stands in text, or -1.
+    long Find(string text, string part)
+    {
+        for i : (long)0; i + Length(part) <= Length(text); i++ {
+            bool same = true
+            for k : (long)0; k < Length(part); k++ {
+                if CodeUnitAt(text, i + k) != CodeUnitAt(part, k) {
+                    same = false
+                    break
+                }
+            }
+            if same { return i }
+        }
+        return (long)-1
+    }
+
+    bool Contains(string text, string part) { return McpText.Find(text, part) >= (long)0 }
+
+    // The last lines of a file, or "" without one.
+    string Tail(string path, int count)
+    {
+        string text = ""
+        if !QuaxelFiles.ReadText(path, text) { return "" }
+        lines : McpText.Lines(text)
+        string out = ""
+        for i : Math.Max(0, (int)lines.Len - count); i < lines.Len; i++ { out = out + lines[i] + "\n" }
+        return out
+    }
+
+    bool Write(string path, string text)
+    {
+        uint8 [] bytes
+        QuaxelBytes.AppendText(bytes, text)
+        QuaxelFiles.MakeFolders(QuaxelShot.FolderOf(path))
+        return QuaxelFiles.WriteBytes(path, bytes)
+    }
+
+    // Steps of the game as seconds.
+    string Seconds(int steps) { return QuaxelJsonWriter.FormatFixed((double)steps * Quaxel.FixedDeltaSeconds(), 2) + "s" }
+}
+T{
+    LinesSplitAndCommandsAreFound()
+    {
+        string text = "# start here\r\nstart marsh\n\n  Seed 7 # why\nwait 1s"
+        lines : McpText.Lines(text)
+        T.AreEqual(lines.Len, 5)
+        T.IsTrue(lines[1] == "start marsh")
+        T.IsTrue(McpText.HasCommand(text, "seed"))
+        T.IsFalse(McpText.HasCommand(text, "here"))
+        T.IsFalse(McpText.HasCommand(text, "why"))
+        T.IsTrue(McpText.Contains("abcd", "cd"))
+        T.IsFalse(McpText.Contains("abcd", "ce"))
+    }
+}

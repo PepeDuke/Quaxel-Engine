@@ -1,0 +1,88 @@
+// What Claude is told about the tools.
+McpHelp
+#{
+    #string Instructions = "Plays a Quaxel game (Hellfeather). Start it with the game tool, then act and look. Offline, time stands still between your act calls, so take the time to read the state and the picture. Everything you play is recorded: save_test turns it into a .qshot test and replays it to prove it works."
+
+    #string Input = "Plays .qshot commands in order and returns how each went, the state and a picture. All lines are checked first; a line that fails stops the rest.\nInput: walk to <target> [within 1.5] [max 30s] | mouse to <target> | mouse free | click [left|right] [twice] [on <target>] [until <condition> [every 0.35s]] [max 20s] | hold <left|right|key>... [on <target>] [for 2s | until <condition> [max 20s]] | release <left|right|key|all> | press <key>... | scroll <notches>\nTime: wait 2s (or 500ms, 30f) | wait until <condition> [max 10s]. Prefer conditions to fixed waits: they keep a saved test working.\nTests: expect <condition> | check <condition> | try <command> goes on when it fails.\n"
+
+    #string Words = "Targets: nearest [<Kind>] | <tag> | person <Name> | drop <item> (the nearest one) | portal | fire <waypoint> | ui slot <head|neck|body|mainhand|offhand|...> | ui bag <item> | ui rune <col> <row> | ui shop <item> | ui waypoint <name> | screen <x> <y> (window pixels or %).\nConditions, each may start with not: dead|alive|awake <tag> | dropped <item> | has <item> | holding [<item>] | open <inventory|runes|quests|stats|passives|shop|talk|waypoints> | near <target> [within <n>] | intown | playing | travelling.\nOffline cheats: spawn <Kind> [as <tag>] [at ahead <n> [right|left <m>]] [drops [common|magic|rare] <item>] | tag nearest [<Kind>] as <tag> | give [rarity] <item> | level <n> | heal | god on|off | clear enemies [within <n>] | reseed <n> | talk <Person> | answer <Reply>.\nOnline, with the game started with --online --test-user testuser.env: login, enter, then wait until playing.\nCommands such as give and spawn take no time, so follow them with a wait to see their effect."
+
+    Tools(QuaxelJsonWriter& out)
+    {
+        out.BeginArray("tools")
+
+        Begin(out, "game", "Starts, stops and builds the game. launch starts a fresh run from setup lines. replay runs a .qshot file here and stops at the first line that fails, with the game still open at that moment so you can look, try other lines and save_test the repaired version.")
+        out.BeginObject("action")
+        out.String("type", "string")
+        out.BeginArray("enum")
+        string [] actions = {"launch", "replay", "stop", "build", "log", "film", "freeze", "unfreeze"}
+        for action : actions { out.String("", action) }
+        out.EndArray()
+        out.EndObject()
+        Option(out, "setup", "string", "launch: .qshot setup lines, one a line. start <home|marsh|jessa|in-hospice|camp|...>, seed <n>, level <n>, quest moult <n>, resolution <w>x<h>. Seed 7 and 1280x720 unless given.")
+        Option(out, "path", "string", "replay: the .qshot file, inside the game's folder or absolute.")
+        Option(out, "args", "string", "More command-line arguments for the game, such as --online.")
+        Option(out, "hidden", "boolean", "Run without a window on screen and without sound.")
+        Option(out, "film_every", "number", "launch, replay, film: seconds of game time between the pictures of the film, 0.5 unless given, 0 for none. The film goes to a folder, with the state at each picture, and those of the last five runs are kept; see review. film starts a new one while the game runs.")
+        Option(out, "lines", "integer", "log: how many lines of the game's log, 40 unless given.")
+        Option(out, "max_seconds", "integer", "Real seconds a replay may take, 300 unless given.")
+        Option(out, "picture", "boolean", "false leaves the picture out.")
+        End(out, "action")
+
+        Begin(out, "act", McpHelp.Input + McpHelp.Words)
+        Option(out, "commands", "string", "One command a line.")
+        Option(out, "fast", "boolean", "Play as fast as frames can be drawn instead of at normal speed. Changes nothing in the game.")
+        Option(out, "frames", "integer", "Also this many pictures from along the way, at most 16, for seeing how something moved or went wrong.")
+        Option(out, "max_seconds", "integer", "Real seconds before the commands are stopped, 120 unless given.")
+        Option(out, "picture", "boolean", "false leaves the picture out.")
+        End(out, "commands")
+
+        Begin(out, "look", "A picture of the game now, and its state as JSON: her health, place and bag, enemies, drops, people, open panels, conversation and quests. Takes no game time.")
+        Option(out, "shrink", "integer", "2 gives half the width and height, 1 (the default) every pixel.")
+        End(out, "")
+
+        Begin(out, "review", "Looks back at the film of this run, or of the last one once the game has ended or crashed: pictures spread evenly over a stretch of time, each with its time, the command then running and what show names. Start with the whole run, then narrow from and to around what went wrong.")
+        Option(out, "from", "number", "Seconds of game time, as in the state. The start unless given.")
+        Option(out, "to", "number", "The end unless given.")
+        Option(out, "frames", "integer", "How many pictures, 6 unless given, at most 16.")
+        Option(out, "show", "string", "Members of the state to print with each, such as: player enemies drops open quests talk. player unless given.")
+        Option(out, "folder", "string", "Another film's folder, such as .duck/agent/film/2.")
+        End(out, "")
+
+        Begin(out, "save_test", "Saves everything played since launch or replay as a .qshot test, then replays it twice by itself and reports whether it passes and matches what you played. Put check or expect lines in what you play, so the test tests something.")
+        Option(out, "path", "string", "Where, inside the game's folder or absolute, ending in .qshot.")
+        Option(out, "note", "string", "What the test shows; becomes the comment at its top.")
+        Option(out, "replace", "boolean", "true writes over an existing file.")
+        End(out, "path")
+
+        out.EndArray()
+    }
+
+    -Begin(QuaxelJsonWriter& out, string tool, string about)
+    {
+        out.BeginObject("")
+        out.String("name", tool)
+        out.String("description", about)
+        out.BeginObject("inputSchema")
+        out.String("type", "object")
+        out.BeginObject("properties")
+    }
+
+    -Option(QuaxelJsonWriter& out, string key, string kind, string about)
+    {
+        out.BeginObject(key)
+        out.String("type", kind)
+        out.String("description", about)
+        out.EndObject()
+    }
+
+    -End(QuaxelJsonWriter& out, string needed)
+    {
+        out.EndObject()
+        out.BeginArray("required")
+        if Length(needed) > 0 { out.String("", needed) }
+        out.EndArray()
+        out.EndObject()
+        out.EndObject()
+    }
+}

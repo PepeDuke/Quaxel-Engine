@@ -1,0 +1,155 @@
+// What was played since the game started, as a .qshot script that repeats it:
+// the setup it started with, then every line run live and how it went.
+
+McpRecordedLine
+{
+    string Text
+    // Why it failed, or "".
+    string Error
+}
+
+McpRecording
+{
+    string Setup = ""
+    McpRecordedLine [] Lines
+
+    Clear()
+    {
+        Setup = ""
+        Lines.Clear()
+    }
+
+    Add(string text, string error)
+    {
+        McpRecordedLine line
+        line.Text = text
+        line.Error = error
+        Lines += line
+    }
+
+    // A failed line that a test would stop at; one with try goes on.
+    -bool Broke(McpRecordedLine line) { return Length(line.Error) > 0 && McpText.FirstWord(line.Text) != "try" }
+
+    int Failures()
+    {
+        int count = 0
+        for line : Lines {
+            if Broke(line) { count++ }
+        }
+        return count
+    }
+
+    // The failed lines with their reasons, for telling what a script leaves out.
+    string FailureList()
+    {
+        string out = ""
+        for line : Lines {
+            if Broke(line) { out = out + "  " + line.Text + "  (" + line.Error + ")\n" }
+        }
+        return out
+    }
+
+    // Whether a line that held tests something, which is what makes it a test.
+    bool ChecksSomething()
+    {
+        for line : Lines {
+            string word = McpText.FirstWord(line.Text)
+            if Length(line.Error) == 0 && (word == "check" || word == "expect") { return true }
+        }
+        return false
+    }
+
+    // The script. A line that failed still took time and may have moved her:
+    // with attempts it stays in as "try", so the replay is the same step for
+    // step; without, it is left out, which reads better but may play differently.
+    string Script(string note, bool attempts)
+    {
+        string out = ""
+        notes : McpText.Lines(note)
+        for line : notes { out = out + "# " + line + "\n" }
+        out = out + "# Recorded by playing through MCP (Quaxel-Engine Docs/Mcp.md).\n" + Setup + "\n"
+        for line : Lines {
+            string word = McpText.FirstWord(line.Text)
+            if !Broke(line) { out = out + line.Text + "\n" }
+            else if attempts && word == "check" { out = out + "# failed: " + line.Text + "\n" }
+            else if attempts { out = out + "try " + line.Text + "  # failed: " + line.Error + "\n" }
+        }
+        return out + "end\n"
+    }
+}
+#{
+    // A step of a trace without the script's line number, which differs
+    // between what was played live and its recording.
+    string Comparable(string line)
+    {
+        string out = ""
+        string word = ""
+        for i : (long)0; i <= Length(line); i++ {
+            int c = i < Length(line) ? (int)CodeUnitAt(line, i) | 32
+            if c != 32 {
+                word = word + (string)char(c)
+                continue
+            }
+            if McpText.Find(word, "line=") != (long)0 { out = out + word + " " }
+            word = ""
+        }
+        return out
+    }
+
+    // Compares the steps two traces share. The first that differs, -1 when
+    // none does, or -2 when either trace is missing. steps is how many they share.
+    int FirstDifference(string a, string b, int& steps, string& what)
+    {
+        string one = ""
+        string two = ""
+        steps = 0
+        if !QuaxelFiles.ReadText(a, one) || !QuaxelFiles.ReadText(b, two) { return -2 }
+        left : McpText.Lines(one)
+        right : McpText.Lines(two)
+        // The last line of either may be half written or past the end.
+        int shared = Math.Min((int)left.Len, (int)right.Len) - 1
+        if shared <= 0 { return -2 }
+        for i : 0; i < shared; i++ {
+            string was = McpRecording.Comparable(left[i])
+            string now = McpRecording.Comparable(right[i])
+            if was != now {
+                what = QuaxelShotTrace.Differences(was, now)
+                return i
+            }
+        }
+        steps = shared
+        return -1
+    }
+}
+T{
+    FailedLinesAreLeftOutOrTried()
+    {
+        McpRecording played
+        played.Setup = "start marsh\nseed 7\n"
+        played.Add("walk to drake", "")
+        played.Add("wait until dead drake max 1s", "timed out")
+        played.Add("check dead drake", "check failed")
+        T.AreEqual(played.Failures(), 2)
+        T.IsFalse(played.ChecksSomething())
+        // A try that failed is no failure, and stays.
+        played.Add("try click on portal", "could not find portal")
+        T.AreEqual(played.Failures(), 2)
+        string clean = played.Script("A fight", false)
+        T.IsTrue(McpText.Contains(clean, "# A fight\n"))
+        T.IsTrue(McpText.Contains(clean, "seed 7\n"))
+        T.IsTrue(McpText.Contains(clean, "walk to drake\ntry click on portal\nend\n"))
+        string exact = played.Script("", true)
+        T.IsTrue(McpText.Contains(exact, "try wait until dead drake max 1s  # failed: timed out\n"))
+        T.IsTrue(McpText.Contains(exact, "# failed: check dead drake\n"))
+        // It reads back as a script.
+        QuaxelShotScript script
+        T.IsTrue(script.Parse(exact))
+        T.AreEqual(script.Count(), 6)
+    }
+
+    TracesCompareWithoutTheirLineNumbers()
+    {
+        T.IsTrue(McpRecording.Comparable("4 line=9 mouse=1,2 player=ab") == McpRecording.Comparable("4 line=12 mouse=1,2 player=ab"))
+        T.IsFalse(McpRecording.Comparable("4 line=9 player=ab") == McpRecording.Comparable("4 line=9 player=ac"))
+    }
+}

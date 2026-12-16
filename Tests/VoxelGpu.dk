@@ -148,8 +148,8 @@ T{
         float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.75, 1.0}
         float [9] plain = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
         float [9] turned = {0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0}
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 0.5, 1.0, &plain[0]))
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.5, 0.0, 1.0, 1.0, &turned[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 0.5, 1.0, &plain[0], 0))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.5, 0.0, 1.0, 1.0, &turned[0], 0))
         long pixels = (long)Extent.width * Extent.height
         long left = (long)(Extent.width / 4) + (long)Extent.width * (Extent.height / 2)
         long right = (long)(Extent.width * 3 / 4) + (long)Extent.width * (Extent.height / 2)
@@ -179,7 +179,7 @@ T{
         T.IsTrue(BeginFrame(128, 128, null))
         float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
         float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
         float [8] light = {0.0, 0.0, 0.25, 0.375, 0.0, 1.0, 0.0, 0.0}
         T.IsTrue(AddPointLight(&light[0]))
         float [16] dark
@@ -223,7 +223,7 @@ T{
             T.IsTrue(BeginFrame(128, 128, null))
             at[0] = RowAt(4.0) - 8
             at[1] = RowAt(4.0) + 8
-            T.IsTrue(TraceVolume(receiver, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+            T.IsTrue(TraceVolume(receiver, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
             // Keep the real blocker beyond bit 31 to exercise sparse mask traversal.
             float [16] distant = box
             distant[12] = -20.0
@@ -275,7 +275,7 @@ T{
         float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
         float [16] identity = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0}
         float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
         T.IsTrue(AddShadowCaster(handle, &identity[0]))
         // Toward the sun (0, 0.707, -0.707); white sun; dim gray sky and ground.
         float [16] lighting = {0.0, 0.70710678, -0.70710678, 0.0, 1.0, 1.0, 1.0, 0.0, 0.2, 0.2, 0.2, 0.0, 0.2, 0.2, 0.2, 0.0}
@@ -287,7 +287,7 @@ T{
         // Walk the field focus past this fixed receiver and sample the same shadow.
         for step : 0; step < 3; step++ {
             T.IsTrue(BeginFrame(128,128,null))
-            T.IsTrue(TraceVolume(handle,&matrix[0],0.0,0.0,1.0,1.0,&axes[0]))
+            T.IsTrue(TraceVolume(handle,&matrix[0],0.0,0.0,1.0,1.0,&axes[0], 0))
             T.IsTrue(AddShadowCaster(handle,&identity[0]))
             T.IsTrue(BeginProbeField(false) > 0)
             int [2052] emptyWindow
@@ -330,7 +330,7 @@ T{
         uint reference = 0
         for trial : 0; trial < 6; trial++ {
             T.IsTrue(BeginFrame(128, 128, null))
-            T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+            T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
             if trial == 3 { bounds[0] = 17.0 }
             if trial == 4 { bounds[0] = 0.0 }
             if trial == 5 { sun[0] = 0.70710678 }
@@ -382,7 +382,7 @@ T{
         uint steady = 0
         for trial : 0; trial < 7; trial++ {
             T.IsTrue(BeginFrame(128,128,null))
-            T.IsTrue(TraceVolume(white,&matrix[0],0.0,0.0,1.0,1.0,&axes[0]))
+            T.IsTrue(TraceVolume(white,&matrix[0],0.0,0.0,1.0,1.0,&axes[0], 0))
             T.IsTrue(AddBoundedShadowCaster(red,&identity[0],&bounds[0]))
             if trial == 2 { T.IsTrue(SubmitBoundedCaster(body,&actorBox[0],&actorBounds[0],true)) }
             if trial > 0 {
@@ -430,7 +430,7 @@ T{
         // The unlit white wall has zero green and each debug level has a distinct green.
         for trial : 0; trial < 3; trial++ {
             T.IsTrue(BeginFrame(128,128,null))
-            T.IsTrue(TraceVolume(white,&matrix[0],0.0,0.0,1.0,1.0,&axes[0]))
+            T.IsTrue(TraceVolume(white,&matrix[0],0.0,0.0,1.0,1.0,&axes[0], 0))
             T.IsTrue(BeginProbeField(false) > 0)
             int [2052] markers
             markers[2051] = 0x40000000 // DebugProbePositions, focus at the origin
@@ -471,7 +471,7 @@ T{
         float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
         float [16] identity = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0}
         float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
         T.IsTrue(AddShadowCaster(handle, &identity[0]))
         float [16] lighting = {0.0, 0.0, -1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.5, 0.5, 0.5, 0.0, 0.5, 0.5, 0.5, 0.0}
         T.IsTrue(LightVoxels(&matrix[0], &lighting[0]))
@@ -484,6 +484,42 @@ T{
         float open = Green(read[1])
         T.IsTrue(open > corner + 20.0)
         T.IsTrue(corner > 0.0)
+    }
+
+    SeeThroughVolumesLeavePixelsOut()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Voxel see-through", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        QuaxelTestBrick brick = EmptyBrick()
+        for x : 0...7 |
+            y : 0...7
+        {
+            SetTestCell(brick, x, y, 3, 0xffffff)
+        }
+        int handle = UploadTestBrick(brick)
+        T.IsTrue(handle >= 0)
+        float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
+        float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
+        // A window on the middle, open only at its first strength, that shows
+        // what lies at depth 0.9.
+        float [8] window = {0.0, 0.0, 2.0, 255.0, 0.9, 0.0, 0.0, 0.9}
+        // The depths of the middle pixel and one near a corner.
+        long [4] at = {16384 + 64 + 64 * 128, 16384 + 4 + 4 * 128, 0, 0}
+        int [5] fades = {0, 255, 256, 512, 1}
+        bool [5] middle = {true, false, false, true, true}
+        bool [5] corner = {true, false, true, true, true}
+        for i : 0; i < 5; i++ {
+            SetSeeThroughWindows(&window[0], 1)
+            T.IsTrue(BeginFrame(128, 128, null))
+            T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], fades[i]))
+            uint [4] depth
+            T.IsTrue(ReadFrameWords(at, 2, depth))
+            T.AreEqual(depth[0] != (uint)0x3f800000, middle[i])
+            T.AreEqual(depth[1] != (uint)0x3f800000, corner[i])
+        }
+        SetSeeThroughWindows(&window[0], 0)
+        Stop()
+        QuaxelPlatformBackend.CloseWindow()
     }
 
     RayCrossesEmptyBrickAndWritesFirstHitDepth()
@@ -507,15 +543,15 @@ T{
         T.IsTrue(BeginFrame(128, 128, null))
         float [16] matrix = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0}
         float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
         // A second instance covers the left side. Its ray enters through +Z
         // and hits the last voxel at depth 0.25. Then redraw the farther one.
         matrix[10] = -1.0
         matrix[14] = 0.75
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 0.375, 1.0, &axes[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 0.375, 1.0, &axes[0], 0))
         matrix[10] = 1.0
         matrix[14] = 0.0
-        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0]))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
         VkStorage readback
         T.IsTrue(CreateStorage(12, 2, 6, readback))
         MemoryBarrier(0x1800, 0x1040, 0x1000, 0x800)

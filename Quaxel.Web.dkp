@@ -1,9 +1,24 @@
 version = 1
 
+# MCP lets Claude play a running game (Docs/Mcp.md). Only the Windows client has
+# it; a source file tests it with #if, so every project of these sources names it.
+[defines]
+MCP = false
+
 [project]
 name = "QuaxelWeb"
 kind = "library"
 build_dir = ".duck/build/web"
+
+# The game runs in one Duck call that waits for each frame, which takes JSPI.
+# browser.js fills the page's file system through FS.
+[web]
+jspi = true
+memory = "128MB"
+memory_growth = true
+max_memory = "8GB"
+stack = "16MB"
+runtime_methods = ["FS"]
 
 [modules.quaxel_platform]
 sources = ["Source/Platform/Api/**/*.dk"]

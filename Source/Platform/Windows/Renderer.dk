@@ -33,10 +33,11 @@ QuaxelPlatformBackend
     int MapVolume(int previous, int words, void*& mapped) { return QuaxelVulkan.MapVolume(previous, words, mapped) }
     UnmapVolume(int handle) { QuaxelVulkan.UnmapVolume(handle) }
     SetVolumeBounds(int handle, int low, int high) { QuaxelVulkan.SetVolumeBounds(handle, low, high) }
+    SetSeeThroughWindows(void* data, int count) { QuaxelVulkan.SetSeeThroughWindows(data, count) }
     bool BeginVoxelFrame() { return BeginFrame(null) }
-    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes)
+    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes, int fade)
     {
-        return QuaxelVulkan.TraceVolume(handle, boxFromClip, left, top, right, bottom, axes)
+        return QuaxelVulkan.TraceVolume(handle, boxFromClip, left, top, right, bottom, axes, fade)
     }
     int BeginProbeField(bool uniformUpdates) { return QuaxelVulkan.BeginProbeField(uniformUpdates) }
     WriteProbeRoot(int slot, int count, void* cells, void* positions) { QuaxelVulkan.WriteProbeRoot(slot,count,cells,positions) }

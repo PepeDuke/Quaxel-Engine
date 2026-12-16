@@ -145,6 +145,13 @@ QuaxelShotScript
         Starts.Clear()
         Ends.Clear()
         Numbers.Clear()
+        return Append(text)
+    }
+
+    // Adds text's commands after the ones already here, numbered by their line
+    // in text. False, after printing why, on an unclosed quote.
+    bool Append(string text)
+    {
         long length = Length(text)
         long i = 0
         int line = 1

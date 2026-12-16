@@ -1,0 +1,238 @@
+// The game as the bridge sees it: a process, its log and its pipe.
+McpGame
+{
+    // Where it runs, its program, and the command that builds it, from the
+    // bridge's command line.
+    string Folder = "."
+    string Program = ""
+    string BuildCommand = ""
+    McpRecording Recording
+    // The folder of this run's film, seen from the game's folder, or "".
+    string Film = ""
+    // Game time at the last reply that told it.
+    double Seconds
+    // It plays on a server, so its runs do not repeat.
+    bool Online
+    -McpProcess Process
+    -void* Pipe
+    -int Requests
+    -int Launches
+    -uint8 [] Waiting
+
+    string LogPath() { return Folder + "/.duck/agent/game.log" }
+
+    bool Running()
+    {
+        if !Process.Started() || Process.Ended(0) {
+            ClosePipe()
+            return false
+        }
+        return Pipe != null
+    }
+
+    // Why it is not running: how it ended and what it last said.
+    string Gone()
+    {
+        if !Process.Started() { return "The game is not running. Start it with the game tool: action launch, or replay." }
+        return "The game has ended with exit code " + QuaxelUi.FormatInt(Process.ExitCode()) + ". The end of its log:\n" + McpText.Tail(LogPath(), 30)
+    }
+
+    -ClosePipe()
+    {
+        if Pipe != null { McpNative.CloseHandle(Pipe) }
+        Pipe = null
+        Waiting.Clear()
+    }
+
+    // Starts it on a script, whose setup lines shape the world and whose other
+    // lines wait for a replay request. It is filmed every so many seconds, or
+    // not when that is 0. False with why.
+    bool Start(string script, string extra, bool hidden, double every, string& why)
+    {
+        Stop()
+        Recording.Clear()
+        Film = ""
+        Seconds = 0.0
+        Online = McpText.Contains(extra, "--online") || McpText.Contains(extra, "--connect")
+        string text = script
+        // Mouse positions depend on the size, and rolls on the seed, so both are pinned.
+        if !Online && !McpText.HasCommand(text, "seed") { text = "seed 7\n" + text }
+        if !McpText.HasCommand(text, "resolution") { text = "resolution 1280x720\n" + text }
+        Recording.Setup = text
+        if !McpText.Write(Folder + "/.duck/agent/session.qshot", text) {
+            why = "cannot write to " + Folder + "/.duck/agent"
+            return false
+        }
+        if !QuaxelFiles.Exists(Folder + "/" + Program) {
+            why = "there is no " + Folder + "/" + Program + "; build the game first (game tool, action build)"
+            return false
+        }
+        Launches++
+        string pipeName = "quaxel-agent-" + QuaxelJsonWriter.FormatLong((long)McpNative.OwnId()) + "-" + QuaxelUi.FormatInt(Launches)
+        string command = "\"" + Folder + "/" + Program + "\" --shot-file .duck/agent/session.qshot --live --trace .duck/agent/live.trace --agent " + pipeName
+        if hidden { command = command + " --hidden" }
+        if Length(extra) > 0 { command = command + " " + extra }
+        if !Process.Start(command, Folder, LogPath()) {
+            why = "Windows could not start " + command
+            return false
+        }
+        // The pipe is there once it has read its command line.
+        uint64 from = McpNative.Ticks()
+        while McpNative.Ticks() - from < (uint64)60000 {
+            if Process.Ended(0) {
+                why = Gone()
+                return false
+            }
+            void* pipe = McpNative.OpenFile("\\\\.\\pipe\\" + pipeName, 0xC0000000, 0, null, 3, 0, null)
+            if (long)pipe != (long)-1 {
+                Pipe = pipe
+                return every <= 0.0 || StartFilm(every, why)
+            }
+            Sleep(0.02)
+        }
+        Process.Kill()
+        why = "the game did not open its pipe within a minute. Was it built with the MCP flag (debug or playtest, Windows)?\n" + McpText.Tail(LogPath(), 20)
+        return false
+    }
+
+    // Films from now on, in the next of five folders, so that the films of the
+    // last five runs are there to look at. 0 stops.
+    bool StartFilm(double every, string& why)
+    {
+        if every > 0.0 {
+            string films = ".duck/agent/film"
+            string last = ""
+            QuaxelFiles.ReadText(Folder + "/" + films + "/last.txt", last)
+            int number = Length(last) == 1 ? ((int)CodeUnitAt(last, 0) - 48) % 5 + 1 | 1
+            Film = films + "/" + QuaxelUi.FormatInt(number)
+            QuaxelFiles.MakeFolders(Folder + "/" + Film)
+            old : QuaxelFiles.List(Folder + "/" + Film, ".jpg")
+            for picture : old { QuaxelFiles.Remove(picture) }
+            QuaxelFiles.Remove(Folder + "/" + Film + "/film.jsonl")
+            McpText.Write(Folder + "/" + films + "/last.txt", QuaxelUi.FormatInt(number))
+        }
+        QuaxelJsonWriter request
+        Begin(request, "film")
+        request.String("folder", Film)
+        request.Number("every", every, 3)
+        QuaxelJson reply
+        string raw = ""
+        return Ask(request, 60, reply, raw, why)
+    }
+
+    // This run's film, or the last one's when none runs; "" without any.
+    string FilmFolder()
+    {
+        if Length(Film) > 0 { return Folder + "/" + Film }
+        string last = ""
+        if !QuaxelFiles.ReadText(Folder + "/.duck/agent/film/last.txt", last) { return "" }
+        return Folder + "/.duck/agent/film/" + last
+    }
+
+    // Asks it to quit, and ends it if it does not.
+    Stop()
+    {
+        if Running() {
+            QuaxelJsonWriter quit
+            Begin(quit, "quit")
+            QuaxelJson reply
+            string raw = ""
+            string why = ""
+            Ask(quit, 5, reply, raw, why)
+            if !Process.Ended(5000) { Process.Kill() }
+        } else if Process.Started() && !Process.Ended(0) { Process.Kill() }
+        ClosePipe()
+        Process.Forget()
+    }
+
+    Begin(QuaxelJsonWriter& out, string op)
+    {
+        Requests++
+        out.Pretty = false
+        out.BeginObject("")
+        out.Int("id", Requests)
+        out.String("op", op)
+    }
+
+    // Sends a request from Begin and waits for its reply, as JSON and as it
+    // came. Past the limit the game is told to stop its lines, and then given
+    // a few seconds more to say how far it got. False with why.
+    bool Ask(QuaxelJsonWriter& request, int seconds, QuaxelJson& reply, string& raw, string& why)
+    {
+        request.EndObject()
+        if !Running() {
+            why = Gone()
+            return false
+        }
+        uint8 [] sent
+        for b : request.Bytes { sent += b }
+        if !McpNative.WriteLine(Pipe, sent) {
+            Process.Ended(2000)
+            why = Gone()
+            return false
+        }
+        int wanted = Requests
+        uint64 from = McpNative.Ticks()
+        uint64 limit = (uint64)seconds * (uint64)1000
+        bool canceled = false
+        while true {
+            uint8 [] line
+            if TakeLine(line) {
+                if !reply.Parse(line) || reply.Int(0, "id", -1) != wanted { continue }
+                raw = QuaxelBytes.ToText(line)
+                Seconds = reply.NumberOf(reply.Find(0, "state"), "seconds", Seconds)
+                if reply.Bool(0, "ok", false) { return true }
+                why = (string)reply.Text(0, "error")
+                return false
+            }
+            if !Fill() {
+                Process.Ended(5000)
+                ClosePipe()
+                why = Gone()
+                return false
+            }
+            if McpNative.Ticks() - from > limit {
+                if canceled {
+                    why = "the game does not answer; it may hang. Stop it with the game tool. The end of its log:\n" + McpText.Tail(LogPath(), 15)
+                    return false
+                }
+                canceled = true
+                limit += (uint64)15000
+                uint8 [] cancel
+                QuaxelBytes.AppendText(cancel, "{\"id\":0,\"op\":\"cancel\"}")
+                McpNative.WriteLine(Pipe, cancel)
+            }
+        }
+        return false
+    }
+
+    -bool TakeLine(uint8 []& line)
+    {
+        for i : 0; i < Waiting.Len; i++ {
+            if Waiting[i] != (uint8)10 { continue }
+            for k : 0; k < i; k++ { line += Waiting[k] }
+            uint8 [] rest
+            for k : i + 1; k < Waiting.Len; k++ { rest += Waiting[k] }
+            Waiting.Clear()
+            for b : rest { Waiting += b }
+            return true
+        }
+        return false
+    }
+
+    // Reads what has come, waiting a moment when nothing has. False when the game has gone.
+    -bool Fill()
+    {
+        uint waiting = 0
+        if McpNative.PeekPipe(Pipe, null, 0, null, waiting, null) == 0 { return false }
+        if waiting == (uint)0 {
+            Sleep(0.001)
+            return true
+        }
+        uint8 [4096] chunk
+        uint got = 0
+        if McpNative.ReadHandle(Pipe, &chunk[0], 4096, got, null) == 0 { return false }
+        for i : 0; i < (int)got; i++ { Waiting += chunk[i] }
+        return true
+    }
+}

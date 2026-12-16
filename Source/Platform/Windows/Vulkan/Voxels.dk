@@ -21,12 +21,14 @@ VkVoxelParams
     int StartY
     // First word of the volume in its buffer: 0, or an effect slot in a page.
     int Base
-    // World normals of the box's +X, +Y and +Z faces.
-    float [9] Axes
+    // World normals of the box's +X, +Y and +Z faces, as signed bytes.
+    int [3] Axes
     // Occupied bricks, packed x | y << 10 | z << 20: first, and one past the
     // last. High 0 traces the whole grid.
     int Low
     int High
+    // How see-through it is; see QuaxelRenderer.TraceVolume.
+    int Fade
 }
 
 // Push constants of Shaders/VoxelLight.comp.
@@ -457,10 +459,37 @@ QuaxelVulkan
         Vk.CmdPipelineBarrier(Command, srcStage, dstStage, 0, 1, &barrier, 0, null, 0, null)
     }
 
+    // The next frame's see-through windows, kept after the frame's pixels.
+    -float [64] SeeWindows
+    -int SeeWindowCount
+
+    #int MaxSeeWindows = 8
+    #int SeeWindowBytes = 32
+
+    // Bytes of the output: per pixel color, depth and a packed world normal,
+    // then the see-through windows.
+    -long OutputBytes(int width, int height) { return (long)width * height * 12 + MaxSeeWindows * SeeWindowBytes }
+
+    SetSeeThroughWindows(void* data, int count)
+    {
+        SeeWindowCount = Math.Clamp(count, 0, MaxSeeWindows)
+        if SeeWindowCount > 0 { memcpy(&SeeWindows[0], data, SeeWindowCount * SeeWindowBytes) }
+    }
+
+    // A unit vector as three signed bytes, as GLSL's packSnorm4x8.
+    -int PackNormal(float x, float y, float z)
+    {
+        int a = (int)Math.Floor(Math.Clamp(x, -1.0, 1.0) * 127.0 + 0.5)
+        int b = (int)Math.Floor(Math.Clamp(y, -1.0, 1.0) * 127.0 + 0.5)
+        int c = (int)Math.Floor(Math.Clamp(z, -1.0, 1.0) * 127.0 + 0.5)
+        return (a & 255) | ((b & 255) << 8) | ((c & 255) << 16)
+    }
+
     -ClearVoxelFrame()
     {
         GiEnabled = false
         long bytes = (long)Extent.width * Extent.height * 4
+        if SeeWindowCount > 0 { Vk.CmdUpdateBuffer(Command, Output.Buffer, bytes * 3, (long)SeeWindowCount * SeeWindowBytes, &SeeWindows[0]) }
         Vk.CmdFillBuffer(Command, Output.Buffer, 0, bytes, (int)0xff182030)
         Vk.CmdFillBuffer(Command, Output.Buffer, bytes, bytes, 0x3f800000) // far depth = 1
         MemoryBarrier(0x1000, 0x1000, 0x800, 0x60) // transfer write -> compute read/write
@@ -478,16 +507,16 @@ QuaxelVulkan
     }
 
     // Axes points at 9 floats: the world normals of the box's +X, +Y and +Z faces.
-    bool TraceVolume(int handle, void* matrix, float left, float top, float right, float bottom, void* axes)
+    bool TraceVolume(int handle, void* matrix, float left, float top, float right, float bottom, void* axes, int fade)
     {
         if !FrameOpen { return Device != 0 }
         if !ComputeFrame || handle < 0 || handle >= Volumes.Count { return false }
         VkStorage storage = Volumes.Items[handle]
-        return Trace(storage.Descriptor, 0, VolumeLow[handle], VolumeHigh[handle], matrix, left, top, right, bottom, axes)
+        return Trace(storage.Descriptor, 0, VolumeLow[handle], VolumeHigh[handle], matrix, left, top, right, bottom, axes, fade)
     }
 
     // Traces one volume that starts at word `base` of the buffer behind descriptor.
-    -bool Trace(long descriptor, int base, int low, int high, void* matrix, float left, float top, float right, float bottom, void* axes)
+    -bool Trace(long descriptor, int base, int low, int high, void* matrix, float left, float top, float right, float bottom, void* axes, int fade)
     {
         FlushEffects()
         MarkTraceStart()
@@ -502,7 +531,11 @@ QuaxelVulkan
         params.Base = base
         params.Low = low
         params.High = high
-        memcpy(&params.Axes[0], axes, 36)
+        float [9] normals
+        memcpy(&normals[0], axes, 36)
+        for a : 0; a < 3; a++ { params.Axes[a] = PackNormal(normals[3 * a], normals[3 * a + 1], normals[3 * a + 2]) }
+        // A frame without windows has none to count.
+        params.Fade = (fade & 255) | ((fade >> 8) != 0 && SeeWindowCount > 0 ? ((SeeWindowCount << 8) | ((fade & 512) << 7)) | 0)
         if UiBound || EffectBound || LightBound {
             UiBound = false
             EffectBound = false
@@ -525,7 +558,7 @@ QuaxelVulkan
         for k : 0; k < 4; k++ { TraceBatch[4 * TraceBatchCount + k] = rect[k] }
         TraceBatchCount++
         Vk.CmdBindDescriptorSets(Command, 1, ComputeLayout, 1, 1, &descriptor, 0, null)
-        Vk.CmdPushConstants(Command, ComputeLayout, 32, 0, 128, &params)
+        Vk.CmdPushConstants(Command, ComputeLayout, 32, 0, 108, &params)
         Vk.CmdDispatch(Command, groupsX, groupsY, 1)
         return true
     }

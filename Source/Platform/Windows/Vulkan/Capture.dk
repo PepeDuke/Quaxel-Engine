@@ -51,8 +51,7 @@ QuaxelVulkan
         Extent.width = CaptureWidth
         Extent.height = CaptureHeight
         Format = 50 // VK_FORMAT_B8G8R8A8_SRGB
-        long outputBytes = (long)CaptureWidth * CaptureHeight * 12
-        if !CreateStorage(outputBytes, 3, 1, Output) { return false }
+        if !CreateStorage(OutputBytes(CaptureWidth, CaptureHeight), 3, 1, Output) { return false }
         long stagingBytes = (long)CaptureWidth * CaptureHeight * 4
         if !CreateStorage(stagingBytes, 2, 6, CaptureStaging) {
             ReleaseTargets()

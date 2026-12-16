@@ -178,6 +178,10 @@ QuaxelTerrain
     // At most this many chunks finish a stage (generated, loaded, shown) in
     // one Stream, besides those ForceRadius makes; hiding and letting go are free.
     int ChunkStepsPerStream = 2
+    // Ground that will soon be stood on, away from the focus (Expect).
+    -bool Expecting
+    -int ExpectedX
+    -int ExpectedZ
     // What building chunks has cost so far (see QuaxelTerrainStats).
     QuaxelTerrainStats Stats
     // While StreamFor runs: the clock time, in seconds, at which generating
@@ -784,6 +788,7 @@ QuaxelTerrain
             else if Chunks[i].Render >= 0 { ReleaseRender(world, (int)i) }
         }
         LoadSlot = -1
+        Expecting = false
         Carves.Clear()
         BuildPhase = 0
         Placements.Clear()
@@ -805,6 +810,7 @@ QuaxelTerrain
             int volume = world.CreateVolume(ChunkColumns, ChunkCells, ChunkColumns)
             if volume < 0 || !world.AttachVoxels(node, volume) { return false }
             world.AttachTransform(node, QuaxelTransform.Make(vec3(0.0, 0.0, 0.0), vec3(Cell, Cell, Cell)))
+            world.SetCover(node, QuaxelCover.Window)
             world.SetHidden(node, true)
             RenderNodes += node
             RenderVolumes += volume
@@ -873,6 +879,26 @@ QuaxelTerrain
     }
 
     -bool IsDrawn(QuaxelTerrainChunkState state) { return state == QuaxelTerrainChunkState.Loaded || state == QuaxelTerrainChunkState.Shown }
+
+    // The focus is about to jump to at: from now on Stream also builds the
+    // ground within ForceRadius of it, hidden, once all that is shown here is
+    // there. The jump then finds it ready instead of waiting for it. It takes
+    // the room of ground out of sight here, which comes back after
+    // ExpectNothing. Safe to call every step.
+    Expect(vec3 at)
+    {
+        Expecting = true
+        ExpectedX = ChunkOf(at.X)
+        ExpectedZ = ChunkOf(at.Z)
+    }
+
+    ExpectNothing() { Expecting = false }
+
+    -bool IsExpected(int x, int z) { return Expecting && Math.Abs(x - ExpectedX) <= ForceRadius && Math.Abs(z - ExpectedZ) <= ForceRadius }
+
+    // How far from the focus ground is generated. What is expected takes the
+    // room of the outermost.
+    -int GenerateReach() { return Expecting ? LoadRadius | GenerateRadius }
 
     // Streams the ground around focus. First it lets go of what is out of
     // range and hides what is beyond the show window, and makes sure the
@@ -1067,9 +1093,16 @@ QuaxelTerrain
     {
         if BuildPhase != 0 { return Need(BuildChunkX, BuildChunkZ) }
         int best = 2000000000
-        for z : WindowLow(CenterZ, ViewForward.Z, GenerateRadius); z <= WindowHigh(CenterZ, ViewForward.Z, GenerateRadius); z++ {
-            for x : WindowLow(CenterX, ViewForward.X, GenerateRadius); x <= WindowHigh(CenterX, ViewForward.X, GenerateRadius); x++ {
+        for z : WindowLow(CenterZ, ViewForward.Z, GenerateReach()); z <= WindowHigh(CenterZ, ViewForward.Z, GenerateReach()); z++ {
+            for x : WindowLow(CenterX, ViewForward.X, GenerateReach()); x <= WindowHigh(CenterX, ViewForward.X, GenerateReach()); x++ {
                 if FindChunk(x, z) < 0 { best = Math.Min(best, Need(x, z)) }
+            }
+        }
+        if Expecting {
+            for z : ExpectedZ - ForceRadius; z <= ExpectedZ + ForceRadius; z++ {
+                for x : ExpectedX - ForceRadius; x <= ExpectedX + ForceRadius; x++ {
+                    if FindChunk(x, z) < 0 { best = Math.Min(best, Need(x, z)) }
+                }
             }
         }
         return best
@@ -1086,9 +1119,12 @@ QuaxelTerrain
 
     -int Need(int x, int z)
     {
-        int dx = x - CenterX
-        int dz = z - CenterZ
-        return dx * dx + dz * dz + (InWindow(x, z, ShowRadius) ? 0 | 1000000)
+        bool shown = InWindow(x, z, ShowRadius)
+        // Expected ground goes after what is shown and before what is not.
+        bool expected = !shown && IsExpected(x, z)
+        int dx = x - (expected ? ExpectedX | CenterX)
+        int dz = z - (expected ? ExpectedZ | CenterZ)
+        return dx * dx + dz * dz + (shown ? 0 | (expected ? 500000 | 1000000))
     }
 
     // The nearest chunk slot in a stage within a window, or -1.
@@ -1098,7 +1134,9 @@ QuaxelTerrain
         int bestScore = 2000000000
         for i : 0; i < Chunks.Len; i++ {
             if !Chunks[i].Valid || Chunks[i].State != state || (int)i == LoadSlot { continue }
-            if !InWindow(Chunks[i].X, Chunks[i].Z, radius) { continue }
+            // Expected ground is loaded in but not shown.
+            bool expected = state == QuaxelTerrainChunkState.Generated && IsExpected(Chunks[i].X, Chunks[i].Z)
+            if !expected && !InWindow(Chunks[i].X, Chunks[i].Z, radius) { continue }
             int score = Need(Chunks[i].X, Chunks[i].Z)
             if score < bestScore {
                 bestScore = score
@@ -1167,11 +1205,12 @@ QuaxelTerrain
             if !Chunks[i].Valid { continue }
             int x = Chunks[i].X
             int z = Chunks[i].Z
-            if !InWindow(x, z, GenerateRadius + 1) {
+            bool expected = IsExpected(x, z)
+            if !expected && !InWindow(x, z, GenerateRadius + 1) {
                 EvictData(world, (int)i)
                 continue
             }
-            if (Chunks[i].Render >= 0 || IsDrawn(Chunks[i].State)) && !InWindow(x, z, LoadRadius + 1) {
+            if !expected && (Chunks[i].Render >= 0 || IsDrawn(Chunks[i].State)) && !InWindow(x, z, LoadRadius + 1) {
                 ReleaseRender(world, (int)i)
                 continue
             }
@@ -1210,11 +1249,23 @@ QuaxelTerrain
         if render < 0 {
             for r : 0; r < RenderChunk.Len; r++ {
                 int other = RenderChunk[r]
-                if other == LoadSlot || InWindow(Chunks[other].X, Chunks[other].Z, LoadRadius) { continue }
+                if other == LoadSlot || InWindow(Chunks[other].X, Chunks[other].Z, LoadRadius) || IsExpected(Chunks[other].X, Chunks[other].Z) { continue }
                 ReleaseRender(world, other)
                 render = (int)r
                 break
             }
+        }
+        if render < 0 && IsExpected(Chunks[slot].X, Chunks[slot].Z) {
+            // Expected ground takes the one least needed here, out of sight.
+            int least = 1000000
+            for r : 0; r < RenderChunk.Len; r++ {
+                int other = RenderChunk[r]
+                int need = Need(Chunks[other].X, Chunks[other].Z)
+                if other == LoadSlot || need <= least { continue }
+                least = need
+                render = (int)r
+            }
+            if render >= 0 { ReleaseRender(world, RenderChunk[render]) }
         }
         if render < 0 { return true }
         RenderChunk[render] = slot
@@ -1489,14 +1540,27 @@ QuaxelTerrain
         int bestX = 0
         int bestZ = 0
         int best = 2000000000
-        for z : WindowLow(CenterZ, ViewForward.Z, GenerateRadius); z <= WindowHigh(CenterZ, ViewForward.Z, GenerateRadius); z++ {
-            for x : WindowLow(CenterX, ViewForward.X, GenerateRadius); x <= WindowHigh(CenterX, ViewForward.X, GenerateRadius); x++ {
+        for z : WindowLow(CenterZ, ViewForward.Z, GenerateReach()); z <= WindowHigh(CenterZ, ViewForward.Z, GenerateReach()); z++ {
+            for x : WindowLow(CenterX, ViewForward.X, GenerateReach()); x <= WindowHigh(CenterX, ViewForward.X, GenerateReach()); x++ {
                 if FindChunk(x, z) >= 0 { continue }
                 int score = Need(x, z)
                 if score < best {
                     best = score
                     bestX = x
                     bestZ = z
+                }
+            }
+        }
+        if Expecting {
+            for z : ExpectedZ - ForceRadius; z <= ExpectedZ + ForceRadius; z++ {
+                for x : ExpectedX - ForceRadius; x <= ExpectedX + ForceRadius; x++ {
+                    if FindChunk(x, z) >= 0 { continue }
+                    int score = Need(x, z)
+                    if score < best {
+                        best = score
+                        bestX = x
+                        bestZ = z
+                    }
                 }
             }
         }
@@ -1875,7 +1939,7 @@ QuaxelTerrain
         int farthest = -1
         for i : 0; i < Chunks.Len; i++ {
             if !Chunks[i].Valid { return (int)i }
-            if InWindow(Chunks[i].X, Chunks[i].Z, GenerateRadius) { continue }
+            if InWindow(Chunks[i].X, Chunks[i].Z, GenerateReach()) || IsExpected(Chunks[i].X, Chunks[i].Z) { continue }
             int score = Need(Chunks[i].X, Chunks[i].Z)
             if score > farthest {
                 farthest = score
@@ -1890,7 +1954,7 @@ QuaxelTerrain
     // longer wanted: the player turned back while it was being generated.
     -bool ClaimSlot(QuaxelWorld& world)
     {
-        if !InWindow(BuildChunkX, BuildChunkZ, GenerateRadius) { return false }
+        if !InWindow(BuildChunkX, BuildChunkZ, GenerateReach()) && !IsExpected(BuildChunkX, BuildChunkZ) { return false }
         BuildSlot = FreeSlot(world)
         if BuildSlot < 0 { return false }
         GiveColumns(BuildSlot)
@@ -2322,6 +2386,8 @@ QuaxelTerrain
                 (float)row * Cell), vec3(Placements[i].VoxelSize, Placements[i].VoxelSize, Placements[i].VoxelSize)))
             bool replaced = Placements[i].ShownVolume >= 0
             if !world.AttachVoxels(node, replaced ? Placements[i].ShownVolume | Placements[i].Volume) { return false }
+            // As its own model says, also once it is broken into another.
+            world.SetCover(node, world.GetVolumeCover(Placements[i].Volume))
             if Placements[i].Destroyed { world.SetHidden(node, true) }
             // A replaced prop, such as a stump, holds still.
             if !replaced && !Placements[i].Destroyed { Animate(world, node, Placements[i].Volume, Placements[i].Column, Placements[i].Row) }

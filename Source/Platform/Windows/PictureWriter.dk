@@ -1,0 +1,183 @@
+// Writes an agent's pictures and notes to files on a thread of its own, so the
+// game never waits for a disk or an encoder. Pictures are shrunk and packed by
+// Windows (GDI+): a whole one to a PNG, a shrunk one to a JPEG. Only with MCP
+// (Docs/Mcp.md).
+#if MCP
+{
+    QuaxelGdi
+    #{
+        extern "C" int Startup(uint64* token, void* input, void* output) = "GdiplusStartup"
+        extern "C" int MakeBitmap(int width, int height, int stride, int format, void* pixels, void** bitmap) = "GdipCreateBitmapFromScan0"
+        extern "C" int Save(void* image, string path, void* encoder, void* parameters) = "GdipSaveImageToFile"
+        extern "C" int DropImage(void* image) = "GdipDisposeImage"
+        extern "C" int MakeGraphics(void* image, void** graphics) = "GdipGetImageGraphicsContext"
+        extern "C" int SetInterpolation(void* graphics, int mode) = "GdipSetInterpolationMode"
+        extern "C" int SetPixelOffset(void* graphics, int mode) = "GdipSetPixelOffsetMode"
+        extern "C" int Draw(void* graphics, void* image, int x, int y, int width, int height) = "GdipDrawImageRectI"
+        extern "C" int DropGraphics(void* graphics) = "GdipDeleteGraphics"
+        extern "C" void* Reserve(uint flags, uint64 bytes) = "GlobalAlloc"
+        extern "C" void* Release(void* memory) = "GlobalFree"
+        extern "C" CopyMemory(void* target, void* source, uint64 bytes) = "RtlMoveMemory"
+    }
+
+    QuaxelPictureWork : byte
+    #@{
+        Picture, Note, Remove
+    }
+
+    // One thing to write. Its path, and a note's text, come over channels of
+    // their own, in the same order.
+    QuaxelPictureJob
+    {
+        QuaxelPictureWork Work
+        int Slot
+        // The address of the pixels, 4 bytes each, left alone until it is done.
+        long Pixels
+        int Width
+        int Height
+        bool Bgra
+        int Shrink
+        // Every pixel as it is; otherwise a JPEG.
+        bool Png
+    }
+
+    QuaxelPictureDone
+    {
+        int Slot
+        bool Ok
+        int Width
+        int Height
+    }
+
+    QuaxelPictureWriter
+    #{
+        -task Worker
+        -bool Started
+        -QuaxelPictureJob channel Jobs
+        -string channel Paths
+        -string channel Texts
+        -QuaxelPictureDone channel Finished
+
+        Write(QuaxelPictureJob& job, string path)
+        {
+            Start()
+            Paths.Send(path)
+            Jobs.Send(job)
+        }
+
+        // Adds a line to a file.
+        Note(string path, string text)
+        {
+            Start()
+            QuaxelPictureJob job
+            job.Work = QuaxelPictureWork.Note
+            Paths.Send(path)
+            Texts.Send(text)
+            Jobs.Send(job)
+        }
+
+        Remove(string path)
+        {
+            Start()
+            QuaxelPictureJob job
+            job.Work = QuaxelPictureWork.Remove
+            Paths.Send(path)
+            Jobs.Send(job)
+        }
+
+        // A picture that has been written, without waiting for one unless told to.
+        bool Take(QuaxelPictureDone& done, bool wait) { return wait ? Finished.Take(done) | Finished.TryTake(done) }
+
+        -Start()
+        {
+            if Started { return }
+            Started = true
+            Worker = P{ QuaxelPictureWriter.Run() }
+        }
+
+        // The thread: one job at a time, oldest first.
+        -Run()
+        {
+            uint64 [3] input = {(uint64)1, (uint64)0, (uint64)0}
+            uint64 token = 0
+            bool ready = QuaxelGdi.Startup(&token, &input[0], null) == 0
+            QuaxelPictureJob job
+            string path = ""
+            string text = ""
+            while Jobs.Take(job) {
+                Paths.Take(path)
+                if job.Work == QuaxelPictureWork.Note {
+                    Texts.Take(text)
+                    file target
+                    if target.Append(path) { target.Write(text + "\n") }
+                } else if job.Work == QuaxelPictureWork.Remove { file.Remove(path) }
+                else {
+                    QuaxelPictureDone done
+                    done.Slot = job.Slot
+                    done.Width = Math.Max(1, job.Width / Math.Max(1, job.Shrink))
+                    done.Height = Math.Max(1, job.Height / Math.Max(1, job.Shrink))
+                    done.Ok = ready && Pack(job, path, done.Width, done.Height)
+                    Finished.Send(done)
+                }
+            }
+        }
+
+        -bool Pack(QuaxelPictureJob job, string path, int width, int height)
+        {
+            void* pixels = (void*)job.Pixels
+            // GDI+ wants blue first.
+            void* swapped = job.Bgra ? null | BlueFirst(pixels, job.Width * job.Height)
+            if swapped != null { pixels = swapped }
+            // 32 bits a pixel, the fourth byte unused.
+            #int format = 0x22009
+            void* whole = null
+            if QuaxelGdi.MakeBitmap(job.Width, job.Height, job.Width * 4, format, pixels, &whole) != 0 { return false }
+            bool ok = true
+            void* shown = whole
+            void* shrunk = null
+            if width != job.Width || height != job.Height {
+                void* graphics = null
+                ok = QuaxelGdi.MakeBitmap(width, height, 0, format, null, &shrunk) == 0 && QuaxelGdi.MakeGraphics(shrunk, &graphics) == 0
+                if ok {
+                    QuaxelGdi.SetInterpolation(graphics, 6) // Averages the pixels it merges.
+                    QuaxelGdi.SetPixelOffset(graphics, 4)
+                    ok = QuaxelGdi.Draw(graphics, whole, 0, 0, width, height) == 0
+                    QuaxelGdi.DropGraphics(graphics)
+                }
+                shown = shrunk
+            }
+            if ok {
+                // The encoders' class ids.
+                uint [4] encoder = {job.Png ? (uint)0x557CF406 | (uint)0x557CF401, 0x11D31A04, 0x0000739A, 0x2EF31EF8}
+                int quality = 85
+                long at = (long)&quality
+                // One parameter: the quality, a 32-bit number.
+                uint [10] quality85 = {1, 0, 0x1D5BE4B5, 0x452DFA4A, 0xB35DDD9C, 0xEBE70551, 1, 4, (uint)(at & 0xFFFFFFFF), (uint)((at >> 32) & 0xFFFFFFFF)}
+                ok = QuaxelGdi.Save(shown, path, &encoder[0], job.Png ? null | &quality85[0]) == 0
+            }
+            if shrunk != null { QuaxelGdi.DropImage(shrunk) }
+            QuaxelGdi.DropImage(whole)
+            if swapped != null { QuaxelGdi.Release(swapped) }
+            return ok
+        }
+
+        // A copy with red and blue changed over, or null.
+        -void* BlueFirst(void* pixels, int count)
+        {
+            void* made = QuaxelGdi.Reserve(0, (uint64)count * (uint64)4)
+            if made == null { return null }
+            uint [1024] part
+            for from : 0; from < count; from += 1024 {
+                int length = Math.Min(1024, count - from)
+                long offset = (long)from * 4
+                QuaxelGdi.CopyMemory(&part[0], (void*)((long)pixels + offset), (uint64)length * (uint64)4)
+                for i : 0; i < length; i++ {
+                    uint c = part[i]
+                    part[i] = ((c & (uint)255) << (uint)16) | (c & (uint)0xFF00) | ((c >> (uint)16) & (uint)255)
+                }
+                QuaxelGdi.CopyMemory((void*)((long)made + offset), &part[0], (uint64)length * (uint64)4)
+            }
+            return made
+        }
+    }
+}

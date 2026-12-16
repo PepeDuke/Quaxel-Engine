@@ -1,0 +1,134 @@
+// A film the game made while it was played (Source/Engine/Agent.dk): a folder
+// of pictures and film.jsonl, which tells for each when it was taken, the
+// .qshot line then running, and the game's state.
+
+McpFilmFrame
+{
+    string Picture
+    double Seconds
+    string Command
+    // Its line of film.jsonl.
+    string Line
+}
+
+McpFilm
+{
+    McpFilmFrame [] Frames
+
+    // Reads the frames taken from from to to, in seconds of game time.
+    bool Load(string folder, double from, double to)
+    {
+        Frames.Clear()
+        uint8 [] bytes
+        if !QuaxelFiles.ReadBytes(folder + "/film.jsonl", bytes) { return false }
+        uint8 [] line
+        for b : bytes {
+            if b != (uint8)10 {
+                line += b
+                continue
+            }
+            QuaxelJson told
+            if told.Parse(line) {
+                McpFilmFrame frame
+                frame.Seconds = told.NumberOf(told.Find(0, "state"), "seconds", -1.0)
+                if frame.Seconds >= from && frame.Seconds <= to {
+                    frame.Picture = folder + "/" + (string)told.Text(0, "picture")
+                    frame.Command = (string)told.Text(0, "command")
+                    frame.Line = QuaxelBytes.ToText(line)
+                    Frames += frame
+                }
+            }
+            line.Clear()
+        }
+        return true
+    }
+
+    // Keeps count of the frames, the first and last and evenly between them.
+    Thin(int count)
+    {
+        int have = (int)Frames.Len
+        if count <= 0 { Frames.Clear() }
+        if count <= 0 || have <= count { return }
+        McpFilmFrame [] kept
+        for i : 0; i < count; i++ {
+            int at = count == 1 ? have - 1 | (i * (have - 1) + (count - 1) / 2) / (count - 1)
+            kept += Frames[at]
+        }
+        Frames.Clear()
+        for frame : kept { Frames += frame }
+    }
+
+    // Puts them in a reply, each after its time, its command and the parts of
+    // the state named in show.
+    Tell(McpReply& reply, string [] & show)
+    {
+        for frame : Frames {
+            string about = QuaxelJsonWriter.FormatFixed(frame.Seconds, 2) + "s"
+            if Length(frame.Command) > 0 { about = about + "  " + frame.Command }
+            for part : show {
+                string told = McpFilm.Member(frame.Line, part)
+                if Length(told) > 0 { about = about + "\n" + part + ": " + told }
+            }
+            reply.Say(about)
+            if !reply.ShowFile(frame.Picture) { reply.Say("(this picture is missing)") }
+        }
+    }
+}
+#{
+    // A member of some JSON as it is written there, or "". The first of that name.
+    string Member(string json, string key)
+    {
+        string mark = "\"" + key + "\":"
+        long at = McpText.Find(json, mark)
+        if at < (long)0 { return "" }
+        string out = ""
+        int depth = 0
+        bool quoted = false
+        bool escaped = false
+        for i : at + Length(mark); i < Length(json); i++ {
+            int c = (int)CodeUnitAt(json, i)
+            if escaped { escaped = false }
+            else if quoted && c == 92 { escaped = true }
+            else if c == 34 { quoted = !quoted }
+            else if !quoted {
+                if depth == 0 && (c == 44 || c == 125 || c == 93) { break }
+                if c == 123 || c == 91 { depth++ }
+                if c == 125 || c == 93 { depth-- }
+            }
+            out = out + (string)char(c)
+        }
+        return out
+    }
+}
+T{
+    MembersAreCutOutWhole()
+    {
+        string json = "{\"a\":{\"b\":[1,2],\"c\":\"x}\\\",y\"},\"d\":5}"
+        T.IsTrue(McpFilm.Member(json, "a") == "{\"b\":[1,2],\"c\":\"x}\\\",y\"}")
+        T.IsTrue(McpFilm.Member(json, "b") == "[1,2]")
+        T.IsTrue(McpFilm.Member(json, "d") == "5")
+        T.IsTrue(McpFilm.Member(json, "e") == "")
+    }
+
+    AFilmIsReadAndThinned()
+    {
+        string folder = ".duck/film-test"
+        string text = ""
+        for i : 0; i < 10; i++ {
+            string n = QuaxelUi.FormatInt(i)
+            text = text + "{\"picture\":\"" + n + ".jpg\",\"command\":\"wait " + n + "s\",\"state\":{\"seconds\":" + n + ".5,\"player\":{\"health\":7}}}\n"
+        }
+        // The game may be in the middle of writing a line.
+        T.IsTrue(McpText.Write(folder + "/film.jsonl", text + "{\"picture\":\"10"))
+        McpFilm film
+        T.IsTrue(film.Load(folder, 2.0, 8.0))
+        T.AreEqual(film.Frames.Len, 6)
+        film.Thin(3)
+        T.AreEqual(film.Frames.Len, 3)
+        T.IsTrue(film.Frames[0].Command == "wait 2s")
+        T.IsTrue(film.Frames[2].Command == "wait 7s")
+        T.IsTrue(McpFilm.Member(film.Frames[0].Line, "player") == "{\"health\":7}")
+        film.Thin(1)
+        T.IsTrue(film.Frames[0].Command == "wait 7s")
+    }
+}

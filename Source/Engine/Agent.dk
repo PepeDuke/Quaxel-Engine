@@ -1,0 +1,378 @@
+// The game's end of the MCP bridge (Tools/Mcp, Docs/Mcp.md): an agent such as
+// Claude plays the running game with .qshot lines, reads its state and takes
+// pictures. Requests and replies are JSON objects, one a line, over a named pipe:
+//
+//   {"id":1,"op":"act","text":"walk to nearest\nclick left","fast":false}
+//   {"id":2,"op":"replay"}              the lines of the --shot-file it was started with
+//   {"id":3,"op":"state"}
+//   {"id":4,"op":"picture","path":"C:/shot.png","shrink":1}
+//   {"id":8,"op":"film","folder":"C:/film","every":0.5}    0 stops
+//   {"id":5,"op":"freeze","on":true}
+//   {"id":6,"op":"cancel"}              stops the running lines; their own reply says so
+//   {"id":7,"op":"quit"}
+//
+// Offline, time stands still between an agent's lines, so it can think as long
+// as it likes and a recording of its lines repeats step for step. A server's
+// time cannot be stopped, so online only the lines run.
+//
+// A film is a picture every so often of game time, as 00012.jpg, each with a
+// line in the folder's film.jsonl: when, the .qshot line running, and the state.
+// Pictures are copied, packed and written without the game waiting for them.
+//
+// Without the MCP flag all of this is empty.
+#if MCP
+{
+    QuaxelAgent
+    #{
+        -bool Listening
+
+        bool On() { return Listening }
+
+        // Reads --agent PIPE from the command line. False when the pipe cannot be opened.
+        bool ListenFrom(string []& args)
+        {
+            for i : 0; i + 1 < args.Len; i++ {
+                if args[i] != "--agent" { continue }
+                Listening = QuaxelAgentPlatform.OpenPipe(args[i + 1])
+                Print(Listening ? "Agent pipe open" | "The agent pipe cannot be opened")
+                return Listening
+            }
+            return true
+        }
+    }
+
+    // One run's conversation over the pipe.
+    QuaxelAgentLink
+    {
+        // Asked to quit.
+        bool Leaving
+        bool Frozen = true
+        -bool Fast
+        -uint8 [] Incoming
+        -uint8 [] Outgoing
+        // How much of Outgoing the pipe has taken.
+        -int Sent
+        // The request whose lines are running, or -1.
+        -int Acting = -1
+        // The longest frame since it was last told, in milliseconds.
+        -double Slowest
+        -long LastFrame
+        // The request waiting for a picture, or -1, and for how many frames.
+        -int Picturing = -1
+        -int PictureFrames
+        -int PictureSlot = -1
+        -string PicturePath
+        -int PictureShrink = 1
+        // Film: steps between pictures, or 0, the next one's step, and its number.
+        -string FilmFolder
+        -int FilmEvery
+        -int FilmNext
+        -int FilmCount
+        // The picture asked for last frame, whose state is told once it was drawn.
+        -int FilmNoting = -1
+        -int FilmNotingTick
+        // Steps of the game run so far, in the clock every reply uses.
+        -int Tick
+
+        // Whether time stands still for the agent now: never online.
+        bool HoldsTime(QuaxelGameInstance& game)
+        {
+            return Frozen && QuaxelAgent.On() && game.NetRole() == QuaxelNetRole.Offline
+        }
+
+        // Steps to run this frame while time is held: one a frame, as a capture
+        // renders, so the UI sees every click. due is what the clock asks for.
+        int Steps(QuaxelShotDirector& shot, int due)
+        {
+            if !shot.Busy() { return 0 }
+            return Fast ? 1 | Math.Min(due, 1)
+        }
+
+        // Once a frame, before its steps.
+        Frame(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotDirector& shot, int tick, int width, int height)
+        {
+            if !QuaxelAgent.On() { return }
+            TimeFrame()
+            Tick = tick
+            Film(game, world, shot, width, height)
+            shot.KeepsInput = HoldsTime(game)
+            if shot.KeepsInput { shot.TakeInput() }
+            if Acting >= 0 && !shot.Busy() {
+                QuaxelJsonWriter out
+                Begin(out, Acting, true)
+                Results(out, shot)
+                // Since the last lines ended: what the player saw stutter.
+                out.Number("slowest_frame_ms", Slowest, 1)
+                Slowest = 0.0
+                State(out, game, world, shot, width, height)
+                Reply(out)
+                Acting = -1
+            }
+            CollectPictures()
+            if Read() {
+                // The bridge has gone: nobody is left to play or to end this run.
+                Print("The agent has gone")
+                Leaving = true
+                return
+            }
+            string line = ""
+            while TakeLine(line) { Handle(line, game, world, shot, width, height) }
+            Write()
+        }
+
+        -TimeFrame()
+        {
+            long now = 0
+            long frequency = 0
+            if !QuaxelPlatform.ReadClock(now) || !QuaxelPlatform.GetClockFrequency(frequency) { return }
+            if LastFrame != 0 { Slowest = Math.Max(Slowest, (double)(now - LastFrame) * 1000.0 / (double)frequency) }
+            LastFrame = now
+        }
+
+        // True when the client has gone.
+        -bool Read()
+        {
+            uint8 [4096] chunk
+            for turn : 0; turn < 64; turn++ {
+                int got = QuaxelAgentPlatform.ReadPipe(&chunk[0], 4096)
+                if got < 0 { return true }
+                if got == 0 { return false }
+                for i : 0; i < got; i++ { Incoming += chunk[i] }
+            }
+            return false
+        }
+
+        -bool TakeLine(string& line)
+        {
+            int end = -1
+            for i : 0; i < Incoming.Len; i++ {
+                if Incoming[i] == (uint8)10 {
+                    end = (int)i
+                    break
+                }
+            }
+            if end < 0 { return false }
+            uint8 [] bytes
+            uint8 [] rest
+            for i : 0; i < end; i++ { bytes += Incoming[i] }
+            for i : end + 1; i < Incoming.Len; i++ { rest += Incoming[i] }
+            Incoming.Clear()
+            for b : rest { Incoming += b }
+            line = QuaxelBytes.ToText(bytes)
+            return true
+        }
+
+        -Write()
+        {
+            while Sent < Outgoing.Len {
+                uint8 [4096] chunk
+                int count = Math.Min(4096, (int)Outgoing.Len - Sent)
+                for i : 0; i < count; i++ { chunk[i] = Outgoing[Sent + i] }
+                int taken = QuaxelAgentPlatform.WritePipe(&chunk[0], count)
+                if taken <= 0 { return }
+                Sent += taken
+            }
+            Outgoing.Clear()
+            Sent = 0
+        }
+
+        -Handle(string line, QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotDirector& shot, int width, int height)
+        {
+            QuaxelJson request
+            if !request.ParseText(line) {
+                Refuse(-1, "not a JSON object")
+                return
+            }
+            int id = request.Int(0, "id", -1)
+            string op = (string)request.Text(0, "op")
+            if op == "act" || op == "replay" {
+                if shot.Busy() {
+                    Refuse(id, "still running earlier lines")
+                    return
+                }
+                Fast = request.Bool(0, "fast", false)
+                if op == "replay" { shot.Replay(game) }
+                else {
+                    QuaxelShotResult [] problems
+                    if !shot.Add(game, (string)request.Text(0, "text"), problems) {
+                        QuaxelJsonWriter out
+                        Begin(out, id, false)
+                        out.String("error", "nothing ran: some lines have mistakes")
+                        out.BeginArray("problems")
+                        for problem : problems {
+                            out.BeginObject("")
+                            out.Int("line", problem.Line)
+                            out.String("error", problem.Error)
+                            out.EndObject()
+                        }
+                        out.EndArray()
+                        Reply(out)
+                        return
+                    }
+                }
+                Acting = id
+                return
+            }
+            if op == "cancel" {
+                shot.Cancel()
+                return
+            }
+            if op == "picture" {
+                Picturing = id
+                PictureFrames = 0
+                PicturePath = (string)request.Text(0, "path")
+                PictureShrink = Math.Clamp(request.Int(0, "shrink", 1), 1, 16)
+                PictureSlot = QuaxelAgentPlatform.RequestPicture(PicturePath, PictureShrink)
+                return
+            }
+            if op == "film" {
+                FilmFolder = (string)request.Text(0, "folder")
+                FilmEvery = (int)(request.NumberOf(0, "every", 0.0) / Quaxel.FixedDeltaSeconds() + 0.5)
+                FilmNext = Tick
+                FilmCount = 0
+                FilmNoting = -1
+                QuaxelJsonWriter out
+                Begin(out, id, true)
+                Reply(out)
+                return
+            }
+            if op == "freeze" { Frozen = request.Bool(0, "on", true) }
+            else if op == "quit" { Leaving = true }
+            else if op != "state" {
+                Refuse(id, "unknown op '" + op + "'")
+                return
+            }
+            QuaxelJsonWriter out
+            Begin(out, id, true)
+            State(out, game, world, shot, width, height)
+            Reply(out)
+        }
+
+        -CollectPictures()
+        {
+            int slot = 0
+            bool ok = false
+            int width = 0
+            int height = 0
+            while QuaxelAgentPlatform.TakePicture(slot, ok, width, height) {
+                if Picturing < 0 || slot != PictureSlot { continue }
+                if !ok { Refuse(Picturing, "cannot write " + PicturePath) }
+                else {
+                    QuaxelJsonWriter out
+                    Begin(out, Picturing, true)
+                    out.Int("width", width)
+                    out.Int("height", height)
+                    Reply(out)
+                }
+                Picturing = -1
+                PictureSlot = -1
+            }
+            if Picturing < 0 { return }
+            // All were busy when it was asked for.
+            if PictureSlot < 0 { PictureSlot = QuaxelAgentPlatform.RequestPicture(PicturePath, PictureShrink) }
+            PictureFrames++
+            if PictureFrames < 1200 { return }
+            Refuse(Picturing, "no frame was drawn to take a picture of")
+            Picturing = -1
+        }
+
+        // Asks for a picture when one is due. Game time is what counts, so none
+        // are taken while it stands still.
+        -Film(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotDirector& shot, int width, int height)
+        {
+            if FilmNoting >= 0 {
+                QuaxelJsonWriter out
+                out.Pretty = false
+                out.BeginObject("")
+                out.String("picture", FilmName(FilmNoting))
+                out.String("command", shot.Current())
+                State(out, game, world, shot, width, height)
+                out.EndObject()
+                QuaxelAgentPlatform.Note(FilmFolder + "/film.jsonl", QuaxelBytes.ToText(out.Bytes))
+                FilmNoting = -1
+            }
+            if FilmEvery <= 0 || Tick < FilmNext || (FilmCount > 0 && Tick == FilmNotingTick) { return }
+            // With every slot busy the next frame tries again.
+            if QuaxelAgentPlatform.RequestPicture(FilmFolder + "/" + FilmName(FilmCount), 2) < 0 { return }
+            FilmNoting = FilmCount
+            FilmNotingTick = Tick
+            FilmNext = Tick + FilmEvery
+            FilmCount++
+            // Keeps the newest; at two a second, the last 20 minutes.
+            if FilmCount > 2400 { QuaxelAgentPlatform.Remove(FilmFolder + "/" + FilmName(FilmCount - 2401)) }
+        }
+
+        -string FilmName(int number)
+        {
+            string digits = QuaxelUi.FormatInt(number)
+            while Length(digits) < 5 { digits = "0" + digits }
+            return digits + ".jpg"
+        }
+
+        -Begin(QuaxelJsonWriter& out, int id, bool ok)
+        {
+            out.Pretty = false
+            out.BeginObject("")
+            out.Int("id", id)
+            out.Bool("ok", ok)
+        }
+
+        -Reply(QuaxelJsonWriter& out)
+        {
+            out.EndObject()
+            for b : out.Bytes { Outgoing += b }
+            Outgoing += (uint8)10
+            // The log is read by the bridge too, also after a crash.
+            Print(null)
+        }
+
+        -Refuse(int id, string why)
+        {
+            QuaxelJsonWriter out
+            Begin(out, id, false)
+            out.String("error", why)
+            Reply(out)
+        }
+
+        -Results(QuaxelJsonWriter& out, QuaxelShotDirector& shot)
+        {
+            out.BeginArray("results")
+            for result : shot.Results {
+                out.BeginObject("")
+                out.Int("line", result.Line)
+                out.Int("steps", result.Steps)
+                out.String("error", result.Error)
+                out.EndObject()
+            }
+            out.EndArray()
+        }
+
+        -State(QuaxelJsonWriter& out, QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotDirector& shot, int width, int height)
+        {
+            out.BeginObject("state")
+            out.Int("width", width)
+            out.Int("height", height)
+            out.Bool("time_frozen", HoldsTime(game))
+            out.Number("seconds", (double)Tick * Quaxel.FixedDeltaSeconds(), 2)
+            out.Pair("mouse", (int)shot.MouseX, (int)shot.MouseY)
+            game.DescribeState(world, out)
+            out.EndObject()
+        }
+    }
+}
+#else
+{
+    QuaxelAgent
+    #{
+        bool On() { return false }
+        bool ListenFrom(string []& args) { return true }
+    }
+
+    QuaxelAgentLink
+    {
+        bool Leaving
+        bool HoldsTime(QuaxelGameInstance& game) { return false }
+        int Steps(QuaxelShotDirector& shot, int due) { return due }
+        Frame(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotDirector& shot, int tick, int width, int height) {}
+    }
+}

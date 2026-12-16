@@ -23,8 +23,9 @@ QuaxelPlatformBackend
     int MapVolume(int previous, int words, void*& mapped) { return QuaxelBrowser.Map(previous, words, mapped) }
     UnmapVolume(int handle) { QuaxelBrowser.Upload(handle) }
     SetVolumeBounds(int handle, int low, int high) { QuaxelBrowser.Bounds(handle, low, high) }
+    SetSeeThroughWindows(void* data, int count) { QuaxelBrowser.Windows(data, count) }
     bool BeginVoxelFrame() { return QuaxelBrowser.Begin(null) != 0 }
-    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes) { return QuaxelBrowser.Trace(handle, boxFromClip, left, top, right, bottom, axes) != 0 }
+    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes, int fade) { return QuaxelBrowser.Trace(handle, boxFromClip, left, top, right, bottom, axes, fade) != 0 }
     int BeginProbeField(bool uniformUpdates) { return 0 }
     WriteProbeRoot(int slot, int count, void* cells, void* positions) {  }
     WriteProbeWindow(void* roots) {  }
@@ -40,7 +41,7 @@ QuaxelPlatformBackend
     bool BakeEffect(int slot, int volume, void* matrix, int cellsX, int cellsY, int cellsZ) { return QuaxelBrowser.Bake(slot, volume, matrix, cellsX, cellsY, cellsZ) != 0 }
     bool SimulateEffect(int slot, int step, float seconds) { return QuaxelBrowser.Simulate(slot, step, seconds) != 0 }
     bool DrawEffect(int slot, int tick) { return QuaxelBrowser.Stamp(slot, tick) != 0 }
-    bool TraceEffect(int slot, void* boxFromClip, float left, float top, float right, float bottom, void* axes) { return QuaxelBrowser.Trace(0x40000000 + slot, boxFromClip, left, top, right, bottom, axes) != 0 }
+    bool TraceEffect(int slot, void* boxFromClip, float left, float top, float right, float bottom, void* axes) { return QuaxelBrowser.Trace(0x40000000 + slot, boxFromClip, left, top, right, bottom, axes, 0) != 0 }
     bool ReadEffectSlot(int slot, int words, void* destination) { return QuaxelBrowser.ReadSlot(slot, words, destination) != 0 }
 
     bool DrawUi(int x, int y, int width, int height, uint color, uint glyphFirst, uint glyphLast, int cell) { return QuaxelBrowser.Ui(x, y, width, height, color, glyphFirst, glyphLast, cell) != 0 }

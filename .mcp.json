@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "quaxel": {
+      "command": ".duck/mcp/release/QuaxelMcp.exe",
+      "args": [
+        "--game",
+        "../Hellfeather",
+        "--exe",
+        ".duck/build/windows/debug/Hellfeather.exe",
+        "--build",
+        "powershell -NoProfile -File build.ps1 -Platform windows"
+      ]
+    }
+  }
+}

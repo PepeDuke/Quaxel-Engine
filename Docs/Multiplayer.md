@@ -1666,8 +1666,8 @@ with batch receive (`recvmmsg`). The original findings:
 and Monocypher's reference vectors and hashlib, the same on both systems
 (Duck `Tests/crypto.py`). **Differences from the list below:** no SHA-256 (BLAKE2b
 or HMAC-SHA-512 cover MACs and hashing; add SHA-256 only if an outside
-service requires it), and no web build yet (`crypto.getRandomValues` and a
-wasm64 Monocypher), which WebTransport's own TLS makes less urgent.
+service requires it). The web build has it too, from the same Monocypher code
+with `crypto.getRandomValues` as its random source (2026-12-16).
 
 The original requirement:
 

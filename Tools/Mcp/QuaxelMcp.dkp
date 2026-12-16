@@ -1,0 +1,14 @@
+version = 1
+references = ["../../Quaxel.dkp"]
+
+# The MCP server that lets Claude play a game built with the MCP flag
+# (Docs/Mcp.md). Windows only.
+[project]
+name = "QuaxelMcp"
+entry = "quaxel_mcp"
+build_dir = "../../.duck/mcp"
+
+[modules.quaxel_mcp]
+sources = ["*.dk"]
+depends = ["quaxel_core"]
+libraries = ["Kernel32"]

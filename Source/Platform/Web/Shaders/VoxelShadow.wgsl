@@ -20,27 +20,27 @@ var<private> gl_FragDepth: f32 = 0f;
 fn mortonvi3_(p: ptr<function, vec3<i32>>) -> i32 {
     var bits: vec3<i32>;
 
-    let _e32 = (*p);
-    let _e35 = (*p);
-    let _e42 = (*p);
-    bits = (((_e32 & vec3(1i)) | ((_e35 & vec3(2i)) << bitcast<vec3<u32>>(vec3(2i)))) | ((_e42 & vec3(4i)) << bitcast<vec3<u32>>(vec3(4i))));
-    let _e50 = bits[0u];
-    let _e52 = bits[1u];
-    let _e57 = bits[2u];
-    return ((_e50 | (_e52 << bitcast<u32>(1i))) | (_e57 << bitcast<u32>(2i)));
+    let _e33 = (*p);
+    let _e36 = (*p);
+    let _e43 = (*p);
+    bits = (((_e33 & vec3(1i)) | ((_e36 & vec3(2i)) << bitcast<vec3<u32>>(vec3(2i)))) | ((_e43 & vec3(4i)) << bitcast<vec3<u32>>(vec3(4i))));
+    let _e51 = bits[0u];
+    let _e53 = bits[1u];
+    let _e58 = bits[2u];
+    return ((_e51 | (_e53 << bitcast<u32>(1i))) | (_e58 << bitcast<u32>(2i)));
 }
 
 fn unpackBricksi1_(packed: ptr<function, i32>) -> vec3<i32> {
-    let _e31 = (*packed);
-    let _e33 = (*packed);
-    let _e37 = (*packed);
-    return vec3<i32>((_e31 & 1023i), ((_e33 >> bitcast<u32>(10i)) & 1023i), ((_e37 >> bitcast<u32>(20i)) & 1023i));
+    let _e32 = (*packed);
+    let _e34 = (*packed);
+    let _e38 = (*packed);
+    return vec3<i32>((_e32 & 1023i), ((_e34 >> bitcast<u32>(10i)) & 1023i), ((_e38 >> bitcast<u32>(20i)) & 1023i));
 }
 
 fn wordi1_(at: ptr<function, i32>) -> i32 {
-    let _e31 = (*at);
-    let _e34 = unnamed.gridWords[_e31];
-    return _e34;
+    let _e32 = (*at);
+    let _e35 = unnamed.gridWords[_e32];
+    return _e35;
 }
 
 fn main_1() {
@@ -67,6 +67,7 @@ fn main_1() {
     var a: i32;
     var lo: f32;
     var hi: f32;
+    var cut: f32;
     var pos: vec3<f32>;
     var cell: vec3<i32>;
     var brick: vec3<i32>;
@@ -86,278 +87,279 @@ fn main_1() {
     var a_1: i32;
     var local_1: i32;
     var phi_261_: bool;
-    var phi_346_: bool;
-    var phi_353_: bool;
-    var phi_408_: bool;
+    var phi_348_: bool;
+    var phi_355_: bool;
+    var phi_410_: bool;
 
-    let _e71 = gl_FragCoord_1;
-    let _e74 = draw.viewport;
-    pixel = (_e71.xy - _e74.xy);
-    let _e77 = pixel;
-    let _e80 = draw.viewport;
-    xy = (((_e77 * 2f) / _e80.zw) - vec2(1f));
+    let _e73 = gl_FragCoord_1;
+    let _e76 = draw.viewport;
+    pixel = (_e73.xy - _e76.xy);
+    let _e79 = pixel;
+    let _e82 = draw.viewport;
+    xy = (((_e79 * 2f) / _e82.zw) - vec2(1f));
     param = 0i;
-    let _e85 = wordi1_((&param));
+    let _e87 = wordi1_((&param));
     param_1 = 1i;
-    let _e86 = wordi1_((&param_1));
+    let _e88 = wordi1_((&param_1));
     param_2 = 2i;
-    let _e87 = wordi1_((&param_2));
-    dims = vec3<i32>(_e85, _e86, _e87);
-    let _e89 = dims;
-    bricks = ((_e89 + vec3(7i)) / vec3(8i));
-    let _e95 = draw.boxFromClip;
-    let _e96 = xy;
-    let _e104 = dims;
-    origin = (((_e95 * vec4<f32>(_e96.x, _e96.y, 0f, 1f)).xyz + vec3(0.5f)) * vec3<f32>(_e104));
-    let _e109 = draw.boxFromClip[2];
-    let _e111 = dims;
-    ray = (_e109.xyz * vec3<f32>(_e111));
-    let _e116 = draw.flags[0u];
-    if (_e116 == 2i) {
-        let _e120 = draw.boxFromClip[3];
-        let _e124 = dims;
-        origin = ((_e120.xyz + vec3(0.5f)) * vec3<f32>(_e124));
-        let _e128 = draw.boxFromClip;
-        let _e129 = xy;
-        let _e135 = dims;
-        ray = ((_e128 * vec4<f32>(_e129.x, _e129.y, 1f, 0f)).xyz * vec3<f32>(_e135));
+    let _e89 = wordi1_((&param_2));
+    dims = vec3<i32>(_e87, _e88, _e89);
+    let _e91 = dims;
+    bricks = ((_e91 + vec3(7i)) / vec3(8i));
+    let _e97 = draw.boxFromClip;
+    let _e98 = xy;
+    let _e106 = dims;
+    origin = (((_e97 * vec4<f32>(_e98.x, _e98.y, 0f, 1f)).xyz + vec3(0.5f)) * vec3<f32>(_e106));
+    let _e111 = draw.boxFromClip[2];
+    let _e113 = dims;
+    ray = (_e111.xyz * vec3<f32>(_e113));
+    let _e118 = draw.flags[0u];
+    if (_e118 == 2i) {
+        let _e122 = draw.boxFromClip[3];
+        let _e126 = dims;
+        origin = ((_e122.xyz + vec3(0.5f)) * vec3<f32>(_e126));
+        let _e130 = draw.boxFromClip;
+        let _e131 = xy;
+        let _e137 = dims;
+        ray = ((_e130 * vec4<f32>(_e131.x, _e131.y, 1f, 0f)).xyz * vec3<f32>(_e137));
     }
-    let _e138 = ray;
-    stepDir = vec3<i32>(sign(_e138));
-    let _e141 = stepDir;
-    parallel = (_e141 == vec3<i32>(0i, 0i, 0i));
-    let _e143 = ray;
-    let _e144 = parallel;
-    inv = (vec3(1f) / select(_e143, vec3<f32>(1f, 1f, 1f), _e144));
-    let _e148 = stepDir;
-    positive = max(_e148, vec3<i32>(0i, 0i, 0i));
+    let _e140 = ray;
+    stepDir = vec3<i32>(sign(_e140));
+    let _e143 = stepDir;
+    parallel = (_e143 == vec3<i32>(0i, 0i, 0i));
+    let _e145 = ray;
+    let _e146 = parallel;
+    inv = (vec3(1f) / select(_e145, vec3<f32>(1f, 1f, 1f), _e146));
+    let _e150 = stepDir;
+    positive = max(_e150, vec3<i32>(0i, 0i, 0i));
     occupiedFirst = vec3<i32>(0i, 0i, 0i);
-    let _e150 = dims;
-    occupiedEnd = _e150;
-    let _e153 = draw.flags[2u];
-    if (_e153 != 0i) {
-        let _e157 = draw.flags[1u];
-        param_3 = _e157;
-        let _e158 = unpackBricksi1_((&param_3));
-        occupiedFirst = (_e158 * vec3(8i));
-        let _e163 = draw.flags[2u];
-        param_4 = _e163;
-        let _e164 = unpackBricksi1_((&param_4));
-        let _e167 = dims;
-        occupiedEnd = min((_e164 * vec3(8i)), _e167);
+    let _e152 = dims;
+    occupiedEnd = _e152;
+    let _e155 = draw.flags[2u];
+    if (_e155 != 0i) {
+        let _e159 = draw.flags[1u];
+        param_3 = _e159;
+        let _e160 = unpackBricksi1_((&param_3));
+        occupiedFirst = (_e160 * vec3(8i));
+        let _e165 = draw.flags[2u];
+        param_4 = _e165;
+        let _e166 = unpackBricksi1_((&param_4));
+        let _e169 = dims;
+        occupiedEnd = min((_e166 * vec3(8i)), _e169);
     }
     t = 0f;
     end = 1f;
     face = 1i;
     a = 0i;
     loop {
-        let _e169 = a;
-        if (_e169 < 3i) {
-            let _e171 = a;
-            let _e173 = parallel[_e171];
-            if _e173 {
-                let _e174 = a;
-                let _e176 = origin[_e174];
-                let _e177 = a;
-                let _e179 = occupiedFirst[_e177];
-                let _e181 = (_e176 < f32(_e179));
-                phi_261_ = _e181;
-                if !(_e181) {
-                    let _e183 = a;
-                    let _e185 = origin[_e183];
-                    let _e186 = a;
-                    let _e188 = occupiedEnd[_e186];
-                    phi_261_ = (_e185 >= f32(_e188));
+        let _e171 = a;
+        if (_e171 < 3i) {
+            let _e173 = a;
+            let _e175 = parallel[_e173];
+            if _e175 {
+                let _e176 = a;
+                let _e178 = origin[_e176];
+                let _e179 = a;
+                let _e181 = occupiedFirst[_e179];
+                let _e183 = (_e178 < f32(_e181));
+                phi_261_ = _e183;
+                if !(_e183) {
+                    let _e185 = a;
+                    let _e187 = origin[_e185];
+                    let _e188 = a;
+                    let _e190 = occupiedEnd[_e188];
+                    phi_261_ = (_e187 >= f32(_e190));
                 }
-                let _e192 = phi_261_;
-                if _e192 {
+                let _e194 = phi_261_;
+                if _e194 {
                     discard;
                 }
             } else {
-                let _e193 = a;
-                let _e195 = occupiedFirst[_e193];
-                let _e197 = a;
-                let _e199 = origin[_e197];
-                let _e201 = a;
-                let _e203 = inv[_e201];
-                lo = ((f32(_e195) - _e199) * _e203);
-                let _e205 = a;
-                let _e207 = occupiedEnd[_e205];
-                let _e209 = a;
-                let _e211 = origin[_e209];
-                let _e213 = a;
-                let _e215 = inv[_e213];
-                hi = ((f32(_e207) - _e211) * _e215);
-                let _e217 = lo;
-                let _e218 = hi;
-                let _e220 = t;
-                if (min(_e217, _e218) > _e220) {
-                    let _e222 = lo;
-                    let _e223 = hi;
-                    t = min(_e222, _e223);
-                    let _e225 = a;
-                    face = _e225;
+                let _e195 = a;
+                let _e197 = occupiedFirst[_e195];
+                let _e199 = a;
+                let _e201 = origin[_e199];
+                let _e203 = a;
+                let _e205 = inv[_e203];
+                lo = ((f32(_e197) - _e201) * _e205);
+                let _e207 = a;
+                let _e209 = occupiedEnd[_e207];
+                let _e211 = a;
+                let _e213 = origin[_e211];
+                let _e215 = a;
+                let _e217 = inv[_e215];
+                hi = ((f32(_e209) - _e213) * _e217);
+                let _e219 = lo;
+                let _e220 = hi;
+                let _e222 = t;
+                if (min(_e219, _e220) > _e222) {
+                    let _e224 = lo;
+                    let _e225 = hi;
+                    t = min(_e224, _e225);
+                    let _e227 = a;
+                    face = _e227;
                 }
-                let _e226 = end;
-                let _e227 = lo;
-                let _e228 = hi;
-                end = min(_e226, max(_e227, _e228));
+                let _e228 = end;
+                let _e229 = lo;
+                let _e230 = hi;
+                end = min(_e228, max(_e229, _e230));
             }
             continue;
         } else {
             break;
         }
         continuing {
-            let _e231 = a;
-            a = (_e231 + 1i);
+            let _e233 = a;
+            a = (_e233 + 1i);
         }
     }
-    let _e233 = origin;
-    let _e234 = t;
-    let _e235 = ray;
-    pos = (_e233 + (_e235 * _e234));
-    let _e238 = pos;
+    cut = -1f;
+    let _e235 = origin;
+    let _e236 = t;
+    let _e237 = ray;
+    pos = (_e235 + (_e237 * _e236));
     let _e240 = pos;
-    let _e244 = ray;
-    let _e248 = occupiedFirst;
-    let _e249 = occupiedEnd;
-    cell = clamp(vec3<i32>(select(floor(_e238), (ceil(_e240) - vec3(1f)), (_e244 < vec3<f32>(0f, 0f, 0f)))), _e248, (_e249 - vec3(1i)));
+    let _e242 = pos;
+    let _e246 = ray;
+    let _e250 = occupiedFirst;
+    let _e251 = occupiedEnd;
+    cell = clamp(vec3<i32>(select(floor(_e240), (ceil(_e242) - vec3(1f)), (_e246 < vec3<f32>(0f, 0f, 0f)))), _e250, (_e251 - vec3(1i)));
     loop {
-        let _e253 = t;
-        let _e254 = end;
-        let _e255 = (_e253 < _e254);
-        phi_346_ = _e255;
-        if _e255 {
-            let _e256 = cell;
-            phi_346_ = all((_e256 >= vec3<i32>(0i, 0i, 0i)));
+        let _e255 = t;
+        let _e256 = end;
+        let _e257 = (_e255 < _e256);
+        phi_348_ = _e257;
+        if _e257 {
+            let _e258 = cell;
+            phi_348_ = all((_e258 >= vec3<i32>(0i, 0i, 0i)));
         }
-        let _e260 = phi_346_;
-        phi_353_ = _e260;
-        if _e260 {
-            let _e261 = cell;
-            let _e262 = dims;
-            phi_353_ = all((_e261 < _e262));
+        let _e262 = phi_348_;
+        phi_355_ = _e262;
+        if _e262 {
+            let _e263 = cell;
+            let _e264 = dims;
+            phi_355_ = all((_e263 < _e264));
         }
-        let _e266 = phi_353_;
-        if _e266 {
-            let _e267 = cell;
-            brick = (_e267 / vec3(8i));
-            let _e271 = brick[0u];
-            let _e274 = bricks[0u];
-            let _e276 = brick[1u];
-            let _e278 = bricks[1u];
-            let _e280 = brick[2u];
-            param_5 = ((3i + _e271) + (_e274 * (_e276 + (_e278 * _e280))));
-            let _e285 = wordi1_((&param_5));
-            base = _e285;
-            let _e286 = cell;
-            param_6 = (_e286 & vec3(7i));
-            let _e289 = mortonvi3_((&param_6));
-            index = _e289;
-            let _e290 = base;
-            if (_e290 != 0i) {
-                let _e292 = base;
-                let _e293 = index;
-                param_7 = (_e292 + (_e293 >> bitcast<u32>(5i)));
-                let _e297 = wordi1_((&param_7));
-                local = _e297;
+        let _e268 = phi_355_;
+        if _e268 {
+            let _e269 = cell;
+            brick = (_e269 / vec3(8i));
+            let _e273 = brick[0u];
+            let _e276 = bricks[0u];
+            let _e278 = brick[1u];
+            let _e280 = bricks[1u];
+            let _e282 = brick[2u];
+            param_5 = ((3i + _e273) + (_e276 * (_e278 + (_e280 * _e282))));
+            let _e287 = wordi1_((&param_5));
+            base = _e287;
+            let _e288 = cell;
+            param_6 = (_e288 & vec3(7i));
+            let _e291 = mortonvi3_((&param_6));
+            index = _e291;
+            let _e292 = base;
+            if (_e292 != 0i) {
+                let _e294 = base;
+                let _e295 = index;
+                param_7 = (_e294 + (_e295 >> bitcast<u32>(5i)));
+                let _e299 = wordi1_((&param_7));
+                local = _e299;
             } else {
                 local = 0i;
             }
-            let _e298 = local;
-            mask = _e298;
-            let _e299 = base;
-            let _e300 = (_e299 != 0i);
-            phi_408_ = _e300;
-            if _e300 {
-                let _e301 = mask;
-                let _e302 = index;
-                phi_408_ = (((_e301 >> bitcast<u32>((_e302 & 31i))) & 1i) != 0i);
+            let _e300 = local;
+            mask = _e300;
+            let _e301 = base;
+            let _e302 = (_e301 != 0i);
+            phi_410_ = _e302;
+            if _e302 {
+                let _e303 = mask;
+                let _e304 = index;
+                phi_410_ = (((_e303 >> bitcast<u32>((_e304 & 31i))) & 1i) != 0i);
             }
-            let _e309 = phi_408_;
-            if _e309 {
-                let _e310 = t;
-                gl_FragDepth = _e310;
+            let _e311 = phi_410_;
+            if _e311 {
+                let _e312 = t;
+                gl_FragDepth = _e312;
                 return;
             }
             size = 8i;
-            let _e311 = base;
-            if (_e311 != 0i) {
+            let _e313 = base;
+            if (_e313 != 0i) {
                 size = 1i;
-                let _e313 = mask;
-                let _e314 = index;
-                if (((_e313 >> bitcast<u32>((_e314 & 24i))) & 255i) == 0i) {
-                    let _e320 = mask;
-                    let _e321 = base;
-                    let _e322 = index;
-                    param_8 = (_e321 + ((_e322 >> bitcast<u32>(5i)) ^ 1i));
-                    let _e327 = wordi1_((&param_8));
-                    size = select(2i, 4i, ((_e320 | _e327) == 0i));
+                let _e315 = mask;
+                let _e316 = index;
+                if (((_e315 >> bitcast<u32>((_e316 & 24i))) & 255i) == 0i) {
+                    let _e322 = mask;
+                    let _e323 = base;
+                    let _e324 = index;
+                    param_8 = (_e323 + ((_e324 >> bitcast<u32>(5i)) ^ 1i));
+                    let _e329 = wordi1_((&param_8));
+                    size = select(2i, 4i, ((_e322 | _e329) == 0i));
                 }
             }
-            let _e331 = cell;
-            let _e332 = size;
-            let _e335 = size;
-            low = ((_e331 / vec3(_e332)) * vec3(_e335));
-            let _e338 = low;
-            let _e339 = size;
-            let _e340 = positive;
-            edge = (_e338 + (vec3(_e339) * _e340));
-            let _e344 = edge;
-            let _e346 = origin;
-            let _e348 = inv;
-            let _e350 = parallel;
-            exits = select(((vec3<f32>(_e344) - _e346) * _e348), vec3<f32>(2f, 2f, 2f), _e350);
-            let _e353 = exits[0u];
-            let _e355 = exits[1u];
-            let _e357 = exits[2u];
-            t = min(_e353, min(_e355, _e357));
-            let _e360 = origin;
-            let _e361 = t;
-            let _e362 = ray;
-            pos = (_e360 + (_e362 * _e361));
-            let _e365 = pos;
+            let _e333 = cell;
+            let _e334 = size;
+            let _e337 = size;
+            low = ((_e333 / vec3(_e334)) * vec3(_e337));
+            let _e340 = low;
+            let _e341 = size;
+            let _e342 = positive;
+            edge = (_e340 + (vec3(_e341) * _e342));
+            let _e346 = edge;
+            let _e348 = origin;
+            let _e350 = inv;
+            let _e352 = parallel;
+            exits = select(((vec3<f32>(_e346) - _e348) * _e350), vec3<f32>(2f, 2f, 2f), _e352);
+            let _e355 = exits[0u];
+            let _e357 = exits[1u];
+            let _e359 = exits[2u];
+            t = min(_e355, min(_e357, _e359));
+            let _e362 = origin;
+            let _e363 = t;
+            let _e364 = ray;
+            pos = (_e362 + (_e364 * _e363));
             let _e367 = pos;
-            let _e371 = ray;
-            let _e375 = low;
-            let _e376 = low;
-            let _e377 = size;
-            cell = clamp(vec3<i32>(select(floor(_e365), (ceil(_e367) - vec3(1f)), (_e371 < vec3<f32>(0f, 0f, 0f)))), _e375, ((_e376 + vec3(_e377)) - vec3(1i)));
-            let _e383 = exits;
-            let _e384 = t;
-            crossed = (_e383 == vec3(_e384));
+            let _e369 = pos;
+            let _e373 = ray;
+            let _e377 = low;
+            let _e378 = low;
+            let _e379 = size;
+            cell = clamp(vec3<i32>(select(floor(_e367), (ceil(_e369) - vec3(1f)), (_e373 < vec3<f32>(0f, 0f, 0f)))), _e377, ((_e378 + vec3(_e379)) - vec3(1i)));
+            let _e385 = exits;
+            let _e386 = t;
+            crossed = (_e385 == vec3(_e386));
             a_1 = 0i;
             loop {
-                let _e387 = a_1;
-                if (_e387 < 3i) {
-                    let _e389 = a_1;
-                    let _e391 = crossed[_e389];
-                    if _e391 {
-                        let _e392 = a_1;
-                        let _e393 = a_1;
-                        let _e395 = edge[_e393];
-                        let _e396 = a_1;
-                        let _e398 = stepDir[_e396];
-                        cell[_e392] = (_e395 + min(_e398, 0i));
+                let _e389 = a_1;
+                if (_e389 < 3i) {
+                    let _e391 = a_1;
+                    let _e393 = crossed[_e391];
+                    if _e393 {
+                        let _e394 = a_1;
+                        let _e395 = a_1;
+                        let _e397 = edge[_e395];
+                        let _e398 = a_1;
+                        let _e400 = stepDir[_e398];
+                        cell[_e394] = (_e397 + min(_e400, 0i));
                     }
                     continue;
                 } else {
                     break;
                 }
                 continuing {
-                    let _e402 = a_1;
-                    a_1 = (_e402 + 1i);
+                    let _e404 = a_1;
+                    a_1 = (_e404 + 1i);
                 }
             }
-            let _e405 = crossed[0u];
-            if _e405 {
+            let _e407 = crossed[0u];
+            if _e407 {
                 local_1 = 0i;
             } else {
-                let _e407 = crossed[1u];
-                local_1 = select(2i, 1i, _e407);
+                let _e409 = crossed[1u];
+                local_1 = select(2i, 1i, _e409);
             }
-            let _e409 = local_1;
-            face = _e409;
+            let _e411 = local_1;
+            face = _e411;
             continue;
         } else {
             break;

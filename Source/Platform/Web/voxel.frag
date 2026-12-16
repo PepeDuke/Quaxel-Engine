@@ -9,7 +9,8 @@ layout(set=0,binding=1,std140) uniform Draw {
     vec4 viewport; // top-left and extent, in target pixels
     // x: 0 scene, 1 directional shadow, 2 point shadow. y, z: the occupied
     // bricks, packed x | y << 10 | z << 20, first and one past the last;
-    // z == 0 means the whole grid.
+    // z == 0 means the whole grid. w: how see-through it is
+    // (QuaxelRenderer.TraceVolume).
     ivec4 flags;
 } draw;
 #define boxFromClip draw.boxFromClip
@@ -29,6 +30,9 @@ layout(set=1,binding=0,std140) uniform Frame {
     float shadowBias;
     int lightCount;
     int hasShadows;
+    int windowCount;
+    // Two per see-through window: see QuaxelRenderer.SetSeeThroughWindows.
+    vec4 windows[16];
 } frame;
 #define worldFromClip frame.worldFromClip
 #define lightFromWorld frame.lightFromWorld
@@ -51,9 +55,41 @@ int morton(ivec3 p) {
     return bits.x | (bits.y << 1) | (bits.z << 2);
 }
 
+#ifndef QUAXEL_DEPTH_ONLY
+// As Shaders/Voxel.comp: the share of see-through pixels this one is left out
+// at, and the depth a windowed volume starts at.
+float ditherLevel(ivec2 p) {
+    int order = 0;
+    for (int i = 0; i < 3; ++i) {
+        int x = (p.x >> i) & 1, y = (p.y >> i) & 1;
+        order |= (((x ^ y) << 1) | y) << (4 - 2 * i);
+    }
+    return (float(order) + 0.5) / 64.0;
+}
+float windowCut(vec2 xy, float level) {
+    float cut=0.0;
+    for (int i=0; i<frame.windowCount; i++) {
+        vec4 a=frame.windows[2*i], b=frame.windows[2*i+1];
+        vec2 away=(xy-a.xy)*vec2(extent.x/extent.y,1.0)*a.z;
+        bool whole=(draw.flags.w&512)!=0;
+        float strength=(whole ? floor(a.w/256.0) : mod(a.w,256.0))/255.0;
+        // Clear at the character, then more solid the farther from it.
+        float open=strength*(1.0-smoothstep(0.35,whole ? 2.2 : 1.4,length(away)));
+        if (open>level) cut=max(cut,min(b.x,dot(b.yz,xy)+b.w));
+    }
+    return cut;
+}
+#endif
 void main() {
     vec2 pixel=gl_FragCoord.xy-tileOrigin;
     vec2 xy=pixel*2.0/vec2(extent)-1.0;
+#ifndef QUAXEL_DEPTH_ONLY
+    float level=0.0;
+    if (draw.flags.w!=0) {
+        level=ditherLevel(ivec2(pixel));
+        if (float(draw.flags.w&255)>level*255.0) discard;
+    }
+#endif
     ivec3 dims = ivec3(word(0),word(1),word(2));
     ivec3 bricks = (dims+7)/8;
     vec3 origin = ((boxFromClip*vec4(xy,0,1)).xyz+0.5)*vec3(dims);
@@ -84,6 +120,14 @@ void main() {
             end=min(end,max(lo,hi));
         }
     }
+    float cut=-1.0;
+#ifndef QUAXEL_DEPTH_ONLY
+    if (draw.flags.w>255) {
+        cut=windowCut(xy,level);
+        if (cut>t) { t=cut; face=1; }
+        else cut=-1.0;
+    }
+#endif
     vec3 pos=origin+t*ray;
     ivec3 cell=clamp(ivec3(mix(floor(pos),ceil(pos)-1.0,lessThan(ray,vec3(0)))),occupiedFirst,occupiedEnd-1);
     while (t<end && all(greaterThanEqual(cell,ivec3(0))) && all(lessThan(cell,dims))) {
@@ -101,7 +145,8 @@ void main() {
             vec3 n=normals[face]*float(stepDir[face]==0 ? 1 : -stepDir[face]);
             vec3 ambient=mix(ground.rgb,sky.rgb,n.y*0.5+0.5);
             float ao=1.0;
-            if ((rgb>>24)==2) {
+            if (t==cut) ao=0.6;
+            else if ((rgb>>24)==2) {
                 int side=face*2+(stepDir[face]<0 ? 1 : 0);
                 int corners=word(base-1024+2*index+(side>>2))>>(8*(side&3));
                 vec4 shade=1.0-0.2*vec4((ivec4(corners)>>ivec4(0,2,4,6))&3);

@@ -1,0 +1,60 @@
+// The named pipe an MCP bridge reaches a running game through (Docs/Mcp.md).
+// It is polled once a frame and never waits, needs no port, and takes one
+// client, on this PC only.
+#if MCP
+{
+    QuaxelAgentPipeNative
+    #{
+        extern "C" void* CreatePipe(string path, uint access, uint mode, uint instances, uint outSize, uint inSize, uint timeout, void* security) = "CreateNamedPipeW"
+        extern "C" int Connect(void* pipe, void* overlapped) = "ConnectNamedPipe"
+        extern "C" int Disconnect(void* pipe) = "DisconnectNamedPipe"
+        extern "C" int ReadPipe(void* pipe, void* data, uint size, uint& done, void* overlapped) = "ReadFile"
+        extern "C" int WritePipe(void* pipe, void* data, uint size, uint& done, void* overlapped) = "WriteFile"
+        extern "C" uint LastError() = "GetLastError"
+    }
+
+    QuaxelPlatformBackend
+    #{
+        -void* AgentPipe
+
+        // False when the name is taken.
+        bool OpenAgentPipe(string pipeName)
+        {
+            if AgentPipe != null { return false }
+            // Both ways, and only if no other program has the name; bytes,
+            // never waiting, refusing other computers.
+            void* pipe = QuaxelAgentPipeNative.CreatePipe("\\\\.\\pipe\\" + pipeName, 0x80003, 9, 1, 1048576, 1048576, 0, null)
+            if (long)pipe == (long)-1 { return false }
+            AgentPipe = pipe
+            return true
+        }
+
+        // Bytes read, 0 when there are none yet, -1 once the client has gone;
+        // the next client may then connect.
+        int ReadAgentPipe(uint8* data, int capacity)
+        {
+            if AgentPipe == null { return 0 }
+            QuaxelAgentPipeNative.Connect(AgentPipe, null)
+            uint done = 0
+            if QuaxelAgentPipeNative.ReadPipe(AgentPipe, data, (uint)capacity, done, null) != 0 { return (int)done }
+            uint error = QuaxelAgentPipeNative.LastError()
+            if error == (uint)109 { // ERROR_BROKEN_PIPE
+                QuaxelAgentPipeNative.Disconnect(AgentPipe)
+                return -1
+            }
+            return 0
+        }
+
+        // Bytes taken, which may be fewer than given.
+        int WriteAgentPipe(uint8* data, int count)
+        {
+            uint done = 0
+            if AgentPipe == null || QuaxelAgentPipeNative.WritePipe(AgentPipe, data, (uint)count, done, null) == 0 { return 0 }
+            return (int)done
+        }
+
+        int RequestPicture(string path, int shrink) { return QuaxelVulkan.RequestPicture(path, shrink) }
+
+        bool TakePicture(int& slot, bool& ok, int& width, int& height) { return QuaxelVulkan.TakePicture(slot, ok, width, height) }
+    }
+}

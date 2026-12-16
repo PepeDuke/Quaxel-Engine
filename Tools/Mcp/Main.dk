@@ -1,0 +1,405 @@
+// The MCP server (Model Context Protocol) that lets Claude play a Quaxel game.
+// Claude starts it and talks to it over standard input and output, one JSON-RPC
+// message a line; it starts the game and talks to that over a named pipe
+// (Source/Engine/Agent.dk). See Docs/Mcp.md.
+//
+//   QuaxelMcp.exe --game <folder> --exe <program in it> [--build "<command>"]
+McpServer
+{
+    McpGame Game
+    -McpStreams Streams
+
+    Run()
+    {
+        Streams.Open()
+        uint8 [] line
+        while Streams.ReadLine(line) {
+            if line.Len == 0 { continue }
+            QuaxelJson message
+            QuaxelJsonWriter out
+            out.Pretty = false
+            if !message.Parse(line) {
+                out.BeginObject("")
+                out.String("jsonrpc", "2.0")
+                out.Null("id")
+                Fault(out, -32700, "not JSON")
+            } else if !Answer(message, out) { continue }
+            out.EndObject()
+            uint8 [] bytes
+            for b : out.Bytes { bytes += b }
+            Streams.Write(bytes)
+        }
+        Game.Stop()
+    }
+
+    // Writes the reply to a message, its object left open. False for one that takes none.
+    -bool Answer(QuaxelJson& message, QuaxelJsonWriter& out)
+    {
+        int id = message.Find(0, "id")
+        if id < 0 { return false }
+        string method = (string)message.Text(0, "method")
+        int given = message.Find(0, "params")
+        out.BeginObject("")
+        out.String("jsonrpc", "2.0")
+        if message.KindOf(id) == QuaxelJsonKind.Text { out.Text("id", message.AsText(id)) }
+        else { out.Number("id", message.AsNumber(id, 0.0), 0) }
+        if method == "initialize" {
+            out.BeginObject("result")
+            name version = message.Text(given, "protocolVersion")
+            out.Text("protocolVersion", Length(version) > 0 ? version | (name)"2025-06-18")
+            out.BeginObject("capabilities")
+            out.BeginObject("tools")
+            out.EndObject()
+            out.EndObject()
+            out.BeginObject("serverInfo")
+            out.String("name", "quaxel")
+            out.String("version", "1")
+            out.EndObject()
+            out.String("instructions", McpHelp.Instructions)
+            out.EndObject()
+        } else if method == "ping" {
+            out.BeginObject("result")
+            out.EndObject()
+        } else if method == "tools/list" {
+            out.BeginObject("result")
+            McpHelp.Tools(out)
+            out.EndObject()
+        } else if method == "tools/call" {
+            McpReply reply
+            string tool = (string)message.Text(given, "name")
+            int args = message.Find(given, "arguments")
+            if tool == "game" { CallGame(message, args, reply) }
+            else if tool == "act" { CallAct(message, args, reply) }
+            else if tool == "look" { CallLook(message, args, reply) }
+            else if tool == "review" { CallReview(message, args, reply) }
+            else if tool == "save_test" { CallSave(message, args, reply) }
+            else { reply.Fail("unknown tool " + tool) }
+            out.BeginObject("result")
+            reply.Write(out)
+            out.EndObject()
+        } else { Fault(out, -32601, "unknown method " + method) }
+        return true
+    }
+
+    -Fault(QuaxelJsonWriter& out, int code, string text)
+    {
+        out.BeginObject("error")
+        out.Int("code", code)
+        out.String("message", text)
+        out.EndObject()
+    }
+
+    -CallGame(QuaxelJson& given, int args, McpReply& reply)
+    {
+        string action = (string)given.Text(args, "action")
+        if action == "launch" || action == "replay" { StartGame(given, args, action == "replay", reply) }
+        else if action == "build" { Build(reply) }
+        else if action == "stop" {
+            Game.Stop()
+            reply.Say("The game is stopped.")
+        }
+        else if action == "film" {
+            string why = ""
+            double every = given.NumberOf(args, "film_every", 0.5)
+            if !Game.StartFilm(every, why) { reply.Fail(why) }
+            else if every <= 0.0 { reply.Say("No longer filming.") }
+            else { reply.Say("Filming to " + Game.Folder + "/" + Game.Film) }
+        }
+        else if action == "log" { reply.Say(McpText.Tail(Game.LogPath(), Math.Max(1, given.Int(args, "lines", 40)))) }
+        else if action == "freeze" || action == "unfreeze" {
+            QuaxelJsonWriter request
+            Game.Begin(request, "freeze")
+            request.Bool("on", action == "freeze")
+            QuaxelJson answer
+            string raw = ""
+            string why = ""
+            if !Game.Ask(request, 30, answer, raw, why) { reply.Fail(why) }
+            else if action == "freeze" { reply.Say("Time stands still between your lines.") }
+            else { reply.Say("Time runs on, and the player has the controls between your lines. What happens then is not in the recording.") }
+        }
+        else { reply.Fail("unknown action '" + action + "'") }
+    }
+
+    -StartGame(QuaxelJson& given, int args, bool replay, McpReply& reply)
+    {
+        string script = (string)given.Text(args, "setup")
+        if replay {
+            string path = Place((string)given.Text(args, "path"))
+            if !QuaxelFiles.ReadText(path, script) {
+                reply.Fail("cannot read " + path)
+                return
+            }
+        }
+        string why = ""
+        if !Game.Start(script, (string)given.Text(args, "args"), given.Bool(args, "hidden", false), given.NumberOf(args, "film_every", 0.5), why) {
+            reply.Fail(why)
+            return
+        }
+        // The reply comes once the world is built and the lines that are not
+        // setup have run.
+        QuaxelJsonWriter request
+        Game.Begin(request, "replay")
+        string setup = Game.Recording.Setup
+        Perform(request, setup, true, given.Int(args, "max_seconds", 300), given.Int(args, "frames", 0), given.Bool(args, "picture", true), reply)
+        if Length(Game.Film) > 0 { reply.Say("Filming to " + Game.Folder + "/" + Game.Film) }
+    }
+
+    -Build(McpReply& reply)
+    {
+        if Length(Game.BuildCommand) == 0 {
+            reply.Fail("no build command was given (--build)")
+            return
+        }
+        // Windows cannot replace a running program.
+        Game.Stop()
+        QuaxelFiles.MakeFolders(Game.Folder + "/.duck/agent")
+        string log = Game.Folder + "/.duck/agent/build.log"
+        McpProcess build
+        if !build.Start(Game.BuildCommand, Game.Folder, log) {
+            reply.Fail("Windows could not start " + Game.BuildCommand)
+            return
+        }
+        if !build.Ended(1200000) {
+            build.Kill()
+            reply.Fail("the build took over 20 minutes and was stopped")
+            return
+        }
+        if build.ExitCode() == 0 { reply.Say("Built.\n" + McpText.Tail(log, 3)) }
+        else { reply.Fail("the build failed:\n" + McpText.Tail(log, 40)) }
+    }
+
+    // A path as given, or inside the game's folder.
+    -string Place(string path)
+    {
+        if Length(path) < 2 { return Game.Folder + "/" + path }
+        int first = (int)CodeUnitAt(path, 0)
+        bool rooted = (int)CodeUnitAt(path, 1) == 58 || first == 47 || first == 92
+        return rooted ? path | Game.Folder + "/" + path
+    }
+
+    -CallAct(QuaxelJson& given, int args, McpReply& reply)
+    {
+        string text = (string)given.Text(args, "commands")
+        if Length(text) == 0 {
+            reply.Fail("commands is empty")
+            return
+        }
+        QuaxelJsonWriter request
+        Game.Begin(request, "act")
+        request.String("text", text)
+        request.Bool("fast", given.Bool(args, "fast", false))
+        Perform(request, text, false, given.Int(args, "max_seconds", 120), given.Int(args, "frames", 0), given.Bool(args, "picture", true), reply)
+    }
+
+    // Runs lines, notes them in the recording, and tells how each went. Of a
+    // script the game was started with, the lines it did not run are its setup.
+    -Perform(QuaxelJsonWriter& request, string text, bool started, int seconds, int frames, bool picture, McpReply& reply)
+    {
+        double before = Game.Seconds
+        QuaxelJson answer
+        string raw = ""
+        string why = ""
+        if !Game.Ask(request, seconds, answer, raw, why) {
+            for problem : answer.First(answer.Find(0, "problems")); problem >= 0; problem = answer.Next(problem) {
+                why = why + "\nline " + QuaxelUi.FormatInt(answer.Int(problem, "line", 0)) + ": " + (string)answer.Text(problem, "error")
+            }
+            reply.Fail(why)
+            return
+        }
+        lines : McpText.Lines(text)
+        string told = ""
+        string setup = ""
+        int next = 0
+        bool failed = false
+        for result : answer.First(answer.Find(0, "results")); result >= 0; result = answer.Next(result) {
+            int at = answer.Int(result, "line", 1) - 1
+            if at < 0 || at >= lines.Len { continue }
+            // Skipped ones are setup, comments or blank.
+            for i : next; i < at; i++ { setup = setup + lines[i] + "\n" }
+            next = at + 1
+            string error = (string)answer.Text(result, "error")
+            string took = McpText.Seconds(answer.Int(result, "steps", 0))
+            if McpText.FirstWord(lines[at]) != "end" { Game.Recording.Add(lines[at], error) }
+            if Length(error) > 0 && McpText.FirstWord(lines[at]) == "try" { told = told + "went on " + took + "  " + lines[at] + "\n    " + error + "\n" }
+            else if Length(error) == 0 { told = told + "ok " + took + "  " + lines[at] + "\n" }
+            else {
+                told = told + "FAILED " + took + "  " + lines[at] + "\n    " + error + "\n"
+                failed = true
+            }
+        }
+        for i : next; i < lines.Len; i++ {
+            if failed && Length(McpText.FirstWord(lines[i])) > 0 { told = told + "not run  " + lines[i] + "\n" }
+            else if !failed { setup = setup + lines[i] + "\n" }
+        }
+        if started { Game.Recording.Setup = setup }
+        if started && Length(told) == 0 { told = "The game is ready.\n" }
+        reply.Say(told + "slowest frame: " + QuaxelJsonWriter.FormatFixed(answer.NumberOf(0, "slowest_frame_ms", 0.0), 1) + " ms\nstate: " + StateOf(raw))
+        reply.Failed = failed
+        if frames > 0 && Length(Game.Film) > 0 {
+            // The last pictures may still be on their way to the disk.
+            Sleep(0.15)
+            McpFilm film
+            film.Load(Game.Folder + "/" + Game.Film, before, Game.Seconds)
+            film.Thin(Math.Min(frames, 16))
+            string [] show
+            film.Tell(reply, show)
+        }
+        if picture { AddPicture(reply, 2) }
+    }
+
+    // The state object of a reply, as it came: its last member.
+    -string StateOf(string raw)
+    {
+        string mark = ",\"state\":"
+        long at = McpText.Find(raw, mark)
+        if at < (long)0 { return "none" }
+        string state = ""
+        for k : at + Length(mark); k < Length(raw) - 1; k++ { state = state + (string)char((int)CodeUnitAt(raw, k)) }
+        return state
+    }
+
+    -CallLook(QuaxelJson& given, int args, McpReply& reply)
+    {
+        QuaxelJsonWriter request
+        Game.Begin(request, "state")
+        QuaxelJson answer
+        string raw = ""
+        string why = ""
+        if !Game.Ask(request, 30, answer, raw, why) {
+            reply.Fail(why)
+            return
+        }
+        reply.Say("state: " + StateOf(raw))
+        AddPicture(reply, Math.Clamp(given.Int(args, "shrink", 1), 1, 8))
+    }
+
+    // The game as it looks now: a PNG whole, a JPEG shrunk.
+    -AddPicture(McpReply& reply, int shrink)
+    {
+        string path = shrink == 1 ? ".duck/agent/picture.png" | ".duck/agent/picture.jpg"
+        QuaxelJsonWriter request
+        Game.Begin(request, "picture")
+        // The game runs in its folder.
+        request.String("path", path)
+        request.Int("shrink", shrink)
+        QuaxelJson answer
+        string raw = ""
+        string why = ""
+        if !Game.Ask(request, 30, answer, raw, why) { reply.Say("No picture: " + why) }
+        else if !reply.ShowFile(Game.Folder + "/" + path) { reply.Say("No picture: the game wrote none") }
+    }
+
+    // Looks back at a film, also after the game has ended.
+    -CallReview(QuaxelJson& given, int args, McpReply& reply)
+    {
+        string folder = (string)given.Text(args, "folder")
+        folder = Length(folder) > 0 ? Place(folder) | Game.FilmFolder()
+        double from = given.NumberOf(args, "from", 0.0)
+        double to = given.NumberOf(args, "to", 1000000000.0)
+        McpFilm film
+        if Length(folder) == 0 || !film.Load(folder, from, to) {
+            reply.Fail("there is no film" + (Length(folder) > 0 ? " in " + folder | "") + "; the game is filmed from its launch unless film_every is 0")
+            return
+        }
+        int have = (int)film.Frames.Len
+        if have == 0 {
+            reply.Fail("the film in " + folder + " has no pictures from then")
+            return
+        }
+        string span = QuaxelUi.FormatInt(have) + " pictures, " + QuaxelJsonWriter.FormatFixed(film.Frames[0].Seconds, 2) + "s to " + QuaxelJsonWriter.FormatFixed(film.Frames[have - 1].Seconds, 2) + "s, in " + folder
+        film.Thin(Math.Clamp(given.Int(args, "frames", 6), 1, 16))
+        reply.Say(span + ". Showing " + QuaxelUi.FormatInt((int)film.Frames.Len) + ".")
+        string [] show
+        string wanted = (string)given.Text(args, "show")
+        Words(Length(wanted) > 0 ? wanted | "player", show)
+        film.Tell(reply, show)
+    }
+
+    // Splits at spaces and commas.
+    -Words(string text, string []& words)
+    {
+        string word = ""
+        for i : (long)0; i <= Length(text); i++ {
+            int c = i < Length(text) ? (int)CodeUnitAt(text, i) | 32
+            if c != 32 && c != 44 {
+                word = word + (string)char(c)
+                continue
+            }
+            if Length(word) > 0 { words += word }
+            word = ""
+        }
+    }
+
+    // Writes what was played as a .qshot and proves that it plays by itself.
+    -CallSave(QuaxelJson& given, int args, McpReply& reply)
+    {
+        string path = Place((string)given.Text(args, "path"))
+        string note = (string)given.Text(args, "note")
+        if !QuaxelShot.EndsWith(path, ".qshot") {
+            reply.Fail("path must end in .qshot")
+            return
+        }
+        if Game.Recording.Failures() == Game.Recording.Lines.Len {
+            reply.Fail("no command has worked since the game was started, so there is nothing to save")
+            return
+        }
+        if QuaxelFiles.Exists(path) && !given.Bool(args, "replace", false) {
+            reply.Fail(path + " exists; pass replace true to write over it")
+            return
+        }
+        int failures = Game.Recording.Failures()
+        if Game.Online {
+            if McpText.Write(path, Game.Recording.Script(note, false)) { reply.Say("Saved " + path + " without " + QuaxelUi.FormatInt(failures) + " failed lines. Not replayed: a server's world does not repeat, so run it yourself before relying on it.") }
+            else { reply.Fail("cannot write " + path) }
+            return
+        }
+        // Without the failed lines first, as that is the better test. If it
+        // does not play, with them, which repeats every step.
+        string report = ""
+        for round : failures == 0 ? 1 | 0; round < 2; round++ {
+            bool exact = round == 1
+            if !McpText.Write(path, Game.Recording.Script(note, exact)) {
+                reply.Fail("cannot write " + path)
+                return
+            }
+            string log = Game.Folder + "/.duck/agent/verify.log"
+            McpProcess check
+            if !check.Start("\"" + Game.Folder + "/" + Game.Program + "\" --shot-file \"" + path + "\" --verify --hidden", Game.Folder, log) {
+                reply.Fail("Windows could not start the replay")
+                return
+            }
+            if !check.Ended(1200000) { check.Kill() }
+            if check.ExitCode() != 0 {
+                report = report + "The replay " + (exact ? "" | "without the failed lines ") + "did not pass:\n" + McpText.Tail(log, 12)
+                continue
+            }
+            reply.Say(report + "Saved " + path + ". Replayed twice by itself: both passed and matched each other at every step.")
+            if exact { CompareWithPlayed(reply) }
+            else { reply.Say("LEFT OUT, because they failed when you played them:\n" + Game.Recording.FailureList() + "So it does not play exactly as you did. If one of them shows a bug, this test does not catch it: add the line back by hand, and the test fails until the bug is fixed.") }
+            if !Game.Recording.ChecksSomething() { reply.Say("WARNING: no check or expect line held, so it tests only that its commands can be carried out. Play a check or expect and save again.") }
+            return
+        }
+        reply.Fail(report + "The script is at " + path + ". Use the game tool's replay action to run it here and see where it fails.")
+    }
+
+    -CompareWithPlayed(McpReply& reply)
+    {
+        int steps = 0
+        string what = ""
+        int at = McpRecording.FirstDifference(Game.Folder + "/.duck/agent/live.trace", Game.Folder + "/.duck/verify/run-1.trace", steps, what)
+        if at == -1 { reply.Say("It also matches what you played, for all " + QuaxelUi.FormatInt(steps) + " steps compared.") }
+        else if at >= 0 { reply.Say("It passes, but differs from what you played from step " + QuaxelUi.FormatInt(at) + ": " + what) }
+        else { reply.Say("It could not be compared with what you played.") }
+    }
+}
+
+Main(string [] args)
+{
+    McpServer server()
+    for i : 0; i + 1 < args.Len; i++ {
+        if args[i] == "--game" { server.Game.Folder = McpNative.AbsolutePath(args[i + 1]) }
+        if args[i] == "--exe" { server.Game.Program = args[i + 1] }
+        if args[i] == "--build" { server.Game.BuildCommand = args[i + 1] }
+    }
+    server.Run()
+}

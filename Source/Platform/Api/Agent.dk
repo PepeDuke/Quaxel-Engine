@@ -1,0 +1,18 @@
+// What an agent playing the game needs from the platform (Docs/Mcp.md). Only a
+// backend built with MCP has it.
+#if MCP
+{
+    QuaxelAgentPlatform
+    #{
+        bool OpenPipe(string pipeName) { return QuaxelPlatformBackend.OpenAgentPipe(pipeName) }
+        int ReadPipe(uint8* data, int capacity) { return QuaxelPlatformBackend.ReadAgentPipe(data, capacity) }
+        int WritePipe(uint8* data, int count) { return QuaxelPlatformBackend.WriteAgentPipe(data, count) }
+        // The next frame shown is written to a picture file, on another thread.
+        // The slot TakePicture will name, or -1 when too many are underway.
+        int RequestPicture(string path, int shrink) { return QuaxelPlatformBackend.RequestPicture(path, shrink) }
+        bool TakePicture(int& slot, bool& ok, int& width, int& height) { return QuaxelPlatformBackend.TakePicture(slot, ok, width, height) }
+        // Adds a line to a file, or deletes one, on that same thread.
+        Note(string path, string text) { QuaxelPictureWriter.Note(path, text) }
+        Remove(string path) { QuaxelPictureWriter.Remove(path) }
+    }
+}

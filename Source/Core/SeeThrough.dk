@@ -1,0 +1,512 @@
+// What covers a character on screen draws see-through, so the player never
+// loses sight of who matters. A game names the characters each step
+// (WatchSeeThrough) and calls StepSeeThrough; the world finds what stands
+// between them and the camera by the voxels themselves, so a gap between two
+// branches covers nothing.
+//
+// Only nodes marked as covers (SetCover) ever draw see-through: the terrain
+// marks its ground and everything placed on it. How a cover shows what is
+// behind it is the first of these that says: its node, its volume's own
+// setting (SetVolumeCover), its size. Picture only: shadows, light, collisions
+// and aim never change.
+QuaxelCover : int
+#@{
+    // Never see-through: the default for a node, and what keeps a landmark solid.
+    None,
+    // Whole up to QuaxelSeeThrough.WholeWidth wide, Window beyond.
+    Auto,
+    // The whole model goes see-through, as a tree or a stall.
+    Whole,
+    // A round window opens in it around the character, as in a house or a cliff.
+    Window
+}
+
+// How the see-through system behaves.
+QuaxelSeeThrough
+#{
+    // World units across the ground up to which a cover fades whole.
+    #float WholeWidth = 9.0
+    // The share of a covering model's pixels left out far from the character.
+    // It rises to all of them right around it (Shaders/Voxel.comp).
+    #float WholeStrength = 0.3
+    // Seconds a cover takes to fade, and how long it stays so once it covers
+    // nobody: walking past a row of posts must not flicker.
+    #float FadeSeconds = 0.2
+    #float LingerSeconds = 0.3
+    // Characters kept in sight at once: as many windows as the renderer opens.
+    #int MaxWatched = 8
+    // Points on a character looked at, and how many must be covered to begin.
+    // One covered point keeps it going.
+    #int Samples = 5
+    #int StartSamples = 2
+    // Steps between two looks at one character, and between two searches for
+    // the covers near them.
+    #int LookSteps = 4
+    #int GatherSteps = 10
+    // How far toward the camera something can stand and still cover.
+    #float Reach = 45.0
+    // Ground this far over a character's feet stays solid in a window.
+    #float GroundLip = 0.4
+}
+
+// A character kept in sight.
+QuaxelWatched
+{
+    int Node
+    // From its node to its feet.
+    vec3 Foot
+    float Height
+    // World units of the window around it.
+    float Radius
+    bool Named
+    bool Covered
+    // Seconds its window stays open yet, and how far it is (0 to 1), in what
+    // opens a window and in what fades whole.
+    float Linger
+    float Open
+    float ClearLinger
+    float Clear
+}
+
+// A cover near a watched character, in the sphere around its box.
+QuaxelCoverNear
+{
+    int Node
+    vec3 Center
+    float Reach
+}
+
+QuaxelWorld
+{
+    -QuaxelWatched [] Watched
+    -QuaxelCoverNear [] CoversNear
+    // Nodes whose fade is above zero or on its way there.
+    -int [] FadingCovers
+    -QuaxelCover [] VolumeCovers
+    -int SeeThroughTick
+
+    // Marks a node as something that draws see-through where it covers a
+    // character. Auto takes its volume's setting, then its size.
+    SetCover(int id, QuaxelCover cover)
+    {
+        if Exists(id) { Nodes[id - 1].Cover = cover }
+    }
+
+    // How every cover that shows this volume behaves, whatever its size.
+    SetVolumeCover(int volume, QuaxelCover cover)
+    {
+        if volume < 0 || volume >= Volumes.Len { return }
+        while VolumeCovers.Len <= volume { VolumeCovers += QuaxelCover.Auto }
+        VolumeCovers[volume] = cover
+    }
+
+    QuaxelCover GetVolumeCover(int volume) { return volume >= 0 && volume < VolumeCovers.Len ? VolumeCovers[volume] | QuaxelCover.Auto }
+
+    // How a node shows what is behind it: None, Whole or Window.
+    QuaxelCover CoverOf(int id)
+    {
+        if !Has(id, QuaxelComponents.Voxels) { return QuaxelCover.None }
+        return CoverSized(CoverSetting(id), VolumeModel(id))
+    }
+
+    // What the node says, or its volume where it leaves that open.
+    -QuaxelCover CoverSetting(int id)
+    {
+        QuaxelCover cover = Nodes[id - 1].Cover
+        return cover == QuaxelCover.Auto ? GetVolumeCover(VolumeOf(id)) | cover
+    }
+
+    // Auto settled by how wide the model stands on the ground.
+    -QuaxelCover CoverSized(QuaxelCover cover, mat4 model)
+    {
+        if cover != QuaxelCover.Auto { return cover }
+        float width = Math.Max(vec3(model[0]).Length(), vec3(model[2]).Length())
+        return width > QuaxelSeeThrough.WholeWidth ? QuaxelCover.Window | QuaxelCover.Whole
+    }
+
+    // Keeps the character at a node in sight for the coming step. Those named
+    // first win when there are too many.
+    bool WatchSeeThrough(int id, vec3 foot, float height, float radius)
+    {
+        if !Exists(id) || height <= 0.0 || radius <= 0.0 { return false }
+        int at = -1
+        for i : 0; i < Watched.Len; i++ {
+            if Watched[i].Node == id { at = i }
+        }
+        if at < 0 {
+            if Watched.Len >= QuaxelSeeThrough.MaxWatched { return false }
+            QuaxelWatched fresh
+            fresh.Node = id
+            Watched += fresh
+            at = (int)Watched.Len - 1
+        }
+        Watched[at].Foot = foot
+        Watched[at].Height = height
+        Watched[at].Radius = radius
+        Watched[at].Named = true
+        return true
+    }
+
+    // Everything solid again at once, as when a scene takes the camera.
+    ClearSeeThrough()
+    {
+        for id : FadingCovers {
+            Nodes[id - 1].CoverFade = 0.0
+            Nodes[id - 1].CoverLinger = 0.0
+        }
+        FadingCovers.Clear()
+        Watched.Clear()
+        CoversNear.Clear()
+        SeeThroughTick = 0
+    }
+
+    // One step: looks for what covers the characters named since the last one,
+    // and moves every fade along.
+    StepSeeThrough(float seconds)
+    {
+        if CameraNode == 0 { return }
+        QuaxelCamera camera = GetCamera(CameraNode)
+        vec3 back = camera.Forward() * -1.0
+        vec3 side = camera.Right()
+        if SeeThroughTick % QuaxelSeeThrough.GatherSteps == 0 { GatherCovers(back) }
+        for i : 0; i < Watched.Len; i++ {
+            if Watched[i].Named && (SeeThroughTick + i) % QuaxelSeeThrough.LookSteps == 0 { LookAtWatched(i, back, side) }
+        }
+        SeeThroughTick++
+        float change = seconds / QuaxelSeeThrough.FadeSeconds
+        for i : (int)Watched.Len - 1; i >= 0; i-- {
+            bool open = Watched[i].Named && Watched[i].Linger > 0.0
+            Watched[i].Open = Math.Clamp(Watched[i].Open + (open ? change | -change), 0.0, 1.0)
+            Watched[i].Linger -= seconds
+            bool clear = Watched[i].Named && Watched[i].ClearLinger > 0.0
+            Watched[i].Clear = Math.Clamp(Watched[i].Clear + (clear ? change | -change), 0.0, 1.0)
+            Watched[i].ClearLinger -= seconds
+            bool gone = !Exists(Watched[i].Node) || (!Watched[i].Named && Watched[i].Open <= 0.0 && Watched[i].Clear <= 0.0)
+            Watched[i].Named = false
+            if gone { Watched -= [i] }
+        }
+        for i : (int)FadingCovers.Len - 1; i >= 0; i-- {
+            int at = FadingCovers[i] - 1
+            bool fading = Nodes[at].CoverLinger > 0.0
+            Nodes[at].CoverFade = Math.Clamp(Nodes[at].CoverFade + (fading ? change | -change), 0.0, 1.0)
+            Nodes[at].CoverLinger -= seconds
+            if !fading && Nodes[at].CoverFade <= 0.0 { FadingCovers -= [i] }
+        }
+    }
+
+    // 0 for solid, to 1 for a model as see-through as it gets.
+    float CoverFade(int id) { return Exists(id) ? Nodes[id - 1].CoverFade | 0.0 }
+
+    // How far the window around the i-th watched character is open, 0 to 1.
+    float WindowOpen(int i) { return i >= 0 && i < Watched.Len ? Watched[i].Open | 0.0 }
+
+    // How a node placed by model draws, as QuaxelRenderer.TraceVolume takes it.
+    int TraceFade(int id, mat4 model)
+    {
+        if Nodes[id - 1].Cover == QuaxelCover.None { return 0 }
+        if Nodes[id - 1].CoverFade > 0.0 { return (int)(Nodes[id - 1].CoverFade * QuaxelSeeThrough.WholeStrength * 255.0) | 512 }
+        if !AnyWindowOpen() { return 0 }
+        return CoverSized(CoverSetting(id), model) == QuaxelCover.Window ? 256 | 0
+    }
+
+    -bool AnyWindowOpen()
+    {
+        for i : 0; i < Watched.Len; i++ {
+            if Watched[i].Open > 0.0 { return true }
+        }
+        return false
+    }
+
+    // The open windows as QuaxelRenderer.SetSeeThroughWindows takes them, for
+    // the view of viewProjection. Gives how many.
+    int SeeThroughWindows(mat4 viewProjection, float [64]& windows)
+    {
+        if Watched.Len == 0 || viewProjection.Determinant() (0.0)== 0.0 { return 0 }
+        mat4 worldFromClip = viewProjection.Inverse()
+        // World height falls along the depth of a camera that looks down.
+        float fall = worldFromClip[2][1]
+        if fall >= 0.0 { return 0 }
+        float heightScale = vec3(viewProjection[0][1], viewProjection[1][1], viewProjection[2][1]).Length()
+        float depthScale = vec3(viewProjection[0][2], viewProjection[1][2], viewProjection[2][2]).Length()
+        int count = 0
+        for i : 0; i < Watched.Len && count < QuaxelSeeThrough.MaxWatched; i++ {
+            if (Watched[i].Open <= 0.0 && Watched[i].Clear <= 0.0) || !Exists(Watched[i].Node) { continue }
+            vec3 feet = WorldPosition(Watched[i].Node) + Watched[i].Foot
+            vec4 middle = viewProjection * vec4(feet + vec3(0.0, Watched[i].Height * 0.5, 0.0), 1.0)
+            int at = 8 * count
+            windows[at] = middle.X
+            windows[at + 1] = middle.Y
+            windows[at + 2] = 1.0 / (Watched[i].Radius * heightScale)
+            windows[at + 3] = Math.Floor(Watched[i].Open * 255.0) + 256.0 * Math.Floor(Watched[i].Clear * 255.0)
+            // Just in front of the character's body.
+            windows[at + 4] = middle.Z - Watched[i].Height * 0.35 * depthScale
+            windows[at + 5] = -worldFromClip[0][1] / fall
+            windows[at + 6] = -worldFromClip[1][1] / fall
+            windows[at + 7] = (feet.Y + QuaxelSeeThrough.GroundLip - worldFromClip[3][1]) / fall
+            count++
+        }
+        return count
+    }
+
+    // Lists the covers whose sphere any line from a watched character to the
+    // camera could meet before the next gathering.
+    -GatherCovers(vec3 back)
+    {
+        CoversNear.Clear()
+        if Watched.Len == 0 { return }
+        int mask = QuaxelComponents.Transform | QuaxelComponents.Voxels
+        for id : NextWith(0, mask); id != 0; id = NextWith(id, mask) {
+            if Nodes[id - 1].Cover == QuaxelCover.None || IsHidden(id) { continue }
+            if CoverSetting(id) == QuaxelCover.None { continue }
+            mat4 model = VolumeModel(id)
+            QuaxelCoverNear near
+            near.Node = id
+            near.Center = vec3(model[3])
+            near.Reach = 0.5 * (vec3(model[0]) + vec3(model[1]) + vec3(model[2])).Length()
+            bool meets = false
+            for i : 0; i < Watched.Len && !meets; i++ {
+                // The margin is what she can walk until the next gathering.
+                vec3 feet = WorldPosition(Watched[i].Node) + Watched[i].Foot
+                meets = CoverMeets(near, feet, back, Watched[i].Height + 2.0)
+            }
+            if meets { CoversNear += near }
+        }
+    }
+
+    // Whether a cover's sphere reaches the line from a point to the camera.
+    -bool CoverMeets(QuaxelCoverNear near, vec3 from, vec3 back, float margin)
+    {
+        vec3 away = near.Center - from
+        float along = away.Dot(back)
+        float reach = near.Reach + margin
+        if along < -reach || along > QuaxelSeeThrough.Reach + reach { return false }
+        vec3 off = away - back * along
+        return off.Dot(off) <= reach * reach
+    }
+
+    // Looks from points on one character toward the camera, and has every
+    // cover in the way fade, or the character's window open, for a while.
+    -LookAtWatched(int watched, vec3 back, vec3 side)
+    {
+        if !Exists(Watched[watched].Node) { return }
+        float height = Watched[watched].Height
+        vec3 feet = WorldPosition(Watched[watched].Node) + Watched[watched].Foot
+        vec3 [5] points
+        points[0] = feet + vec3(0.0, height * 0.3, 0.0)
+        points[1] = feet + vec3(0.0, height * 0.6, 0.0)
+        points[2] = feet + vec3(0.0, height * 0.92, 0.0)
+        points[3] = points[1] + side * (height * 0.16)
+        points[4] = points[1] - side * (height * 0.16)
+        int covered = 0
+        int [] hits
+        for near : CoversNear {
+            if !Exists(near.Node) || IsHidden(near.Node) || !CoverMeets(near, points[1], back, height * 0.5) { continue }
+            int seen = CoveredPoints(near.Node, points, back)
+            if seen == 0 { continue }
+            covered |= seen
+            hits += near.Node
+        }
+        int count = 0
+        for p : 0; p < QuaxelSeeThrough.Samples; p++ { count += (covered >> p) & 1 }
+        Watched[watched].Covered = count >= (Watched[watched].Covered ? 1 | QuaxelSeeThrough.StartSamples)
+        if !Watched[watched].Covered { return }
+        for node : hits {
+            if CoverOf(node) == QuaxelCover.Window {
+                Watched[watched].Linger = QuaxelSeeThrough.LingerSeconds
+                continue
+            }
+            bool listed = false
+            for other : FadingCovers { listed = listed || other == node }
+            if !listed { FadingCovers += node }
+            Watched[watched].ClearLinger = QuaxelSeeThrough.LingerSeconds
+            Nodes[node - 1].CoverLinger = QuaxelSeeThrough.LingerSeconds
+        }
+    }
+
+    // Which of the points have one of the node's voxels between them and the
+    // camera, a bit each.
+    -int CoveredPoints(int id, vec3 [5]& points, vec3 back)
+    {
+        mat4 model = VolumeModel(id)
+        if model.Determinant() (0.0)== 0.0 { return 0 }
+        int volume = VolumeOf(id)
+        ivec3 cells = VolumeCells(volume)
+        if cells.X <= 0 { return 0 }
+        mat4 boxFromWorld = model.Inverse()
+        vec3 dims = vec3((float)cells.X, (float)cells.Y, (float)cells.Z)
+        vec3 ray = vec3(boxFromWorld * vec4(back, 0.0)) * dims
+        int seen = 0
+        for p : 0; p < QuaxelSeeThrough.Samples; p++ {
+            vec3 from = (vec3(boxFromWorld * vec4(points[p], 1.0)) + vec3(0.5, 0.5, 0.5)) * dims
+            if RayMeetsVoxels(volume, cells, from, ray) { seen |= 1 << p }
+        }
+        return seen
+    }
+
+    // Walks a ray through a grid, in cells with one world unit per step of t,
+    // leaping its empty 8, 4 and 2 cell blocks.
+    -bool RayMeetsVoxels(int volume, ivec3 cells, vec3 from, vec3 ray)
+    {
+        // Clear of the character's own body and what it leans against.
+        float t = 0.25
+        float end = QuaxelSeeThrough.Reach
+        for axis : 0; axis < 3; axis++ {
+            float size = (float)cells[axis]
+            if Math.Abs(ray[axis]) < 0.000001 {
+                if from[axis] < 0.0 || from[axis] >= size { return false }
+                continue
+            }
+            float a = (0.0 - from[axis]) / ray[axis]
+            float b = (size - from[axis]) / ray[axis]
+            t = Math.Max(t, Math.Min(a, b))
+            end = Math.Min(end, Math.Max(a, b))
+        }
+        // A nudge past each border, far below a cell.
+        float nudge = 0.0005
+        t += nudge
+        while t < end {
+            vec3 at = from + ray * t
+            int x = Math.Clamp((int)Math.Floor(at.X), 0, cells.X - 1)
+            int y = Math.Clamp((int)Math.Floor(at.Y), 0, cells.Y - 1)
+            int z = Math.Clamp((int)Math.Floor(at.Z), 0, cells.Z - 1)
+            int side = 8
+            while side > 1 && VolumeBlockOccupancy(volume, x / side * side, y / side * side, z / side * side, side) != 0 { side /= 2 }
+            if side == 1 && GetVoxel(volume, x, y, z) >= 0 { return true }
+            ivec3 low = ivec3(x / side * side, y / side * side, z / side * side)
+            float leave = end
+            for axis : 0; axis < 3; axis++ {
+                if Math.Abs(ray[axis]) < 0.000001 { continue }
+                float border = (float)(ray[axis] > 0.0 ? low[axis] + side | low[axis])
+                leave = Math.Min(leave, (border - from[axis]) / ray[axis])
+            }
+            t = Math.Max(t, leave) + nudge
+        }
+        return false
+    }
+}
+T{
+    ASmallCoverFadesWholeAndComesBack()
+    {
+        QuaxelWorld world
+        int slab = 0
+        int hero = QuaxelSeeThroughStage.Scene(world, slab, 12)
+        T.IsTrue(world.CoverOf(slab) == QuaxelCover.Whole)
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        T.AreEqual(world.CoverFade(slab), 1.0)
+        T.AreEqual(world.WindowOpen(0), 0.0)
+        // Walking out from under it: it stays a moment, then is solid again.
+        world.AttachTransform(hero, QuaxelTransform.Make(vec3(30.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)))
+        QuaxelSeeThroughStage.Steps(world, hero, 10)
+        T.AreEqual(world.CoverFade(slab), 1.0)
+        QuaxelSeeThroughStage.Steps(world, hero, 60)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+        T.AreEqual(world.TraceFade(slab, world.VolumeModel(slab)), 0)
+    }
+
+    ABigCoverOpensAWindow()
+    {
+        QuaxelWorld world
+        int slab = 0
+        int hero = QuaxelSeeThroughStage.Scene(world, slab, 24)
+        T.IsTrue(world.CoverOf(slab) == QuaxelCover.Window)
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+        T.AreEqual(world.WindowOpen(0), 1.0)
+        T.AreEqual(world.TraceFade(slab, world.VolumeModel(slab)), 256)
+        float [64] windows
+        QuaxelCamera camera = world.GetCamera(world.ActiveCamera)
+        T.AreEqual(world.SeeThroughWindows(camera.ViewProjection(vec3(20.0, 20.0, 20.0)), windows), 1)
+        // Around her, and closer to the camera than she is.
+        T.IsTrue(Math.Abs(windows[0]) < 0.01 && windows[4] > 0.0 && windows[4] < 1.0)
+    }
+
+    AGapCoversNothing()
+    {
+        QuaxelWorld world
+        int slab = 0
+        int hero = QuaxelSeeThroughStage.Scene(world, slab, 12)
+        int volume = world.VolumeOf(slab)
+        // The line to the camera passes the slab's middle.
+        for x : 1; x < 11; x++ { for z : 1; z < 11; z++ { world.SetVoxel(volume, x, 3, z, -1) } }
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+    }
+
+    WhatIsNotACoverStaysSolid()
+    {
+        QuaxelWorld world
+        int slab = 0
+        int hero = QuaxelSeeThroughStage.Scene(world, slab, 12)
+        world.SetCover(slab, QuaxelCover.None)
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+        // A volume's own setting speaks where the node leaves it open.
+        world.SetCover(slab, QuaxelCover.Auto)
+        world.SetVolumeCover(world.VolumeOf(slab), QuaxelCover.None)
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+        world.SetVolumeCover(world.VolumeOf(slab), QuaxelCover.Window)
+        T.IsTrue(world.CoverOf(slab) == QuaxelCover.Window)
+        // The node's word is the last one.
+        world.SetCover(slab, QuaxelCover.Whole)
+        T.IsTrue(world.CoverOf(slab) == QuaxelCover.Whole)
+    }
+
+    ClearingAndLosingHerMakesItSolid()
+    {
+        QuaxelWorld world
+        int slab = 0
+        int hero = QuaxelSeeThroughStage.Scene(world, slab, 12)
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        world.ClearSeeThrough()
+        T.AreEqual(world.CoverFade(slab), 0.0)
+        QuaxelSeeThroughStage.Steps(world, hero, 30)
+        T.AreEqual(world.CoverFade(slab), 1.0)
+        world.DestroyNode(hero)
+        QuaxelSeeThroughStage.Steps(world, hero, 60)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+        // A cover that goes away takes its fade with it.
+        world.DestroyNode(slab)
+        QuaxelSeeThroughStage.Steps(world, 0, 5)
+        T.AreEqual(world.CoverFade(slab), 0.0)
+    }
+}
+
+// What the tests above play out on.
+QuaxelSeeThroughStage
+#{
+    // A camera at the hub's angle, a character at the origin and a slab of
+    // voxels between them.
+    int Scene(QuaxelWorld& world, int& slab, int width)
+    {
+        int eye = world.CreateNode()
+        world.AttachTransform(eye, QuaxelTransform.Make(vec3(20.0, 20.0, 20.0), vec3(1.0, 1.0, 1.0)))
+        QuaxelCamera camera
+        camera.Direction = vec3(-1.0, -1.0, -1.0)
+        camera.Up = vec3(0.0, 1.0, 0.0)
+        camera.FrameHalfWidth = 16.0
+        camera.FrameHalfHeight = 9.0
+        camera.Near = -40.0
+        camera.Far = 80.0
+        camera.UpdateBounds(1600, 900)
+        world.AttachCamera(eye, camera)
+        world.SetActiveCamera(eye)
+        int hero = world.CreateNode()
+        world.AttachTransform(hero, QuaxelTransform.Make(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)))
+        int volume = world.CreateVolume(width, 8, width)
+        for x : 0; x < width; x++ { for z : 0; z < width; z++ { world.SetVoxel(volume, x, 3, z, 0x40A040) } }
+        slab = world.CreateNode()
+        world.AttachTransform(slab, QuaxelTransform.Make(vec3(4.0, 5.0, 4.0), vec3(0.5, 0.5, 0.5)))
+        world.AttachVoxels(slab, volume)
+        world.SetCover(slab, QuaxelCover.Auto)
+        return hero
+    }
+
+    Steps(QuaxelWorld& world, int hero, int count)
+    {
+        for i : 0; i < count; i++ {
+            if hero != 0 { world.WatchSeeThrough(hero, vec3(0.0, 0.0, 0.0), 2.0, 2.5) }
+            world.StepSeeThrough(1.0 / 60.0)
+        }
+    }
+}

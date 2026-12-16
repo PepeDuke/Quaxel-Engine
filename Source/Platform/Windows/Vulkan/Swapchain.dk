@@ -3,6 +3,7 @@ QuaxelVulkan
     -ReleaseTargets()
     {
         ReleaseCapture()
+        ReleasePicture()
         ReleaseStorage(Output)
         int i = 0
         while i < ImageCount {
@@ -187,8 +188,7 @@ QuaxelVulkan
         if Vk.GetSwapchainImagesKHR(Device, Chain, &count, &handles[0]) != 0 || count == 0 { return false }
         ImageCount = count
         if ComputeFrame {
-            // Per pixel: color, then depth, then a packed world normal.
-            if !CreateStorage((long)Extent.width * Extent.height * 12, 3, 1, Output) { return false }
+            if !CreateStorage(OutputBytes(Extent.width, Extent.height), 3, 1, Output) { return false }
         } else {
             if !CreateDepthTarget() || !CreatePass() || !CreatePipeline() { return false }
         }

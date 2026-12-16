@@ -1,0 +1,62 @@
+// What a tool gives back: texts and pictures, in the order they were added.
+McpReplyPart
+{
+    string Text
+    // A picture file instead.
+    string Picture
+}
+
+McpReply
+{
+    bool Failed
+    -McpReplyPart [] Parts
+
+    Say(string text)
+    {
+        McpReplyPart part
+        part.Text = text
+        Parts += part
+    }
+
+    Fail(string text)
+    {
+        Say(text)
+        Failed = true
+    }
+
+    // False when there is no such picture.
+    bool ShowFile(string path)
+    {
+        if !QuaxelFiles.Exists(path) { return false }
+        McpReplyPart part
+        part.Picture = path
+        Parts += part
+        return true
+    }
+
+    Write(QuaxelJsonWriter& out)
+    {
+        out.BeginArray("content")
+        for part : Parts {
+            out.BeginObject("")
+            uint8 [] bytes
+            if Length(part.Picture) > 0 && QuaxelFiles.ReadBytes(part.Picture, bytes) {
+                out.String("type", "image")
+                out.String("mimeType", QuaxelShot.EndsWith(part.Picture, ".png") ? "image/png" | "image/jpeg")
+                // Put between the quotes byte by byte: as text it would be copied over and over.
+                out.String("data", "")
+                out.Bytes--
+                uint8 [] packed
+                McpPicture.Base64(bytes, packed)
+                for b : packed { out.Bytes += b }
+                out.Bytes += (uint8)34
+            } else {
+                out.String("type", "text")
+                out.String("text", Length(part.Picture) > 0 ? "(a picture could not be read)" | part.Text)
+            }
+            out.EndObject()
+        }
+        out.EndArray()
+        out.Bool("isError", Failed)
+    }
+}

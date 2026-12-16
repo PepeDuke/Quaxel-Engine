@@ -106,9 +106,12 @@ EM_JS(void, qx_bounds, (int handle, int low, int high), {
 EM_JS(int, qx_begin, (const float *matrix), {
     return Quaxel.graphics.begin(matrix ? HEAPF32.subarray(Number(matrix)/4,Number(matrix)/4+16) : null);
 });
-EM_JS(int, qx_trace, (int handle,const float *matrix,float l,float t,float r,float b,const float *axes), {
+EM_JS(int, qx_trace, (int handle,const float *matrix,float l,float t,float r,float b,const float *axes,int fade), {
     return Quaxel.graphics.trace(handle,HEAPF32.slice(Number(matrix)/4,Number(matrix)/4+16),
-        l,t,r,b,HEAPF32.slice(Number(axes)/4,Number(axes)/4+9));
+        l,t,r,b,HEAPF32.slice(Number(axes)/4,Number(axes)/4+9),fade);
+});
+EM_JS(void, qx_windows, (const float *data,int count), {
+    Quaxel.graphics.windows=HEAPF32.slice(Number(data)/4,Number(data)/4+Math.min(count,8)*8);
 });
 EM_JS(int, qx_point, (const float *data), {
     Quaxel.graphics.points.push(HEAPF32.slice(Number(data)/4,Number(data)/4+8));

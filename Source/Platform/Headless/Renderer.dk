@@ -23,8 +23,9 @@ QuaxelPlatformBackend
     int MapVolume(int previous, int words, void*& mapped) { return -1 }
     UnmapVolume(int handle) {  }
     SetVolumeBounds(int handle, int low, int high) {  }
+    SetSeeThroughWindows(void* data, int count) {  }
     bool BeginVoxelFrame() { return false }
-    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes)
+    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes, int fade)
     {
         return false
     }

@@ -1,6 +1,17 @@
 version = 1
 references = ["Quaxel.dkp"]
 
+# MCP lets Claude play a running game (Docs/Mcp.md). Only the Windows client has
+# it; a source file tests it with #if, so every project of these sources names it.
+[defines]
+MCP = false
+
+[defines.debug]
+MCP = true
+
+[defines.playtest]
+MCP = true
+
 [project]
 name = "QuaxelWindows"
 kind = "library"
@@ -16,7 +27,7 @@ depends = ["quaxel_core", "quaxel_platform", "quaxel_net_shared"]
 
 [modules.quaxel_platform_backend]
 sources = ["Source/Platform/Windows/**/*.dk", "Tests/VoxelGpu.dk"]
-libraries = ["Kernel32", "User32", "Winmm", ".duck/vulkan/vulkan-1.lib"]
+libraries = ["Kernel32", "User32", "Winmm", "gdiplus", ".duck/vulkan/vulkan-1.lib"]
 
 [modules.quaxel_net_client]
 sources = ["Source/Net/Client/**/*.dk"]

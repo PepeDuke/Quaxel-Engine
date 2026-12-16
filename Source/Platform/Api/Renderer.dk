@@ -36,13 +36,21 @@ QuaxelRenderer
     // The volume's occupied bricks, packed x | y << 10 | z << 20: the first
     // and one past the last. Lets traces skip empty space; optional.
     SetVolumeBounds(int handle, int low, int high) { QuaxelPlatformBackend.SetVolumeBounds(handle, low, high) }
+    // The round windows of the next frame, at most 8, before it begins. Each is
+    // 8 floats: center x and y in clip space, 1 / radius in clip height,
+    // its two strengths (first + 256 * second, each 0 to 255), the clip depth of what it shows, and a, b, c of the
+    // depth a * x + b * y + c that the ground it keeps lies at.
+    SetSeeThroughWindows(void* data, int count) { QuaxelPlatformBackend.SetSeeThroughWindows(data, count) }
     bool BeginVoxelFrame() { return QuaxelPlatformBackend.BeginVoxelFrame() }
     // Writes albedo, ambient occlusion, depth and normal for each pixel the
     // volume wins. Axes points at 9 floats: the world normals of the volume's
-    // +X, +Y and +Z faces.
-    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes)
+    // +X, +Y and +Z faces. Fade makes it see-through in a fine pixel
+    // pattern: its low byte is how much of it to leave out (255 is all), and
+    // 256 lets this frame's see-through windows cut into it at their first
+    // strength, 512 at their second. 0 is solid.
+    bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes, int fade)
     {
-        return QuaxelPlatformBackend.TraceVolume(handle, boxFromClip, left, top, right, bottom, axes)
+        return QuaxelPlatformBackend.TraceVolume(handle, boxFromClip, left, top, right, bottom, axes, fade)
     }
     // After tracing, lists the volumes that block sunlight, then lights the
     // frame once before drawing UI. BoxFromWorld and worldFromClip point at 16

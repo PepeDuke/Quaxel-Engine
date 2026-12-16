@@ -1,0 +1,202 @@
+// The Windows calls the bridge needs: its own standard streams, the game's
+// process and log, and the client end of the game's named pipe.
+
+McpStartupInfo
+{
+    uint Size
+    void* Reserved
+    void* Desktop
+    void* Title
+    uint X
+    uint Y
+    uint Width
+    uint Height
+    uint Columns
+    uint Rows
+    uint Fill
+    uint Flags
+    uint16 Show
+    uint16 ExtraSize
+    void* Extra
+    void* Input
+    void* Output
+    void* Error
+}
+
+McpProcessInfo
+{
+    void* Process
+    void* Thread
+    uint ProcessId
+    uint ThreadId
+}
+
+McpSecurity
+{
+    uint Size
+    void* Descriptor
+    int Inherit
+}
+
+McpNative
+#{
+    extern "C" void* StdHandle(uint which) = "GetStdHandle"
+    extern "C" int SetHandleFlags(void* handle, uint mask, uint flags) = "SetHandleInformation"
+    extern "C" void* OpenFile(string path, uint access, uint share, void* security, uint create, uint flags, void* template) = "CreateFileW"
+    extern "C" int ReadHandle(void* handle, void* data, uint size, uint& done, void* overlapped) = "ReadFile"
+    extern "C" int WriteHandle(void* handle, void* data, uint size, uint& done, void* overlapped) = "WriteFile"
+    extern "C" int PeekPipe(void* pipe, void* data, uint size, void* got, uint& waiting, void* left) = "PeekNamedPipe"
+    extern "C" int CloseHandle(void* handle) = "CloseHandle"
+    extern "C" int CreateProcess(void* app, void* command, void* processSecurity, void* threadSecurity, int inherit, uint flags, void* environment, string folder, void* startup, void* info) = "CreateProcessW"
+    extern "C" uint WaitFor(void* handle, uint milliseconds) = "WaitForSingleObject"
+    extern "C" int ExitCodeOf(void* process, uint& code) = "GetExitCodeProcess"
+    extern "C" int Terminate(void* process, uint code) = "TerminateProcess"
+    extern "C" uint64 Ticks() = "GetTickCount64"
+    extern "C" uint OwnId() = "GetCurrentProcessId"
+    extern "C" uint FullPath(string path, uint size, void* buffer, void* filePart) = "GetFullPathNameW"
+    extern "C" int DupFd(int fd) = "_dup"
+    extern "C" int DupFdTo(int from, int to) = "_dup2"
+    extern "C" void* HandleOfFd(int fd) = "_get_osfhandle"
+}
+
+// The bridge's own streams. Claude reads messages from standard output, so
+// anything printed goes to standard error instead.
+McpStreams
+{
+    -void* Input
+    -void* Output
+    -uint8 [] Waiting
+
+    Open()
+    {
+        Input = McpNative.StdHandle(0xFFFFFFF6)
+        Output = McpNative.HandleOfFd(McpNative.DupFd(1))
+        McpNative.DupFdTo(2, 1)
+        // The game must not keep them open after the bridge has gone.
+        McpNative.SetHandleFlags(Input, 1, 0)
+        McpNative.SetHandleFlags(Output, 1, 0)
+    }
+
+    // The next line, waiting for it. False once Claude has closed the stream.
+    bool ReadLine(uint8 []& line)
+    {
+        line.Clear()
+        int from = 0
+        while true {
+            for i : from; i < Waiting.Len; i++ {
+                if Waiting[i] != (uint8)10 { continue }
+                for k : 0; k < i; k++ { line += Waiting[k] }
+                uint8 [] rest
+                for k : i + 1; k < Waiting.Len; k++ { rest += Waiting[k] }
+                Waiting.Clear()
+                for b : rest { Waiting += b }
+                return true
+            }
+            from = (int)Waiting.Len
+            uint8 [4096] chunk
+            uint got = 0
+            if McpNative.ReadHandle(Input, &chunk[0], 4096, got, null) == 0 || got == 0 { return false }
+            for k : 0; k < (int)got; k++ { Waiting += chunk[k] }
+        }
+        return false
+    }
+
+    // Writes bytes as one line.
+    Write(uint8 []& bytes)
+    {
+        McpNative.WriteLine(Output, bytes)
+    }
+}
+
+McpNative
+#{
+    // The path from the drive on, as the game runs in another folder than the bridge.
+    string AbsolutePath(string path)
+    {
+        uint16 [1024] buffer
+        int length = (int)FullPath(path, 1024, &buffer[0], null)
+        if length <= 0 || length >= 1024 { return path }
+        string out = ""
+        for i : 0; i < length; i++ { out = out + (string)char((int)buffer[i] == 92 ? 47 | (int)buffer[i]) }
+        return out
+    }
+
+    // All the bytes and a newline. False when the other end has gone.
+    bool WriteLine(void* handle, uint8 []& bytes)
+    {
+        int at = 0
+        int total = (int)bytes.Len + 1
+        while at < total {
+            uint8 [4096] chunk
+            int count = Math.Min(4096, total - at)
+            for i : 0; i < count; i++ { chunk[i] = at + i < bytes.Len ? bytes[at + i] | (uint8)10 }
+            uint done = 0
+            if WriteHandle(handle, &chunk[0], (uint)count, done, null) == 0 { return false }
+            at += (int)done
+        }
+        return true
+    }
+}
+
+// A program the bridge started, its output going to a log file.
+McpProcess
+{
+    -void* Handle
+
+    ~McpProcess() { Forget() }
+
+    bool Start(string command, string folder, string logPath)
+    {
+        Forget()
+        McpSecurity security
+        security.Size = 24
+        security.Inherit = 1
+        // Readable while the program writes it; replaces the last one.
+        void* log = McpNative.OpenFile(logPath, 0x40000000, 3, &security, 2, 0x80, null)
+        if (long)log == (long)-1 { return false }
+        // Windows may write to the command line, so it gets its own copy.
+        uint16 [8192] text
+        int length = Math.Min((int)Length(command), 8190)
+        for i : 0; i < length; i++ { text[i] = (uint16)CodeUnitAt(command, i) }
+        McpStartupInfo startup
+        startup.Size = 104
+        startup.Flags = 0x100 // STARTF_USESTDHANDLES
+        startup.Output = log
+        startup.Error = log
+        McpProcessInfo info
+        int made = McpNative.CreateProcess(null, &text[0], null, null, 1, 0x08000000, null, folder, &startup, &info) // CREATE_NO_WINDOW
+        McpNative.CloseHandle(log)
+        if made == 0 { return false }
+        McpNative.CloseHandle(info.Thread)
+        Handle = info.Process
+        return true
+    }
+
+    bool Started() { return Handle != null }
+
+    // Waits up to this long for it to end. True when it has.
+    bool Ended(int milliseconds)
+    {
+        return Handle == null || McpNative.WaitFor(Handle, (uint)milliseconds) == (uint)0
+    }
+
+    int ExitCode()
+    {
+        uint code = 0
+        if Handle == null || McpNative.ExitCodeOf(Handle, code) == 0 { return -1 }
+        return code > (uint)2147483647 ? -(int)(uint.Max - code) - 1 | (int)code
+    }
+
+    Kill()
+    {
+        if Handle == null { return }
+        McpNative.Terminate(Handle, 1)
+        McpNative.WaitFor(Handle, 5000)
+    }
+
+    Forget()
+    {
+        if Handle != null { McpNative.CloseHandle(Handle) }
+        Handle = null
+    }
+}

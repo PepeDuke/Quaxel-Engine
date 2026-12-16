@@ -174,6 +174,11 @@ QuaxelNode
     bool Hidden
     // This node and its descendants let effect particles pass through.
     bool IgnoresEffects
+    // Whether and how it draws see-through where it covers a watched character,
+    // how far it has faded (0 to 1) and for how long yet (SeeThrough.dk).
+    QuaxelCover Cover
+    float CoverFade
+    float CoverLinger
     // Destruction ECS attachment policy and local voxel anchors.
     QuaxelAttachBreakPolicy BreakPolicy
     bool HasVoxelAnchor
@@ -1814,6 +1819,10 @@ QuaxelGameInstance
     // time, so animators the game keeps itself (world.AdvanceKept) stay in
     // step with the nodes that show them.
     AnimationsAdvanced(QuaxelWorld& world, float deltaSeconds) {}
+
+    // Writes the game's state as members of the open JSON object, for a tool
+    // that plays the game without seeing it (Docs/Mcp.md). Called only then.
+    DescribeState(QuaxelWorld& world, QuaxelJsonWriter& out) {}
 
     // While true the engine holds animations and effects still. FixedStep
     // still runs, so the game can read the keys that unpause it.

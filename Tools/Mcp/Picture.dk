@@ -1,0 +1,33 @@
+// Pictures as the text MCP sends them in.
+McpPicture
+#{
+    Base64(uint8 []& bytes, uint8 []& out)
+    {
+        uint8 [] letters
+        QuaxelBytes.AppendText(letters, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        int length = (int)bytes.Len
+        for i : 0; i < length; i += 3 {
+            int group = (int)bytes[i] << 16
+            if i + 1 < length { group = group | ((int)bytes[i + 1] << 8) }
+            if i + 2 < length { group = group | (int)bytes[i + 2] }
+            out += letters[(group >> 18) & 63]
+            out += letters[(group >> 12) & 63]
+            out += i + 1 < length ? letters[(group >> 6) & 63] | (uint8)61
+            out += i + 2 < length ? letters[group & 63] | (uint8)61
+        }
+    }
+}
+T{
+    Base64PadsShortGroups()
+    {
+        string [] plain = {"", "f", "fo", "foo", "foob"}
+        string [] packed = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="}
+        for i : 0; i < plain.Len; i++ {
+            uint8 [] bytes
+            uint8 [] out
+            QuaxelBytes.AppendText(bytes, plain[i])
+            McpPicture.Base64(bytes, out)
+            T.IsTrue(QuaxelBytes.ToText(out) == packed[i])
+        }
+    }
+}

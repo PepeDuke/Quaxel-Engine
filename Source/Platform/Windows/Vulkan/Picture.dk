@@ -1,0 +1,154 @@
+// Pictures of the running window: a frame's finished pixels, copied by the GPU
+// to memory the CPU can read and written to a file by QuaxelPictureWriter. The
+// game never waits for either: the copy is picked up a frame or two later, when
+// the GPU has finished it. Unlike EnableCapture it leaves the window's own
+// targets alone. Only with MCP (Docs/Mcp.md); without it the frame's calls do
+// nothing.
+#if MCP
+{
+    QuaxelPictureStage : byte
+    #@{
+        Free, Wanted, Copied, Writing
+    }
+
+    QuaxelPictureSlot
+    {
+        QuaxelPictureStage Stage
+        string Path
+        int Shrink
+        // The submission that copies it.
+        long Serial
+        VkStorage Staging
+        void* Mapped
+        int Width
+        int Height
+    }
+}
+
+QuaxelVulkan
+#{
+    #if MCP
+    {
+        // Enough that a slow disk costs a film some pictures, not the game a frame.
+        -QuaxelPictureSlot [] Pictures
+        -QuaxelPictureDone [] PicturesDone
+
+        // Keeps the next frame shown as a picture file. The slot to look for in
+        // TakePicture, or -1 when all are busy.
+        int RequestPicture(string path, int shrink)
+        {
+            while Pictures.Len < 4 {
+                QuaxelPictureSlot slot
+                Pictures += slot
+            }
+            for i : 0; i < Pictures.Len; i++ {
+                if Pictures[i].Stage != QuaxelPictureStage.Free { continue }
+                Pictures[i].Stage = QuaxelPictureStage.Wanted
+                Pictures[i].Path = path
+                Pictures[i].Shrink = shrink
+                return (int)i
+            }
+            return -1
+        }
+
+        // The next picture that has been written.
+        bool TakePicture(int& slot, bool& ok, int& width, int& height)
+        {
+            CollectPictures(false)
+            if PicturesDone.Len == 0 { return false }
+            slot = PicturesDone[0].Slot
+            ok = PicturesDone[0].Ok
+            width = PicturesDone[0].Width
+            height = PicturesDone[0].Height
+            PicturesDone -= [0]
+            return true
+        }
+
+        -CollectPictures(bool wait)
+        {
+            QuaxelPictureDone done
+            while QuaxelPictureWriter.Take(done, wait) {
+                Pictures[done.Slot].Stage = QuaxelPictureStage.Free
+                PicturesDone += done
+                if wait { return }
+            }
+        }
+
+        // After CopyVoxelFrame, which left the output ready to be copied from.
+        -bool CopyPicture()
+        {
+            bool copied = false
+            for i : 0; i < Pictures.Len; i++ {
+                if Pictures[i].Stage != QuaxelPictureStage.Wanted { continue }
+                if Pictures[i].Mapped == null || Pictures[i].Width != Extent.width || Pictures[i].Height != Extent.height {
+                    // A free slot is used by neither the GPU nor the writer.
+                    ReleasePictureSlot((int)i)
+                    long bytes = (long)Extent.width * Extent.height * 4
+                    VkStorage staging
+                    // Cached where possible: the CPU reads other memory very slowly.
+                    if !CreatePreferredStorage(bytes, 2, 6, 8, staging) { return false }
+                    void* mapped = null
+                    Pictures[i].Staging = staging
+                    if Vk.MapMemory(Device, staging.Memory, 0, bytes, 0, &mapped) != 0 { return false }
+                    Pictures[i].Mapped = mapped
+                    Pictures[i].Width = Extent.width
+                    Pictures[i].Height = Extent.height
+                }
+                VkBufferCopy region
+                region.bytes = (long)Extent.width * Extent.height * 4
+                Vk.CmdCopyBuffer(Command, Output.Buffer, Pictures[i].Staging.Buffer, 1, &region)
+                Pictures[i].Serial = SubmitSerial + 1
+                Pictures[i].Stage = QuaxelPictureStage.Copied
+                copied = true
+            }
+            if copied { MemoryBarrier(0x1000, 0x1000, 0x4000, 0x2000) } // TRANSFER write -> HOST read
+            return true
+        }
+
+        // Hands the copies the GPU has finished to the writer.
+        -WritePictures()
+        {
+            for i : 0; i < Pictures.Len; i++ {
+                if Pictures[i].Stage != QuaxelPictureStage.Copied || Pictures[i].Serial > CompletedSerial { continue }
+                QuaxelPictureJob job
+                job.Slot = (int)i
+                job.Pixels = (long)Pictures[i].Mapped
+                job.Width = Pictures[i].Width
+                job.Height = Pictures[i].Height
+                job.Bgra = Format == 50 || Format == 44
+                job.Shrink = Pictures[i].Shrink
+                job.Png = job.Shrink <= 1
+                Pictures[i].Stage = QuaxelPictureStage.Writing
+                QuaxelPictureWriter.Write(job, Pictures[i].Path)
+            }
+        }
+
+        // The device must be idle, so every copy is finished.
+        -ReleasePicture()
+        {
+            CompletedSerial = Math.Max(CompletedSerial, SubmitSerial)
+            WritePictures()
+            for i : 0; i < Pictures.Len; i++ {
+                while Pictures[i].Stage == QuaxelPictureStage.Writing { CollectPictures(true) }
+                ReleasePictureSlot((int)i)
+            }
+        }
+
+        -ReleasePictureSlot(int i)
+        {
+            if Pictures[i].Staging.Memory != 0 && Pictures[i].Mapped != null { Vk.UnmapMemory(Device, Pictures[i].Staging.Memory) }
+            Pictures[i].Mapped = null
+            VkStorage staging = Pictures[i].Staging
+            if staging.Buffer != 0 { ReleaseStorage(staging) }
+            Pictures[i].Staging = staging
+            Pictures[i].Width = 0
+            Pictures[i].Height = 0
+        }
+    }
+    #else
+    {
+        -bool CopyPicture() { return true }
+        -WritePictures() {}
+        -ReleasePicture() {}
+    }
+}

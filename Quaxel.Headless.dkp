@@ -1,6 +1,11 @@
 version = 1
 references = ["Quaxel.dkp"]
 
+# MCP lets Claude play a running game (Docs/Mcp.md). Only the Windows client has
+# it; a source file tests it with #if, so every project of these sources names it.
+[defines]
+MCP = false
+
 [project]
 name = "QuaxelHeadless"
 kind = "library"

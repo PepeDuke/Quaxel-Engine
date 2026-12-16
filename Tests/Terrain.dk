@@ -558,6 +558,53 @@ T{
         T.IsTrue(terrain.IsReady(far))
     }
 
+    // Ground expected somewhere else is built there, hidden, while what is
+    // shown here stays; the jump then builds nothing, and it is the same ground.
+    ExpectedGroundIsReadyBeforeTheJump()
+    {
+        QuaxelTerrainConfig config
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        vec3 home = vec3(0.0, 0.0, 0.0)
+        T.IsTrue(terrain.Configure(config) && terrain.Start(world, home))
+        for settle : 0; settle < 400; settle++ { T.IsTrue(terrain.Stream(world, home, 1000000)) }
+        int nodes = world.NodeCount
+        vec3 far = vec3(160.0, 0.0, 160.0)
+        for step : 0; step < 180; step++ {
+            terrain.Expect(far)
+            T.IsTrue(terrain.Stream(world, home, 15000))
+            T.IsTrue(terrain.IsReady(home))
+        }
+        for z : 9; z <= 11; z++ {
+            for x : 9; x <= 11; x++ { T.AreEqual(terrain.ChunkState(x, z), QuaxelTerrainChunkState.Loaded) }
+        }
+        T.AreEqual(world.NodeCount, nodes)
+        // Changing her mind lets it go again, and the rings here come back.
+        terrain.ExpectNothing()
+        for settle : 0; settle < 400; settle++ { T.IsTrue(terrain.Stream(world, home, 1000000)) }
+        T.AreEqual(terrain.ChunkState(10, 10), QuaxelTerrainChunkState.Empty)
+        T.AreEqual(terrain.ChunkState(-3, 0), QuaxelTerrainChunkState.Loaded)
+        T.AreEqual(terrain.ChunkState(-4, 0), QuaxelTerrainChunkState.Generated)
+        for step : 0; step < 180; step++ {
+            terrain.Expect(far)
+            T.IsTrue(terrain.Stream(world, home, 15000))
+        }
+        terrain.ExpectNothing()
+        int built = terrain.Stats.Generated
+        // No budget: only what the jump forces.
+        T.IsTrue(terrain.Stream(world, far, 0))
+        T.AreEqual(terrain.Stats.Generated, built)
+        QuaxelWorld otherWorld()
+        QuaxelTerrain other()
+        T.IsTrue(other.Configure(config) && other.Start(otherWorld, far))
+        for z : 9; z <= 11; z++ {
+            for x : 9; x <= 11; x++ {
+                T.AreEqual(terrain.ChunkState(x, z), QuaxelTerrainChunkState.Shown)
+                T.AreEqual(terrain.HashChunk(world, x, z), other.HashChunk(otherWorld, x, z))
+            }
+        }
+    }
+
     // StreamFor works by the clock: a short slice stops soon after its time,
     // and repeated slices build the same ground unit streaming would, with
     // the stage times counted in Stats. The clock here is a fake one that

@@ -133,6 +133,7 @@ class BrowserGraphics {
         this.casters=[];
         this.traces=[];
         this.draws=[];
+        this.windows=new Float32Array(0);
         this.capacity=0;
     }
     async initialize(fetchOk,fail) {
@@ -208,7 +209,7 @@ class BrowserGraphics {
         this.uniforms=new FrameUniforms(this.device);
         this.sunMap=this.depth(1024,1024,'Sun shadows');
         this.pointMap=this.depth(384,2048,'Point shadows');
-        this.frameData=new Float32Array(308);
+        this.frameData=new Float32Array(372);
         this.frameBuffer=this.device.createBuffer({size:this.frameData.byteLength,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
         this.frameGroup=this.device.createBindGroup({layout:this.frameLayout,entries:[
             {binding:0,resource:{buffer:this.frameBuffer}},{binding:1,resource:this.sunMap.createView()},{binding:2,resource:this.pointMap.createView()}
@@ -248,9 +249,9 @@ class BrowserGraphics {
         this.sceneDrawn=false;
         return 1;
     }
-    trace(handle,matrix,l,t,r,b,axes) {
+    trace(handle,matrix,l,t,r,b,axes,fade) {
         const {width,height}=this.scene,x=Math.floor(l*width),y=Math.floor(t*height);
-        this.traces.push({handle,matrix,axes,rect:[x,y,Math.ceil(r*width)-x,Math.ceil(b*height)-y],
+        this.traces.push({handle,matrix,axes,fade,rect:[x,y,Math.ceil(r*width)-x,Math.ceil(b*height)-y],
             viewport:[0,0,width,height],mode:0});
         return 1;
     }
@@ -263,7 +264,7 @@ class BrowserGraphics {
         pass.setPipeline(shadow?this.shadow:this.voxel);
         if (!shadow) pass.setBindGroup(1,this.frameGroup);
         for(const item of items) {
-            const {handle,matrix,axes,viewport,rect,mode}=item;
+            const {handle,matrix,axes,viewport,rect,mode,fade}=item;
             if (rect[2]<=0 || rect[3]<=0) continue;
             const record=this.uniforms.allocate(),floats=record.floats,at=record.at;
             if (item.lightFromBox) multiplyInto(floats,at,item.lightFromBox,matrix);
@@ -274,6 +275,7 @@ class BrowserGraphics {
             const bounds=this.bounds.get(handle);
             record.ints[at+33]=bounds?bounds[0]:0;
             record.ints[at+34]=bounds?bounds[1]:0;
+            record.ints[at+35]=fade??0;
             const volume=this.volumes.get(handle);
             let group=volume.groups.get(record.buffer);
             if (!group) {
@@ -299,6 +301,8 @@ class BrowserGraphics {
         const count=Math.min(this.points.length,32);
         for(let i=0;i<count;i++) data.set(this.points[i],48+i*8);
         data[304]=sun.bias; ints[305]=count; ints[306]=Number(this.casters.length>0);
+        // The see-through windows this frame's volumes may open.
+        ints[307]=this.windows.length/8; data.set(this.windows,308);
         this.device.queue.writeBuffer(this.frameBuffer,0,data);
         this.renderPass(this.sceneDepth,this.traces,false,'scene');
         this.sceneDrawn=true;

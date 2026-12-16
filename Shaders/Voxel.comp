@@ -5,16 +5,24 @@ layout(push_constant) uniform Params {
     ivec2 extent;
     ivec2 start;
     int base;  // First word of the volume in the buffer: 0, or an effect slot.
-    // World normals of the box's +X, +Y and +Z faces, three floats each.
-    float axes[9];
+    // World normals of the box's +X, +Y and +Z faces, as signed bytes.
+    uint axes[3];
     // Occupied bricks, packed x | y << 10 | z << 20: the first brick and one
     // past the last. high == 0 means the whole grid, as for effects.
     int low;
     int high;
+    // How see-through the volume is (QuaxelRenderer.TraceVolume): the low byte
+    // is how much of it to leave out, the next how many see-through windows cut
+    // into it, at their second strength where bit 16 is set. 0 for a solid volume.
+    int fade;
 } pc;
 // Per pixel: albedo RGB with ambient occlusion in the top byte, then depth,
 // then the world normal as signed bytes. VoxelLight.comp turns it into color.
+// After them come the frame's see-through windows, WINDOW_WORDS floats each:
+// center in clip space, 1 / radius in clip height, both strengths (first + 256 *
+// second, each 0 to 255), the depth of what the window shows, then a, b and c of the ground plane's depth a*x + b*y + c.
 layout(set=0,binding=0,std430) buffer Output { uint frame[]; };
+const int WINDOW_WORDS = 8;
 layout(set=1,binding=0,std430) readonly buffer Grid { int words[]; };
 // A brick payload is 16 occupancy words, one bit per cell in Morton order,
 // followed by 512 color words. The directory offset points at the mask.
@@ -69,11 +77,46 @@ float occlusion(ivec3 hit, ivec3 n, ivec3 u, ivec3 v, vec2 f) {
     return mix(mix(corner.x, corner.y, f.x), mix(corner.z, corner.w, f.x), f.y);
 }
 
-vec3 axis(int a) { return vec3(pc.axes[3 * a], pc.axes[3 * a + 1], pc.axes[3 * a + 2]); }
+vec3 axis(int a) { return unpackSnorm4x8(pc.axes[a]).xyz; }
+
+// The 8x8 ordered dither: which share of the pixels this one is left out at.
+float ditherLevel(ivec2 p) {
+    int order = 0;
+    for (int i = 0; i < 3; ++i) {
+        int x = (p.x >> i) & 1, y = (p.y >> i) & 1;
+        order |= (((x ^ y) << 1) | y) << (4 - 2 * i);
+    }
+    return (float(order) + 0.5) / 64.0;
+}
+
+// The depth a windowed volume starts at in this pixel: 0, or behind everything
+// between the camera and what a window shows, down to just above its ground.
+float windowCut(vec2 xy, float level) {
+    float cut = 0.0;
+    int count = (pc.fade >> 8) & 255;
+    for (int i = 0; i < count; ++i) {
+        int at = 3 * pc.extent.x * pc.extent.y + i * WINDOW_WORDS;
+        vec4 a = uintBitsToFloat(uvec4(frame[at], frame[at + 1], frame[at + 2], frame[at + 3]));
+        vec2 away = (xy - a.xy) * vec2(float(pc.extent.x) / float(pc.extent.y), 1.0) * a.z;
+        bool whole = (pc.fade & 0x10000) != 0;
+        float strength = (whole ? floor(a.w / 256.0) : mod(a.w, 256.0)) / 255.0;
+        // Clear at the character, then more solid the farther from it.
+        float open = strength * (1.0 - smoothstep(0.35, whole ? 2.2 : 1.4, length(away)));
+        if (open <= level) continue;
+        vec4 b = uintBitsToFloat(uvec4(frame[at + 4], frame[at + 5], frame[at + 6], frame[at + 7]));
+        cut = max(cut, min(b.x, dot(b.yz, xy) + b.w));
+    }
+    return cut;
+}
 
 void main() {
     ivec2 pixel = pc.start + ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(pixel, pc.extent))) return;
+    float level = 0.0;
+    if (pc.fade != 0) {
+        level = ditherLevel(pixel);
+        if (float(pc.fade & 255) > level * 255.0) return;
+    }
     int index = pixel.x + pc.extent.x * pixel.y;
     vec2 xy = (vec2(pixel) + 0.5) * (2.0 / vec2(pc.extent)) - 1.0;
     vec3 nearBox = (pc.boxFromClip * vec4(xy, 0, 1)).xyz + 0.5;
@@ -106,6 +149,9 @@ void main() {
             end = min(end, max(t0,t1));
         }
     }
+    float cut = pc.fade > 255 ? windowCut(xy, level) : 0.0;
+    if (cut > t) { t = cut; face = 1; }
+    else cut = -1.0;
     if (t >= end) return;
     ivec3 cell = clamp(enteringCell(origin + t * dir, dir), low, high - 1);
     while (all(greaterThanEqual(cell, ivec3(0))) && all(lessThan(cell, dims))) {
@@ -160,8 +206,11 @@ void main() {
                     vec2 f = clamp(vec2(p[ua], p[va]), 0.0, 1.0);
                     int aoMode = rgb >> 24; // 0: live, 1: bright brick, 2: baked face corners.
                     float ao = 1.0;
+                    // A window's cut can start inside a solid: its inside is shaded evenly.
+                    if (t == cut) {
+                        ao = 0.6;
                     // A near-plane hit can start inside a solid with an unexposed face.
-                    if (aoMode == 0 || t == 0.0) {
+                    } else if (aoMode == 0 || t == 0.0) {
                         ao = occlusion(hit, n, u, v, f);
                     } else if (aoMode == 2) {
                         int side = 2 * face + (n[face] > 0 ? 1 : 0);

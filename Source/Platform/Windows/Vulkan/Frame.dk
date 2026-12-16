@@ -90,6 +90,7 @@ QuaxelVulkan
             FlushUi()
             GpuMark(8)
             CopyVoxelFrame()
+            if !CopyPicture() { return false }
         } else { Vk.CmdEndRenderPass(Command) }
         GpuMark(9)
         if Vk.EndCommandBuffer(Command) != 0 { return false }
@@ -129,6 +130,7 @@ QuaxelVulkan
         int pacedSlot = PresentMode == 2 ? FrameSlot | (FrameSlot + 1) % FramesInFlight
         if CpuTiming.Stage != null { CpuTiming.Stage(2) }
         if !WaitFrameSlot(pacedSlot) { return false }
+        WritePictures()
         #int outOfDate = -1000001004
         #int suboptimal = 1000001003
         if result == outOfDate || result == suboptimal || (result == 0 && FrameAcquireResult == suboptimal) {

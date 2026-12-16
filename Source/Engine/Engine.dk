@@ -12,6 +12,8 @@ QuaxelTraceItem
     int Node
     int Slot
     float Near
+    // How see-through it draws; see QuaxelRenderer.TraceVolume.
+    int Fade
 }
 
 // Owns the main loop: startup, message pumping, fixed updates, rendering, teardown.
@@ -51,7 +53,9 @@ QuaxelEngine
         QuaxelPerfRecorder.UseLabels(perfLabels)
         // Read first: its setup lines (start place, seed) shape the world Prepare builds.
         QuaxelShotDirector shot
+        shot.Live = QuaxelAgent.On()
         if !shot.Load(game) { return false }
+        if shot.Live { shot.StartLive(game) }
         bool success = game.Prepare(World)
         if !success {
             Print("Failed to prepare the initial world")
@@ -72,7 +76,7 @@ QuaxelEngine
         Ui = QuaxelUi()
         QuaxelPerfRecorder.ForgetLabels()
         game.Stopped()
-        if success && shot.Active && !shot.Finished {
+        if success && shot.Active && !shot.Finished && !shot.Live {
             Print("Shot stopped before its end")
             success = false
         }
@@ -251,6 +255,7 @@ QuaxelEngine
         // The keys as sampled this frame; a shot adds its own on top each step.
         QuaxelInputState sampled
         bool perfKeyWas = false
+        QuaxelAgentLink agent
         StartPerfTrace(game)
         while QuaxelPlatform.PumpWindow(minimized) {
             PerfTraceFrame(game)
@@ -262,7 +267,7 @@ QuaxelEngine
                 // as a benchmark does, brings its window back instead; the gap
                 // still resets the clock below.
                 minimized = true
-                if game.IsBenchmarkEnabled() && QuaxelPlatform.RestoreWindow() {
+                if (game.IsBenchmarkEnabled() || QuaxelAgent.On()) && QuaxelPlatform.RestoreWindow() {
                     minimized = false
                     restored = true
                 }
@@ -294,9 +299,16 @@ QuaxelEngine
                 stepper.Resync(now)
                 steps = 0
             }
+            // An agent playing (Docs/Mcp.md) may hold time still between its moves.
+            agent.Frame(game, world, shot, (int)tick, width, height)
+            if agent.Leaving { break }
+            bool held = agent.HoldsTime(game)
+            if held { steps = agent.Steps(shot, steps) }
             for i : 0; i < steps; i++ {
                 input = sampled
+                if held { input.Clear() }
                 shot.Step(game, world, input, width, height)
+                if held && !shot.Busy() { break }
                 if recording && recorderOpened {
                     int rmx = 0
                     int rmy = 0
@@ -334,7 +346,8 @@ QuaxelEngine
             shot.ShowCursor(ui)
             ui.Layout(width, height, mouseX, mouseY, QuaxelPlatform.IsMouseButtonDown())
 
-            game.RenderAlpha(world, stepper.Alpha())
+            // Held, the last step is drawn as it ended, as a replay draws it.
+            game.RenderAlpha(world, held ? 1.0 | stepper.Alpha())
             if RedrawFailed || !Render(world, ui, width, height) {
                 Print("Rendering failed")
                 success = false
@@ -473,6 +486,9 @@ QuaxelEngine
         if pages > 0 && !QuaxelRenderer.EnsureEffectPages(pages) { return false }
         QuaxelPerfRecorder.End()
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.VulkanFrameAcquireAndBegin)
+        float [64] windows
+        int windowCount = world.SeeThroughWindows(viewProjection, windows)
+        QuaxelRenderer.SetSeeThroughWindows(&windows[0], windowCount)
         if !QuaxelRenderer.BeginVoxelFrame() { return false }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.EffectRecording)
         if !RunEffects(world) { return false }
@@ -500,6 +516,7 @@ QuaxelEngine
             item.Node = id
             item.Slot = -1
             item.Near = NearDepth(item.Clip)
+            item.Fade = world.TraceFade(id, model)
             TraceOrder += item
         }
         for slot : 0; slot < world.EffectSlotCount(); slot++ {
@@ -539,7 +556,7 @@ QuaxelEngine
         if !sortBeforeCasters { SortByNear(TraceOrder) }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.CullAndRecordVolumeTraces)
         for item : TraceOrder {
-            if !Trace(item.Clip, item.OccupiedClip, item.BoxFromWorld, item.Handle, item.Slot) { return false }
+            if !Trace(item.Clip, item.OccupiedClip, item.BoxFromWorld, item.Handle, item.Slot, item.Fade) { return false }
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.LightingAndShadowUpdates)
         if !Light(world, viewProjection) { return false }
@@ -714,7 +731,7 @@ QuaxelEngine
     // effect slot. Off-screen and degenerate boxes are skipped.
     // The screen rectangle comes from occupied, the part of the box that holds
     // voxels; the ray still maps through the whole box.
-    -bool Trace(mat4 clip, mat4 occupied, mat4 boxFromWorld, int handle, int slot)
+    -bool Trace(mat4 clip, mat4 occupied, mat4 boxFromWorld, int handle, int slot, int fade)
     {
         float rx = (Math.Abs(occupied[0][0]) + Math.Abs(occupied[1][0]) + Math.Abs(occupied[2][0])) * 0.5
         float ry = (Math.Abs(occupied[0][1]) + Math.Abs(occupied[1][1]) + Math.Abs(occupied[2][1])) * 0.5
@@ -727,7 +744,7 @@ QuaxelEngine
         mat4 boxFromClip = clip.Inverse()
         float [9] axes
         FaceNormals(boxFromWorld, axes)
-        if handle >= 0 { return QuaxelRenderer.TraceVolume(handle, &boxFromClip, left, top, right, bottom, &axes[0]) }
+        if handle >= 0 { return QuaxelRenderer.TraceVolume(handle, &boxFromClip, left, top, right, bottom, &axes[0], fade) }
         return QuaxelRenderer.TraceEffect(slot, &boxFromClip, left, top, right, bottom, &axes[0])
     }
 
