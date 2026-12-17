@@ -295,6 +295,12 @@ QuaxelTerrain
     -int [] CoreHeight
     -QuaxelTerrainKind [] CoreKind
     -int [] CoreSurface
+    // Whether water lies at each column of the padded grid, and BridgeRamp more
+    // past its high sides, which have no padding. Worked out only where a
+    // bridge asks: WetSerial * 2 for dry, one more for wet, and
+    // anything lower is left over from an earlier chunk.
+    -int [] Wet
+    -int WetSerial = 1
 
     // Router. Override these to add modules. ID 0 is the fallback for any
     // clearing no other module claims.
@@ -312,6 +318,14 @@ QuaxelTerrain
     ModuleColumn(int id, QuaxelTerrainSite site, float x, float z, QuaxelTerrainColumn& column) {}
 
     ModulePlace(int id, QuaxelTerrainSite site, QuaxelTerrainPlacer& placer) {}
+
+    // A column where a road crosses a module's water. It is already open, with
+    // its height at the floor.
+    BridgeColumn(QuaxelTerrainBridge bridge, QuaxelTerrainColumn& column)
+    {
+        column.Height = column.Floor + bridge.Rise
+        column.Surface = QuaxelTerrainSurface.Bridge
+    }
 
     // RGB in the low 24 bits. The renderer treats colors as linear.
     int SurfaceColor(QuaxelTerrainCell cell)
@@ -458,6 +472,8 @@ QuaxelTerrain
         QueryX.Clear()
         QueryZ.Clear()
         FloorGrid.Clear()
+        Wet.Clear()
+        for i : 0; i < WetSpan * WetSpan; i++ { Wet += 0 }
         Ceiling.Clear()
         for i : 0; i < Span * Span; i++ {
             Dist += 0.0
@@ -1578,6 +1594,7 @@ QuaxelTerrain
         BuildStartRow = bestZ * ChunkColumns - Pad + OriginRow
         BuildRow = 0
         BuildPhase = 1
+        WetSerial++
         FillNodes()
         float minX = (float)BuildStartColumn * Cell
         float minZ = (float)BuildStartRow * Cell
@@ -1680,10 +1697,11 @@ QuaxelTerrain
             }
             ApplyPlacements(BuildStartColumn + Pad + i, BuildStartRow + Pad + j, column)
             if column.Kind != QuaxelTerrainKind.Open && OnReservedPath(qx, qz, 0.0) {
-                if column.Kind == QuaxelTerrainKind.Water { column.Surface = QuaxelTerrainSurface.Bridge }
-                else { column.Surface = QuaxelTerrainSurface.Grass }
+                bool wet = column.Kind == QuaxelTerrainKind.Water
                 column.Height = column.Floor
                 column.Kind = QuaxelTerrainKind.Open
+                if wet { BridgeColumn(BridgeAt(i + Pad, j + Pad), column) }
+                else { column.Surface = QuaxelTerrainSurface.Grass }
             }
             if column.Surface == QuaxelTerrainSurface.Grass {
                 DressGround(BuildStartColumn + Pad + i, BuildStartRow + Pad + j, qx, qz, column)
@@ -1692,6 +1710,76 @@ QuaxelTerrain
             CoreKind[target] = column.Kind
             CoreSurface[target] = column.Surface
         }
+    }
+
+    // Where a padded grid column that is water under a road lies on the bridge.
+    // The deck bows with the distance to the nearest bank, not along the road,
+    // so it is smooth however roads meet over the water or the banks wander.
+    -QuaxelTerrainBridge BridgeAt(int i, int j)
+    {
+        QuaxelTerrainBridge bridge
+        float x = QueryX[i * Span + j]
+        float z = QueryZ[i * Span + j]
+        float nearest = 1000000.0
+        for pass : 0; pass < NearPassRadius.Len; pass++ {
+            float distance = PassDistance(pass, x, z)
+            if distance >= nearest { continue }
+            nearest = distance
+            float abx = NearPassBX[pass] - NearPassAX[pass]
+            float abz = NearPassBZ[pass] - NearPassAZ[pass]
+            bridge.Along = Math.Abs(abx) > Math.Abs(abz) ? BuildStartColumn + i | BuildStartRow + j
+        }
+        bridge.Edge = Config.ReservedPath - nearest
+        // Squared columns to the nearest dry one, from the nearest ring out. No
+        // column of a ring is nearer than the ring's own distance.
+        int best = BridgeRamp * BridgeRamp
+        for ring : 1; ring * ring < best; ring++ {
+            for a : -ring; a <= ring; a++ {
+                int step = Math.Abs(a) == ring ? 1 | ring * 2
+                for b : -ring; b <= ring; b += step {
+                    int away = a * a + b * b
+                    if away < best && !IsWet(i + a, j + b) { best = away }
+                }
+            }
+        }
+        float left = 1.0 - Math.Sqrt((float)best) / (float)BridgeRamp
+        bridge.Rise = (int)Math.Round((1.0 - left * left) * (float)BridgePeak)
+        return bridge
+    }
+
+    // Whether a module lays water at a padded grid column, or at one up to
+    // BridgeRamp past the grid, bridged or not.
+    -bool IsWet(int i, int j)
+    {
+        int index = i * WetSpan + j
+        if Wet[index] < WetSerial * 2 {
+            float x = 0.0
+            float z = 0.0
+            float distance = 0.0
+            if i < Span && j < Span {
+                x = QueryX[i * Span + j]
+                z = QueryZ[i * Span + j]
+                distance = Dist[i * Span + j]
+            } else {
+                float columnX = ((float)(BuildStartColumn + i) + 0.5) * Cell
+                float columnZ = ((float)(BuildStartRow + j) + 0.5) * Cell
+                WarpAt(columnX, columnZ, x, z)
+                x += columnX
+                z += columnZ
+                distance = Field(x, z)
+            }
+            Wet[index] = WetSerial * 2
+            int owner = distance < 0.0 ? OwnerOf(x, z) | -1
+            if owner >= 0 {
+                // Where the water lies does not depend on the floor's height.
+                QuaxelTerrainColumn column
+                column.Kind = QuaxelTerrainKind.Open
+                QuaxelTerrainSite site = Layout.Sites[owner]
+                ModuleColumn(site.Module, site, x - site.X, z - site.Z, column)
+                if column.Kind == QuaxelTerrainKind.Water { Wet[index]++ }
+            }
+        }
+        return Wet[index] > WetSerial * 2
     }
 
     // Lays roads along the passes and roughens the ground beside them.
@@ -2541,6 +2629,14 @@ QuaxelTerrain
     int ColumnAt(float position) { return (int)Math.Floor(position / Cell) }
 
     bool IsBlocked(float x, float z) { return IsBlockedColumn(ColumnAt(x), ColumnAt(z)) }
+
+    // Whether the ground stops something flying low over it, such as an arrow:
+    // all that blocks a walker does, except water.
+    bool BlocksFlight(float x, float z)
+    {
+        kind : ColumnKind(ColumnAt(x), ColumnAt(z))
+        return kind != QuaxelTerrainKind.Open && kind != QuaxelTerrainKind.Water
+    }
 
     // World height of a column's top surface.
     float SurfaceY(int height) { return (float)(height - SpawnLevel) * Cell }
@@ -3595,6 +3691,11 @@ QuaxelTerrain
     #int Pad = 80
     #int Span = 209
     #int Core = 129
+    // A road's bridge reaches its full rise, in cells, this many columns from
+    // the nearest bank. The ramp must stay within Pad.
+    #int BridgeRamp = 16
+    #int BridgePeak = 5
+    #int WetSpan = 225
     // Writing a column's voxels costs about this many field columns of budget.
     #int VoxelColumnCost = 3
     // Columns of budget a second stands for when StreamFor has no clock.

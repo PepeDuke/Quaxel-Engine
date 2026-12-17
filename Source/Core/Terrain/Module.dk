@@ -58,6 +58,20 @@ QuaxelTerrainColumn
     }
 }
 
+// Where a column lies on a road's bridge, for QuaxelTerrain.BridgeColumn.
+QuaxelTerrainBridge
+{
+    // The column's place along the road the bridge carries, in columns, for
+    // laying boards across it. It counts along X or Z, whichever the road
+    // runs nearer to, so boards lie straight on the grid.
+    int Along
+    // Distance in from the deck's nearer side, in world units.
+    float Edge
+    // How far the deck bows up over the floor here, in cells: 0 at the banks,
+    // most over the middle of the water.
+    int Rise
+}
+
 // What a module needs from a clearing. Plain data, read by the router.
 QuaxelTerrainModuleRules
 {
