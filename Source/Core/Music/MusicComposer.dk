@@ -5,7 +5,7 @@
 // brings sombre ones, water brings drips and wind dies down indoors.
 //
 // The band plays in two layers. The backing, written here, repeats simple
-// patterns to support. The melody, a tune on the reed or the erhu, is written
+// patterns to support. The melody on the reed is written
 // with more care in MusicMelody.dk.
 QuaxelMusicComposer
 {
@@ -250,8 +250,7 @@ QuaxelMusicComposer
             case QuaxelMusicInstrument.FrameDrum: return (1.0 + 2.0 * d + 0.9 * road) * (1.0 - 0.8 * a) * (1.0 - 0.3 * i)
             case QuaxelMusicInstrument.Shaker: return (1.0 + d + 1.25 * road) * (1.0 - 0.8 * a)
             case QuaxelMusicInstrument.Drip: return 1.0 + 2.5 * w + 2.0 * i
-            // The erhu laments: it answers grief most of all.
-            case QuaxelMusicInstrument.Erhu: return 1.0 + 1.5 * a + 0.3 * d
+            case QuaxelMusicInstrument.Erhu: return 0.0
             case QuaxelMusicInstrument.Dulcimer: return (1.0 + 0.3 * w + 1.2 * s) * (1.0 - 0.4 * d)
             default: return 1.0
         }
@@ -857,8 +856,6 @@ QuaxelMusicComposer
                         Emit(notes, at, Math.Min(EchoLength[here], until), EchoPitch[here], EchoVelocity[here] * loudness * Random.Range(0.92, 1.0), i)
                         Lean(notes)
                     }
-                    // The erhu plays nothing but its answer.
-                    if i == QuaxelMusicInstrument.Erhu.Value { continue }
                     // The quartet plays the parts WriteQuartet wrote, its
                     // phrases rising and falling with the tension twice as
                     // far as the band's backing does.

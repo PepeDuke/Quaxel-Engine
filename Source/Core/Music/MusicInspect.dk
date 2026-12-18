@@ -418,11 +418,8 @@ QuaxelMusicComposer
     -string SilentReason(QuaxelMusicInstrument instrument)
     {
         if Ensemble == QuaxelMusicEnsemble.Battle { return "the battle band gave it no part here." }
-        if instrument.Value == Answerer || instrument == QuaxelMusicInstrument.Erhu {
-            if instrument != QuaxelMusicInstrument.Erhu { return "it answers the tune, and the tune left no rest to answer in." }
-            if Answerer == instrument.Value { return "it only answers the tune, and the tune left no rest to answer in." }
-            return "it plays nothing but answers to a tune, and it is not the answerer here."
-        }
+        if instrument == QuaxelMusicInstrument.Erhu { return "the band has no erhu part." }
+        if instrument.Value == Answerer { return "the tune left no rest to answer in." }
         if instrument == QuaxelMusicInstrument.Bell && Carrier >= 0 { return "it rests while the tune sounds, and its hits all fell under the tune." }
         if instrument.Value == Carrier { return "it carries the tune, and the tune has no notes here." }
         if instrument == QuaxelMusicInstrument.Metal { return "its pattern rolled no clang (70% and 30% chances, both missed)." }
@@ -569,7 +566,6 @@ QuaxelMusicComposer
         if note.Instrument == QuaxelMusicInstrument.Bell { octave = ", an octave up" }
         if note.Instrument == QuaxelMusicInstrument.Pluck { octave = ", an octave down" }
         lines += "notes in that pause, in their rhythm or in quick eighths, fitted to the chord here" + octave + "."
-        if note.Instrument == QuaxelMusicInstrument.Erhu { lines += "The erhu sighs two notes and holds the second until the tune returns; grief makes it answer more." }
         int t = s - 1
         while t >= 0 && !(TuneOn[t] && TuneCadence[t]) { t-- }
         if t >= 0 { lines += "It echoes the phrase that landed in bar " + QuaxelMusicText.Int(t / 16 + 1) + " of the section." }

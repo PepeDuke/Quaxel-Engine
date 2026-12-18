@@ -183,17 +183,13 @@ QuaxelMusicComposer
         return table[section.Value]
     }
 
-    // Whether a tune sings this section, on the reed. A palette that wants
-    // neither the reed nor the erhu has no tune; one that wants them less has
-    // fewer. The erhu only answers the tune now and then (ChooseAnswerer), an
-    // accent rather than a voice.
+    // Only the reed preference controls how often the band sings.
     -int ChooseCarrier(QuaxelMusicSection section)
     {
         int lead = QuaxelMusicInstrument.Lead.Value
-        int erhu = QuaxelMusicInstrument.Erhu.Value
-        float want = Math.Min(1.0, Math.Max(Weight(lead), Weight(erhu)))
+        float want = Math.Min(1.0, Weight(lead))
         if want <= 0.0 || !Chance01(MelodyChance(section) * want) { return -1 }
-        return Weight(lead) > 0.0 ? lead | -1
+        return lead
     }
 
     // The middle of the tune's range in a section, in scale degrees: a chorus
