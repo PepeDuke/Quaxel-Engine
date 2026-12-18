@@ -296,6 +296,7 @@ QuaxelTerrain
         for s : source.Layout.Sites { Layout.Sites += s }
         for p : source.Layout.Passes { Layout.Passes += p }
         Layout.EntrySite = source.Layout.EntrySite
+        Layout.BossSite = source.Layout.BossSite
         WarpSeedX = source.WarpSeedX
         WarpSeedZ = source.WarpSeedZ
         DetailSeedX = source.DetailSeedX

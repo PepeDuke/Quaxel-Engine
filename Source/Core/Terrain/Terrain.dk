@@ -254,11 +254,14 @@ QuaxelTerrain
     -float [] NearSiteX
     -float [] NearSiteZ
     -float [] NearSiteRadius
+    -float [] NearSiteHalfX
+    -float [] NearSiteHalfZ
     -float [] NearPassAX
     -float [] NearPassAZ
     -float [] NearPassBX
     -float [] NearPassBZ
     -float [] NearPassRadius
+    -bool [] NearPassSharp
 
     // The chunk being generated. Grids are Span * Span, or Core * Core for columns.
     -int BuildPhase
@@ -316,6 +319,7 @@ QuaxelTerrain
     }
 
     ModuleColumn(int id, QuaxelTerrainSite site, float x, float z, QuaxelTerrainColumn& column) {}
+    bool WallColumn(QuaxelTerrainSite site, float x, float z, float dist, QuaxelTerrainColumn& column) { return false }
 
     ModulePlace(int id, QuaxelTerrainSite site, QuaxelTerrainPlacer& placer) {}
 
@@ -430,9 +434,11 @@ QuaxelTerrain
         }
     }
 
-    // The clearing the most passes from the spawn; the first of any tied.
+    // The clearing the most passes from the spawn; the first of any tied,
+    // or the dedicated single-entrance boss clearing when configured.
     int DeepestSite()
     {
+        if Layout.BossSite >= 0 { return Layout.BossSite }
         int best = 0
         for i : 0; i < Layout.Sites.Len; i++ {
             if Layout.Sites[i].Depth > Layout.Sites[best].Depth { best = i }
@@ -514,15 +520,32 @@ QuaxelTerrain
         warpZ = calm * (QuaxelNoise.SignedFbm(WarpSeedZ, x / 70.0, z / 70.0, 2) * Config.ShapeWarp + QuaxelNoise.SignedFbm(DetailSeedZ, x / 11.0, z / 11.0, 3) * Config.DetailWarp)
     }
 
-    // 0 across the entry clearing, which stays straight and level so that it can
-    // be laid out by hand, easing up to 1 in the rest of the level.
+    // 0 across the entry clearing and boss clearing, which stay straight and
+    // level so they can be laid out by hand, easing up to 1 in the rest of the level.
     -float Calm(float x, float z)
     {
+        float calm = 1.0
         int entry = Layout.EntrySite
-        if entry < 0 { return 1.0 }
-        float edge = Math.Hypot(x - Layout.Sites[entry].X, z - Layout.Sites[entry].Z) - Layout.Sites[entry].Radius
-        float t = Math.Clamp((edge - 2.0) / CalmFade, 0.0, 1.0)
-        return t * t * (3.0 - 2.0 * t)
+        if entry >= 0 {
+            float edge = Math.Hypot(x - Layout.Sites[entry].X, z - Layout.Sites[entry].Z) - Layout.Sites[entry].Radius
+            float t = Math.Clamp((edge - 2.0) / CalmFade, 0.0, 1.0)
+            calm = Math.Min(calm, t * t * (3.0 - 2.0 * t))
+        }
+        int boss = Layout.BossSite
+        if boss >= 0 {
+            QuaxelTerrainSite bs = Layout.Sites[boss]
+            float edge = 0.0
+            if bs.HalfX > 0.0 && bs.HalfZ > 0.0 {
+                float bx = Math.Abs(x - bs.X) - bs.HalfX
+                float bz = Math.Abs(z - bs.Z) - bs.HalfZ
+                edge = Math.Hypot(Math.Max(bx, 0.0), Math.Max(bz, 0.0)) + Math.Min(Math.Max(bx, bz), 0.0)
+            } else {
+                edge = Math.Hypot(x - bs.X, z - bs.Z) - bs.Radius
+            }
+            float t = Math.Clamp((edge - 2.0) / 14.0, 0.0, 1.0)
+            calm = Math.Min(calm, t * t * (3.0 - 2.0 * t))
+        }
+        return calm
     }
 
     -float NodeFloorAt(int column, int row)
@@ -592,6 +615,8 @@ QuaxelTerrain
         NearSiteX.Clear()
         NearSiteZ.Clear()
         NearSiteRadius.Clear()
+        NearSiteHalfX.Clear()
+        NearSiteHalfZ.Clear()
         for i : 0; i < Layout.Sites.Len; i++ {
             float x = Layout.Sites[i].X
             float z = Layout.Sites[i].Z
@@ -601,12 +626,15 @@ QuaxelTerrain
             NearSiteX += x
             NearSiteZ += z
             NearSiteRadius += Layout.Sites[i].Radius
+            NearSiteHalfX += Layout.Sites[i].HalfX
+            NearSiteHalfZ += Layout.Sites[i].HalfZ
         }
         NearPassAX.Clear()
         NearPassAZ.Clear()
         NearPassBX.Clear()
         NearPassBZ.Clear()
         NearPassRadius.Clear()
+        NearPassSharp.Clear()
         for i : 0; i < Layout.Passes.Len; i++ {
             float reach = Layout.Passes[i].Radius + margin
             float ax = Layout.Passes[i].AX
@@ -620,6 +648,8 @@ QuaxelTerrain
             NearPassBX += bx
             NearPassBZ += bz
             NearPassRadius += Layout.Passes[i].Radius
+            bool sharp = (Layout.Sites[Layout.Passes[i].A].HalfX > 0.0 && Layout.Sites[Layout.Passes[i].A].HalfZ > 0.0) || (Layout.Sites[Layout.Passes[i].B].HalfX > 0.0 && Layout.Sites[Layout.Passes[i].B].HalfZ > 0.0)
+            NearPassSharp += sharp
         }
     }
 
@@ -639,15 +669,31 @@ QuaxelTerrain
         return Math.Hypot(apx - t * abx, apz - t * abz)
     }
 
+    // Signed distance to a cached clearing: exact box SDF for rectangular rooms,
+    // circle SDF for standard clearings.
+    -float SiteDistance(int i, float x, float z)
+    {
+        if NearSiteHalfX[i] > 0.0 && NearSiteHalfZ[i] > 0.0 {
+            float bx = Math.Abs(x - NearSiteX[i]) - NearSiteHalfX[i]
+            float bz = Math.Abs(z - NearSiteZ[i]) - NearSiteHalfZ[i]
+            return Math.Hypot(Math.Max(bx, 0.0), Math.Max(bz, 0.0)) + Math.Min(Math.Max(bx, bz), 0.0)
+        }
+        return Math.Hypot(x - NearSiteX[i], z - NearSiteZ[i]) - NearSiteRadius[i]
+    }
+
     // Negative is open. Clamped at FieldCap, past which the height stops changing.
     -float Field(float x, float z)
     {
         float d = FieldCap
         for i : 0; i < NearSiteX.Len; i++ {
-            d = SmoothMin(d, Math.Hypot(x - NearSiteX[i], z - NearSiteZ[i]) - NearSiteRadius[i])
+            float sd = SiteDistance(i, x, z)
+            if NearSiteHalfX[i] > 0.0 && NearSiteHalfZ[i] > 0.0 { d = Math.Min(d, sd) }
+            else { d = SmoothMin(d, sd) }
         }
         for i : 0; i < NearPassRadius.Len; i++ {
-            d = SmoothMin(d, PassDistance(i, x, z) - NearPassRadius[i])
+            float pd = PassDistance(i, x, z) - NearPassRadius[i]
+            if NearPassSharp[i] { d = Math.Min(d, pd) }
+            else { d = SmoothMin(d, pd) }
         }
         return Math.Min(d, FieldCap)
     }
@@ -667,7 +713,7 @@ QuaxelTerrain
         int owner = -1
         float best = ModuleReach
         for i : 0; i < NearSiteX.Len; i++ {
-            float edge = Math.Hypot(x - NearSiteX[i], z - NearSiteZ[i]) - NearSiteRadius[i]
+            float edge = SiteDistance(i, x, z)
             if edge < best {
                 best = edge
                 owner = NearSites[i]
@@ -1667,6 +1713,28 @@ QuaxelTerrain
             int target = i * Core + j
             int floor = FloorGrid[source]
             if Dist[source] >= 0.0 {
+                float qx = QueryX[source]
+                float qz = QueryZ[source]
+                if Layout.BossSite >= 0 {
+                    QuaxelTerrainSite boss = Layout.Sites[Layout.BossSite]
+                    if boss.HalfX > 0.0 && boss.HalfZ > 0.0 {
+                        float dx = qx - boss.X
+                        float dz = qz - boss.Z
+                        if dx < boss.HalfX + 2.5 && dx > -boss.HalfX - 36.0 && Math.Abs(dz) < boss.HalfZ + 36.0 {
+                            QuaxelTerrainColumn wallCol
+                            wallCol.Floor = floor
+                            wallCol.Height = floor + Config.Lip + Config.Peak
+                            wallCol.Surface = QuaxelTerrainSurface.Rock
+                            wallCol.Kind = QuaxelTerrainKind.Mountain
+                            if WallColumn(boss, dx, dz, Dist[source], wallCol) {
+                                CoreHeight[target] = wallCol.Height
+                                CoreKind[target] = wallCol.Kind
+                                CoreSurface[target] = wallCol.Surface
+                                continue
+                            }
+                        }
+                    }
+                }
                 float x = ((float)(BuildStartColumn + Pad + i) + 0.5) * Cell
                 float z = ((float)(BuildStartRow + Pad + j) + 0.5) * Cell
                 float t = Math.Clamp(Dist[source] / Config.RampWidth, 0.0, 1.0)

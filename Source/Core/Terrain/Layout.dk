@@ -34,6 +34,13 @@ QuaxelTerrainConfig
     // The clearing farthest from the spawn, by passes, is widened to at least
     // this radius: room for a boss. 0 leaves it as rolled.
     float DeepestRadius
+    // Radius of an extra boss clearing beyond the level's -X edge, joined to it
+    // by a single pass from +X (bottom-right on screen). 0 adds none.
+    float DeepestDeadEndRadius
+    // When both > 0, the dedicated boss site is generated as a sharp-cornered
+    // rectangular hall (BossHalfX by BossHalfZ) instead of a circular clearing.
+    float BossHalfX
+    float BossHalfZ
     // World columns from the origin to the center of the spawn clearing, in
     // multiples of 4. A second level, such as a dungeon, can sit this far from the
     // first so that nothing left behind in one shows up in the other.
@@ -50,6 +57,9 @@ QuaxelTerrainSite
     float X
     float Z
     float Radius
+    // When both > 0, this site is a sharp-cornered rectangular room rather than a circle.
+    float HalfX
+    float HalfZ
     int PortCount
     // Passes between here and the spawn clearing, set when the terrain routes
     // modules. -1 until then, or when no path reaches it.
@@ -110,6 +120,8 @@ QuaxelTerrainLayout
     QuaxelTerrainPass [] Passes
     // The entry clearing, or -1 when the config asks for none.
     int EntrySite = -1
+    // The single-entrance boss clearing, or -1 when the config asks for none.
+    int BossSite = -1
     -int [] Parent
 
     // Retries with a derived seed when too few lattice sites survive.
@@ -136,6 +148,7 @@ QuaxelTerrainLayout
         Passes.Clear()
         Parent.Clear()
         EntrySite = -1
+        BossSite = -1
         QuaxelRandom random
         random.Begin(seed)
         int grid = config.SiteGrid
@@ -230,7 +243,55 @@ QuaxelTerrainLayout
             Connect(siteOf[edgeA[i]], siteOf[edgeB[i]], random.Range(config.MinPassRadius, config.MaxPassRadius))
         }
         if gateway >= 0 { Connect(EntrySite, gateway, config.MaxPassRadius) }
+        if config.DeepestDeadEndRadius > 0.0 { AddBossSite(config, seed) }
         return true
+    }
+
+    // Adds a single-entrance boss clearing beyond the level's -X edge, joined
+    // by one horizontal pass from +X (bottom-right in isometric view) to the
+    // deepest site that has a clear horizontal run west.
+    -AddBossSite(QuaxelTerrainConfig config, uint seed)
+    {
+        MeasureDepths(EntrySite >= 0 ? EntrySite | 0)
+        int count = (int)Sites.Len
+        float minEdge = Sites[0].X - Sites[0].Radius
+        for i : 1; i < count; i++ {
+            minEdge = Math.Min(minEdge, Sites[i].X - Sites[i].Radius)
+        }
+        int neighbor = -1
+        for i : 0; i < count; i++ {
+            if i == EntrySite { continue }
+            bool blocked = false
+            for j : 0; j < count; j++ {
+                if j == i { continue }
+                if Sites[j].X < Sites[i].X && Math.Abs(Sites[j].Z - Sites[i].Z) < Sites[j].Radius + config.MinPassRadius + 2.0 {
+                    blocked = true
+                    break
+                }
+            }
+            if blocked { continue }
+            if neighbor < 0 || Sites[i].Depth > Sites[neighbor].Depth || (Sites[i].Depth == Sites[neighbor].Depth && Sites[i].X < Sites[neighbor].X) {
+                neighbor = i
+            }
+        }
+        if neighbor < 0 {
+            neighbor = EntrySite == 0 ? 1 | 0
+            for i : 0; i < count; i++ {
+                if i != EntrySite && Sites[i].X < Sites[neighbor].X { neighbor = i }
+            }
+        }
+        QuaxelTerrainSite site
+        site.Index = count
+        site.Seed = seed + (uint)0x517CC1B7
+        site.HalfX = config.BossHalfX
+        site.HalfZ = config.BossHalfZ
+        float extentX = site.HalfX > 0.0 ? site.HalfX | config.DeepestDeadEndRadius
+        site.Radius = (site.HalfX > 0.0 && site.HalfZ > 0.0) ? Math.Hypot(site.HalfX, site.HalfZ) | config.DeepestDeadEndRadius
+        site.X = Math.Floor(minEdge - extentX - BossGap)
+        site.Z = Sites[neighbor].Z
+        BossSite = site.Index
+        Sites += site
+        Connect(BossSite, neighbor, config.MinPassRadius)
     }
 
     // Adds the entry clearing beyond the northernmost site and returns that site,
@@ -333,6 +394,8 @@ QuaxelTerrainLayout
 #{
     // Rock left between the entry clearing and the rest of the level.
     #float EntryGap = 8.0
+    // Rock left between the boss clearing and the rest of the level.
+    #float BossGap = 7.0
 }
 T{
     EverySeedBuildsAConnectedMapWithEnoughClearings()
