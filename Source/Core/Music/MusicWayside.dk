@@ -1,0 +1,257 @@
+// One idea for a whole walk. The thumb and upper strings introduce a leap
+// and a falling pair. The reed takes their rhythm, stretches the high note
+// in the refrain and lets the strings finish the thought in its rests.
+QuaxelMusicComposer
+{
+    -int WaysideVariant() { return (int)((IntentSeed + SongsBegun) % (uint)3) }
+
+    -QuaxelMusicMotif WaysideCall(bool broad)
+    {
+        int variant = WaysideVariant()
+        int jump = variant == 1 ? 3 | 4
+        int [9] at = {0, 3, 6, 8, 14, 16, 20, 23, 26}
+        if variant == 1 { at = {0, 2, 5, 8, 12, 16, 18, 22, 26} }
+        if variant == 2 { at = {0, 4, 7, 10, 14, 16, 19, 22, 28} }
+        int [9] line = {0, jump, jump - 1, jump - 2, 1, 0, 2, 1, 0}
+        if broad {
+            at = {0, at[1], 12, 14, 16, 24, 0, 0, 0}
+            line = {0, jump, jump - 1, jump - 2, jump - 1, 1, 0, 0, 0}
+        }
+        QuaxelMusicMotif call
+        int count = broad ? 6 | 9
+        for i : 0; i < count; i++ {
+            int end = i + 1 == count ? 32 | at[i + 1]
+            call.Add(at[i], end - at[i])
+            call.Interval[i] = line[i]
+        }
+        return call
+    }
+
+    // Choose the pair together, so changing the bass never flattens the
+    // opening leap into two repeated notes. Prefer the fifth (fourth in
+    // variant 1) and the chord tone a third below its top for the descent.
+    -int WaysideLeap(int at, int near, int jump)
+    {
+        int chord = ChordAt(at)
+        int best = 1000
+        int start = near
+        for low : TuneLow; low + jump <= TuneHigh; low++ {
+            if !ChordHasDegree(chord, low) { continue }
+            int cost = Math.Abs(low - near)
+            if !ChordHasDegree(chord, low + jump) { cost += 4 }
+            if !ChordHasDegree(ChordAt(at + 8), low + jump - 2) { cost += 2 }
+            if cost < best {
+                start = low
+                best = cost
+            }
+        }
+        return start
+    }
+
+    // Answer the leap from the top down. The little turn in the middle
+    // delays the descent until the bass changes underneath it.
+    -QuaxelMusicMotif WaysideReply(bool broad)
+    {
+        int [7] at = {0, 4, 6, 8, 11, 12, 14}
+        int [7] line = {0, -1, -2, -2, -1, -2, -3}
+        if broad {
+            at = {0, 6, 8, 14, 0, 0, 0}
+            line = {0, -1, -2, -3, 0, 0, 0}
+        }
+        QuaxelMusicMotif reply
+        int count = broad ? 4 | 7
+        for i : 0; i < count; i++ {
+            int end = i + 1 == count ? 16 | at[i + 1]
+            reply.Add(at[i], end - at[i])
+            reply.Interval[i] = line[i]
+        }
+        return reply
+    }
+
+    -WriteWaysideTune(QuaxelMusicSection section, int bars, float energy, bool open, bool sentence)
+    {
+        int unit = bars * 4
+        int total = unit * 4
+        bool broad = Role == QuaxelMusicRole.Return || Role == QuaxelMusicRole.Peak
+        bool climb = Role == QuaxelMusicRole.Climb
+        bool slow = Carrier == QuaxelMusicInstrument.Erhu.Value
+        SeedMotif(MotifSource(section))
+        SeedMotif(section.Value)
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)1013)
+        QuaxelMusicMotif whole = WaysideCall(broad)
+        QuaxelMusicMotif call = QuaxelMusicMotif.Truncate(whole, unit)
+        QuaxelMusicMotif reply = WaysideReply(broad)
+        int jump = call.Interval[1]
+        int start = WaysideLeap(0, broad ? 3 | 1, jump)
+        if Sparse(section) {
+            // Fragments separated by a bar of fingerpicking. The last
+            // fragment turns the question down instead of asking it again.
+            PlaceIdea(call, 0, start, TuneLow, TuneHigh)
+            Cadence(0, unit, true, false)
+            PlaceIdea(reply, 2 * unit, start + jump, TuneLow, TuneHigh)
+            Cadence(2 * unit, unit, open, true)
+        } else {
+            PlaceIdea(call, 0, start, TuneLow, TuneHigh)
+            // A sequence in the build. Elsewhere the falling reply and a
+            // half cadence leave room for the guitar's two-beat echo.
+            if climb || sentence {
+                int raised = WaysideLeap(unit, start + 1, jump)
+                PlaceIdea(call, unit, raised, TuneLow, TuneHigh)
+            } else {
+                PlaceIdea(reply, unit, start + jump, TuneLow, TuneHigh)
+            }
+            Cadence(unit, unit, true, false)
+
+            int third = unit * 2
+            int lift = climb || Twist == 1 ? 2 | 0
+            int again = WaysideLeap(third, start + lift, jump)
+            if climb && unit == 32 {
+                // Compress the two-bar call to a one-bar fragment twice,
+                // answering a step higher before the long arrival.
+                QuaxelMusicMotif shortCall = QuaxelMusicMotif.Truncate(call, 16)
+                PlaceIdea(shortCall, third, again, TuneLow, TuneHigh)
+                PlaceIdea(shortCall, third + 16, again + 1, TuneLow, TuneHigh)
+            } else if Twist == 2 {
+                QuaxelMusicMotif late = QuaxelMusicMotif.Delay(call, 2)
+                PlaceIdea(late, third, again, TuneLow, TuneHigh)
+            } else {
+                PlaceIdea(call, third, again, TuneLow, TuneHigh)
+            }
+            PlaceIdea(reply, 3 * unit, again + jump - 1, TuneLow, TuneHigh)
+            Cadence(3 * unit, unit, open, true)
+            if GoalHere {
+                int until = Arrival(3 * unit, unit) - 8
+                ReachGoal(third, until)
+                // A fallback may use the start of the reply. Its second
+                // half already belongs to the step into the half cadence.
+                if GoalStep < 0 { ReachGoal(unit, Arrival(unit, unit) - 8) }
+            }
+        }
+        AddPickups(total, unit, r, climb ? 0.8 | 0.4)
+        if slow { DropSixteenths(total) }
+        FitToChords(total)
+        BreakRepeats(total)
+        Expressive(total, r, slow)
+        BreakRepeats(total)
+        Finish(total, energy, 2 * unit)
+        Phrase(total, energy)
+        WriteAnswer(total, r)
+    }
+
+    // Let open strings ring across one another. In the answer bar the
+    // thumb returns to the root and the top line reaches the octave.
+    -QuaxelMusicPattern WaysideStrings(bool hammered, float energy)
+    {
+        QuaxelMusicPattern p
+        QuaxelMusicMotif call = WaysideCall(false)
+        int low = hammered ? 3 | 0
+        Hit(p, 0, 85, low, 8)
+        Hit(p, call.Offset[1], 96, low + 2, 4)
+        Hit(p, call.Offset[2], 67, low + 2, 2)
+        Hit(p, call.Offset[3], 78, low + 1, 5)
+        if energy > 0.3 { Hit(p, call.Offset[4], 51, low + 2, 2) }
+        Hit(p, 16, 80, low, 9)
+        Hit(p, call.Offset[6], 70, low + 1, 5)
+        Hit(p, call.Offset[7], 88, low + 3, 6)
+        Hit(p, call.Offset[8], 62, low + 2, 3)
+        return p
+    }
+
+    -PlayWayside(QuaxelMusicNote []& notes, long at, int here, int chord, int degree, int length, int instrument, float velocity)
+    {
+        int step = here % 32
+        bool under = Carrier >= 0 && Sounding[here]
+        bool answer = here % 64 >= 32
+        // Keep thumb and fifth under the spoken line. On the second pass
+        // a solitary upper string answers the reed in the space it leaves.
+        if under && (step == 14 || (answer && step > 16 && step < 22)) { return }
+        if EchoBusy[here] && step % 16 != 0 { return }
+        if answer && step >= 22 {
+            if Role == QuaxelMusicRole.Farewell { return }
+            // Descend from fifth to third instead of repeating the high
+            // octave. End the last statement of the intro on the root.
+            int low = instrument == QuaxelMusicInstrument.Dulcimer.Value ? 3 | 0
+            degree = low + (step < 26 ? 2 | (Role == QuaxelMusicRole.Statement ? 0 | 1))
+        }
+        int pitch = ChordTone(chord, degree, 48)
+        int variant = WaysideVariant()
+        int fall = variant == 0 ? 6 | (variant == 1 ? 5 | 7)
+        if step == fall || (variant == 1 && step == 2) {
+            // A fourth hanging above the third. The second version leans
+            // there immediately and descends through the third to the root.
+            pitch = ScaleStep(pitch, false)
+            if variant == 1 && step == fall { pitch = ChordTone(chord, degree - 1, 48) }
+        }
+        if variant == 1 && step == 8 { pitch = ChordTone(chord, degree - 1, 48) }
+        Emit(notes, at, length, pitch, velocity * (under ? 0.7 | 1.0), instrument)
+        long n = notes.Len - 1
+        notes[n].Late = Touch.Unit() * 0.009 + (step == fall ? 0.012 | 0.0)
+        // A single picked line has far less sustained energy than the bass
+        // or a full strum. Bring it forward, especially in the reed's rests.
+        notes[n].Level = instrument == QuaxelMusicInstrument.Pluck.Value ? 2.45 | 1.0
+        notes[n].Take = (here / 32) % 3
+    }
+}
+T{
+    TheReedKeepsTheGuitarsAttackButStretchesItsAnswer()
+    {
+        int heard = 0
+        for seed : 1; seed <= 9; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(QuaxelMusicMode.Minor)
+            composer.Begin((uint)seed)
+            composer.Prefer(QuaxelMusicInstrument.Erhu, 0.0)
+            long start = 0
+            int leap = -1
+            for n : 0; n < 6; n++ {
+                QuaxelMusicNote [] notes
+                QuaxelMusicSegment section = composer.ComposeNext(start, notes, false)
+                start += (long)(section.Bars * 16)
+                if composer.Carrier < 0 { continue }
+                if section.Section == QuaxelMusicSection.Verse {
+                    QuaxelMusicMotif idea = composer.WaysideCall(false)
+                    leap = idea.Offset[1]
+                    T.IsTrue(composer.TuneOn[leap])
+                    T.IsTrue(composer.TuneLength[leap] <= 3)
+                }
+                if section.Section != QuaxelMusicSection.Chorus || leap < 0 { continue }
+                T.IsTrue(composer.TuneOn[leap])
+                T.IsTrue(composer.TuneLength[leap] >= 6)
+                heard++
+                break
+            }
+        }
+        T.IsTrue(heard >= 5)
+    }
+
+    TheGuitarIntroducesTheRefrainBeforeTheReedEnters()
+    {
+        for seed : 1; seed <= 3; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetMode(QuaxelMusicMode.Minor)
+            composer.Begin((uint)seed)
+            composer.Prefer(QuaxelMusicInstrument.Lead, 0.0)
+            composer.Prefer(QuaxelMusicInstrument.Dulcimer, 0.0)
+            composer.Prefer(QuaxelMusicInstrument.Pad, 3.0)
+            composer.Context.Mountains = 0.25
+            QuaxelMusicNote [] notes
+            composer.ComposeNext(0, notes, false)
+            QuaxelMusicMotif refrain = composer.WaysideCall(true)
+            int [4] notesAt
+            int [4] pitches
+            int n = 0
+            for note : notes {
+                T.IsFalse(note.Brass)
+                if note.Instrument != QuaxelMusicInstrument.Pluck || n >= 4 { continue }
+                notesAt[n] = (int)note.Step
+                pitches[n] = note.Pitch
+                n++
+            }
+            T.AreEqual(n, 4)
+            T.AreEqual(notesAt[0], 0)
+            T.AreEqual(notesAt[1], refrain.Offset[1])
+            T.IsTrue(pitches[1] > pitches[0] && pitches[1] > pitches[2] && pitches[2] > pitches[3])
+        }
+    }
+}

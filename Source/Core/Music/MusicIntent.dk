@@ -84,7 +84,9 @@ QuaxelMusicComposer
         if section == QuaxelMusicSection.Chorus && !GoalReached { ChorusesSung++ }
         // Due in the chorus, or the post-chorus or solo after it when the
         // chorus could not land it.
-        if !GoalReached && source == QuaxelMusicSection.Chorus.Value { GoalHere = ChorusesSung >= GoalChorus || (Payoff && ChorusesSung >= 2) }
+        if !GoalReached && source == QuaxelMusicSection.Chorus.Value {
+            GoalHere = Score.Len > 0 ? Role == QuaxelMusicRole.Peak | ChorusesSung >= GoalChorus
+        }
         Withheld = !GoalReached && !GoalHere && !open && source == QuaxelMusicSection.Chorus.Value
         Heard[source]++
         // The arrival is its own twist.

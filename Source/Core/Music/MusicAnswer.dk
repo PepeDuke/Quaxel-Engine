@@ -113,6 +113,7 @@ QuaxelMusicComposer
         if Carrier < 0 { return false }
         if instrument == Answerer && EchoBusy[step] { return true }
         if !Sounding[step] { return false }
+        if instrument == QuaxelMusicInstrument.Drip.Value { return true }
         if instrument == QuaxelMusicInstrument.Bell.Value { return true }
         if instrument == QuaxelMusicInstrument.Pluck.Value || instrument == QuaxelMusicInstrument.Dulcimer.Value { return step % 4 != 0 }
         return false

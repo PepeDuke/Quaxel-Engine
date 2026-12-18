@@ -21,7 +21,8 @@ QuaxelMusicChoice : int
     // The voice that answers the tune.
     Answerer,
     // The quartet and the battle band always play their own.
-    Ensemble
+    Ensemble,
+    OpeningPart, Reprise
 }
 
 // One note as the inspector shows it.
@@ -130,7 +131,7 @@ QuaxelMusicInspection
         }
     }
 
-    // The playing section was cut short at a bar line.
+    // Count the partial last bar when a live cue changes on a beat.
     CutLastSegment(int bars)
     {
         if Segments.Len > 0 { Segments[Segments.Len - 1].Bars = bars }
@@ -207,13 +208,6 @@ QuaxelMusicComposer
     // 0 written fresh, 1 borrowed from a related section and varied, 2 the
     // section's own from before with a small variation, 3 fresh every time.
     -int [18] PatternOrigin
-    // How the section written last was chosen: 0 the opening, 1 planned a
-    // section ahead, 2 drawn at once as the music broke off, 3 drawn afresh
-    // as the surroundings had changed; and the odds of every section in the
-    // draw that chose it. ChoiceOdds are those of the latest draw.
-    -int SectionHow
-    -float [9] SectionOdds
-    -float [9] ChoiceOdds
     // While InspectOn, every note written is kept in Inspection with its
     // explanation; only the inspector turns it on. Held inline: the world
     // that holds the music may own nothing on the heap.
@@ -360,35 +354,28 @@ QuaxelMusicComposer
         QuaxelMusicContext c = segment.Context
         lines += title + "  -  " + QuaxelMusicText.Int(segment.Bars) + " bars at " + QuaxelMusicText.Fixed(segment.Tempo, 0) + " bpm in " + KeyName() + ", energy " + QuaxelMusicText.Fixed(segment.Energy, 2)
         lines += ""
-        float odds = SectionOdds[section.Value]
-        string after = History[1] >= 0 ? "after the " + SectionName(History[1]) | "to begin"
-        Switch (SectionHow)
-        {
-            case 0:
-                lines += "WHY: the piece opens with it."
-                break
-            case 2:
-                lines += "WHY: danger jumped while a calm section played, so the music broke off at a"
-                lines += "bar line and drew this one at once, " + after + ", with " + QuaxelMusicText.Percent(odds) + " odds."
-                break
-            case 3:
-                lines += "WHY: the surroundings changed a lot since the next section was planned, so"
-                lines += "it was drawn afresh " + after + ", with " + QuaxelMusicText.Percent(odds) + " odds."
-                break
-            default:
-                lines += "WHY: drawn a section ahead, " + after + ", with " + QuaxelMusicText.Percent(odds) + " odds."
-                break
+        lines += "Section " + QuaxelMusicText.Int(SectionsInSong) + " of " + QuaxelMusicText.Int((int)Score.Len) + "   " + (string)segment.Role.Name
+        string route = ""
+        for i : 0; i < Score.Len; i++ {
+            string label = (string)Score[i].Section.Name
+            if i == SectionsInSong - 1 { label = "[" + label + "]" }
+            route = route + (i > 0 ? " " | "") + label
         }
-        if SectionHow != 0 { lines += "The odds were " + TopOdds() + "." }
-        lines += "They weigh the usual song forms, what the last three sections did and the surroundings."
+        lines += route
+        if RepriseOf >= 0 { lines += "Returns to section " + QuaxelMusicText.Int(RepriseOf + 1) + "." }
+        if Revised { lines += "A change in the fight reshaped the remaining score." }
+        if Role == QuaxelMusicRole.Farewell { lines += "The players leave the final beat to the room." }
         lines += ""
         lines += "Surroundings: danger " + QuaxelMusicText.Fixed(c.Danger, 2) + ", aftermath " + QuaxelMusicText.Fixed(c.Aftermath, 2) + ", interior " + QuaxelMusicText.Fixed(c.Interior, 2)
         lines += "  water " + QuaxelMusicText.Fixed(c.Water, 2) + ", mountains " + QuaxelMusicText.Fixed(c.Mountains, 2) + ", structures " + QuaxelMusicText.Fixed(c.Structures, 2)
-        lines += "Energy: " + QuaxelMusicText.Fixed(EnergyOf(section), 2) + " for a " + title + " + 0.35 x danger - 0.25 x aftermath - 0.15 x interior, +-0.05"
-        lines += "Tempo: base " + QuaxelMusicText.Fixed(BaseTempo, 0) + " bpm x (1 + 0.22 x danger - 0.08 x aftermath)"
+        lines += "  plains " + QuaxelMusicText.Fixed(c.Plains, 2) + ", roads " + QuaxelMusicText.Fixed(c.Roads, 2)
+        lines += "Planned energy " + QuaxelMusicText.Fixed(RoleEnergy(section), 2) + " before danger, grief and interior adjustments."
+        if Journey() { lines += "Journey. A held call over walking bass and picked offbeats." }
+        else if Skirmish() { lines += "Skirmish. The leap shortens and its reply enters an eighth late." }
+        else { lines += "Tempo: base " + QuaxelMusicText.Fixed(BaseTempo, 0) + " bpm x (1 + 0.22 x danger - 0.08 x aftermath)" }
         lines += ""
         QuaxelMusicSection next = Upcoming()
-        bool rising = EnergyOf(next) > EnergyOf(section) + 0.1 || next == QuaxelMusicSection.Chorus
+        bool rising = EndsOpen
         lines += "Next: the " + (string)next.Name + (rising ? ", a bigger section, so this one ends open on the dominant." | ", so this one closes on the tonic.")
         if BigBuild { lines += "The big build: the tension climbs to the top, a drum roll, then a grand pause before the chorus." }
         if Payoff { lines += "The payoff of a big build: everyone lands together on its first downbeat." }
@@ -398,7 +385,7 @@ QuaxelMusicComposer
             lines += "Tune on the " + (string)((QuaxelMusicInstrument)Carrier).Name + ", " + form + "."
             if Answerer >= 0 { lines += "The " + (string)((QuaxelMusicInstrument)Answerer).Name + " answers it in its pauses." }
         }
-        else if Ensemble == QuaxelMusicEnsemble.Band { lines += "No tune this time: a tune sings in " + QuaxelMusicText.Percent(MelodyChance(section)) + " of " + title + "s." }
+        else if Ensemble == QuaxelMusicEnsemble.Band { lines += "The reed rests and leaves the foreground to the other players." }
         else { lines += "No tune this time." }
         string goal = QuaxelMusicText.Pitch(ScaleTone(GoalDegree))
         if GoalHere { lines += "THE GOAL: the song's summit note, " + goal + ", is finally sung in this section." }
@@ -442,24 +429,6 @@ QuaxelMusicComposer
         return "its pattern came out empty."
     }
 
-    // The three likeliest sections of the draw, "Chorus 41%, Verse 30%, Bridge 12%".
-    -string TopOdds()
-    {
-        string text = ""
-        bool [9] used
-        for n : 0; n < 3; n++ {
-            int best = -1
-            for s : 0; s < 9; s++ {
-                if used[s] || SectionOdds[s] <= 0.0 { continue }
-                if best < 0 || SectionOdds[s] > SectionOdds[best] { best = s }
-            }
-            if best < 0 { break }
-            used[best] = true
-            text = text + (n == 0 ? "" | ", ") + SectionName(best) + " " + QuaxelMusicText.Percent(SectionOdds[best])
-        }
-        return text
-    }
-
     -string TwistLine()
     {
         if Twist == 1 { return "Rule of three: this idea is heard often enough to be twisted; its restatement is lifted higher." }
@@ -472,7 +441,7 @@ QuaxelMusicComposer
         int i = note.Instrument.Value
         int here = (int)(note.Step - segment.StartStep)
         int s = Math.Clamp(here, 0, 127)
-        string title = (string)note.Instrument.Name
+        string title = note.Brass ? "French horn (Pad)" | (string)note.Instrument.Name
         bool drum = IsDrum(i) || i == QuaxelMusicInstrument.Metal.Value
         string pitch = drum ? "drum pitch " + QuaxelMusicText.Int(note.Pitch) | QuaxelMusicText.Pitch(note.Pitch)
         lines += title + "  " + pitch + "  velocity " + QuaxelMusicText.Fixed(note.Velocity, 2)
@@ -497,6 +466,10 @@ QuaxelMusicComposer
 
     -WhyLines(QuaxelMusicNote note, QuaxelMusicSegment segment, int here, int s, string []& lines)
     {
+        if note.Brass {
+            lines += "The horn recalls the opening line across the landscape."
+            return
+        }
         string title = (string)note.Instrument.Name
         Switch (note.Why)
         {
@@ -764,7 +737,7 @@ QuaxelMusicComposer
         else if why == QuaxelMusicWhy.BattleSlap { lines += "WHY: the gallop's low slap on every half bar." }
         else if why == QuaxelMusicWhy.BattleShaker { lines += "WHY: the shaker, in the hot sections (energy + 0.35 x danger at least 0.65); sixteenths from the drive up." }
         else if why == QuaxelMusicWhy.BattleAnvil { lines += "WHY: the anvil rings as the section starts and every fourth bar, and accents the gallop." }
-        else if why == QuaxelMusicWhy.BattleBass { lines += "WHY: the bass doubles the low drum on the bass note, ringing to the next kick." }
+        else if why == QuaxelMusicWhy.BattleBass { lines += "The bass holds through the kicks, with octave accents and steps into the next root." }
         else if why == QuaxelMusicWhy.BattlePad { lines += "WHY: the pad holds the chord in the big sections." }
         else if why == QuaxelMusicWhy.BattleDrone { lines += "WHY: the drone holds the tonic in the quiet sections." }
         else if why == QuaxelMusicWhy.BattleStrum { lines += "WHY: a strum down six strings of the chord on the bar line, a string every 9 ms." }
@@ -796,10 +769,12 @@ QuaxelMusicComposer
                 bool carried = ChosenChance[i] > Math.Clamp(table * scale * weight, 0.0, 1.0) + 0.01
                 return "Why the " + title + " plays: " + QuaxelMusicText.Percent(ChosenChance[i]) + " chance (section " + QuaxelMusicText.Fixed(table, 2) + " x surroundings " + QuaxelMusicText.Fixed(scale, 2) + " x palette " + QuaxelMusicText.Fixed(weight, 2) + (carried ? " + 0.15 to carry on" | "") + "), and the dice said yes."
             case QuaxelMusicChoice.FightDrum: return "Why the " + title + " plays: a fight (danger above 0.5) always has a drum."
+            case QuaxelMusicChoice.OpeningPart: return "The opening and verse pair plucked strings with a moving bass when the palette allows."
+            case QuaxelMusicChoice.Reprise: return "The same player takes up the figure from its first appearance."
             case QuaxelMusicChoice.Harmony: return "Why the " + title + " plays: nothing else carried the harmony, so the palette's favourite was added."
             case QuaxelMusicChoice.Foundation: return "Why the " + title + " plays: nothing sat under the harmony, so the palette's favourite low voice was added."
             case QuaxelMusicChoice.Carrier:
-                if Ensemble == QuaxelMusicEnsemble.Band { return "The melody voice: a tune sings in " + QuaxelMusicText.Percent(MelodyChance(section)) + " of " + (string)section.Name + "s, and this one does." }
+                if Ensemble == QuaxelMusicEnsemble.Band { return "The reed carries the theme in this section." }
                 return "The melody voice of the " + (string)Ensemble.Name + "."
             case QuaxelMusicChoice.Answerer: return "The answering voice: the backing voice chosen to echo the tune in its pauses."
             default: return "Part of the " + (string)Ensemble.Name + ", which always plays it."

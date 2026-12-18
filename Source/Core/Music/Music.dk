@@ -149,6 +149,9 @@ QuaxelMusic
         Inbox.Target.Water = Math.Clamp(context.Water, 0.0, 1.0)
         Inbox.Target.Mountains = Math.Clamp(context.Mountains, 0.0, 1.0)
         Inbox.Target.Structures = Math.Clamp(context.Structures, 0.0, 1.0)
+        Inbox.Target.Plains = Math.Clamp(context.Plains, 0.0, 1.0)
+        Inbox.Target.Roads = Math.Clamp(context.Roads, 0.0, 1.0)
+        Inbox.Target.Purpose = Math.Clamp(context.Purpose, 0.0, 1.0)
         Inbox.Target.Danger = Math.Clamp(context.Danger, 0.0, 1.0)
         Inbox.Target.Aftermath = Math.Clamp(context.Aftermath, 0.0, 1.0)
     }

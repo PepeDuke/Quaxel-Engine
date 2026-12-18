@@ -118,10 +118,11 @@ QuaxelMusicComposer
     // phrasing, and a touch of the player's own: up to 4 ms more.
     -PhraseNote(QuaxelMusicNote []& notes, int s)
     {
-        if Ensemble != QuaxelMusicEnsemble.StringQuartet || notes.Len == 0 { return }
+        if notes.Len == 0 { return }
         long last = notes.Len - 1
         notes[last].Late = TuneLate[s] + Touch.Unit() * 0.004
         notes[last].Shape = (QuaxelMusicShape)TuneShape[s]
+        if Ensemble == QuaxelMusicEnsemble.Band { return }
         notes[last].Bow = (QuaxelMusicBow)TuneBow[s]
         notes[last].Glide = TuneGlide[s]
     }

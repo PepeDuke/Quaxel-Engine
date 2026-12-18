@@ -10,6 +10,9 @@ QuaxelMusicVoice
     // Whether the note plays from a sample bank, and where in it. The engine
     // moves the playhead on as the bank plays (QuaxelMusicSampleBank.Play).
     bool Sampled
+    -bool Brass
+
+    int BankIndex() { return Brass ? QuaxelMusicInstrument.Count | Instrument.Value }
     QuaxelMusicSampleCursor Playhead
     // In hertz.
     float Frequency
@@ -25,6 +28,8 @@ QuaxelMusicVoice
     long EndStep
     // Frames to wait before the note sounds (QuaxelMusicNote.Late).
     int Wait
+    -int DampAfter = -1
+    bool LeadGuitar
     // How its loudness moves while it sounds (QuaxelMusicNote.Shape).
     QuaxelMusicShape Shape
     // Damped by the palm (QuaxelMusicNote.Damped): played through a dark
@@ -95,6 +100,7 @@ QuaxelMusicVoice
     {
         Active = true
         Instrument = note.Instrument
+        Brass = note.Brass && Instrument == QuaxelMusicInstrument.Pad
         Pitch = note.Pitch
         Frequency = 440.0 * Math.Pow(2.0, (float)(note.Pitch - 69) / 12.0)
         Velocity = note.Velocity
@@ -103,6 +109,8 @@ QuaxelMusicVoice
         Hold = note.Length * framesPerStep
         EndStep = 0
         Wait = 0
+        DampAfter = -1
+        LeadGuitar = note.LeadGuitar
         Shape = note.Shape
         Tone = 0.0
         Level = 0.0
@@ -139,6 +147,14 @@ QuaxelMusicVoice
                 release = 4.0
                 break
             case QuaxelMusicInstrument.Pad:
+                if Brass {
+                    Gain = 0.19
+                    Send = 0.41
+                    attack = 0.055
+                    release = 0.21
+                    tauB = 0.045
+                    break
+                }
                 Gain = 0.07
                 Send = 0.55
                 attack = 1.2
@@ -146,11 +162,11 @@ QuaxelMusicVoice
                 Pan = note.Pitch % 3 == 0 ? -0.35 | (note.Pitch % 3 == 1 ? 0.35 | 0.0)
                 break
             case QuaxelMusicInstrument.Bass:
-                Gain = 0.30
+                Gain = 0.34
                 Send = 0.08
                 attack = 0.01
-                release = 0.25
-                tauA = 1.2
+                release = 0.14
+                tauA = 0.48
                 break
             case QuaxelMusicInstrument.Pluck:
                 Gain = 0.45
@@ -174,10 +190,10 @@ QuaxelMusicVoice
                 Send = 0.5
                 Pan = 0.1
                 attack = 0.12
-                release = 0.35
+                release = 0.15
                 break
             case QuaxelMusicInstrument.Wind:
-                Gain = 0.55
+                Gain = 0.44
                 Send = 0.6
                 attack = 2.0
                 release = 3.0
@@ -195,10 +211,10 @@ QuaxelMusicVoice
             case QuaxelMusicInstrument.LowDrum:
                 Gain = 0.60
                 Send = 0.3
-                tauA = 0.5
+                tauA = Pitch <= 30 ? 0.46 | 0.22
                 tauB = 0.03
                 tauC = 0.008
-                Hold = 36000
+                Hold = Pitch <= 30 ? 57600 | 36000
                 break
             case QuaxelMusicInstrument.FrameDrum:
                 Gain = 0.22
@@ -210,7 +226,7 @@ QuaxelMusicVoice
                 Hold = 14400
                 break
             case QuaxelMusicInstrument.Drip:
-                Gain = 0.10
+                Gain = 0.048
                 Send = 0.8
                 Pan = Math.Mod((float)note.Pitch * 0.61 + Velocity * 3.0, 1.6) - 0.8
                 tauA = 0.07
@@ -235,7 +251,7 @@ QuaxelMusicVoice
             // The quartet is heard close, in a small room: little reverb.
             case QuaxelMusicInstrument.Violin:
                 Gain = 0.22
-                Send = 0.22
+                Send = 0.46
                 Pan = -0.45
                 StartBowed(280.0, 520.0, 2600.0, 3400.0, 5.6, 0.0045)
                 // The scratch as the bow bites.
@@ -245,7 +261,7 @@ QuaxelMusicVoice
                 break
             case QuaxelMusicInstrument.SecondViolin:
                 Gain = 0.17
-                Send = 0.22
+                Send = 0.42
                 Pan = -0.15
                 StartBowed(280.0, 520.0, 2600.0, 3100.0, 5.4, 0.004)
                 // The scratch as the bow bites.
@@ -255,7 +271,7 @@ QuaxelMusicVoice
                 break
             case QuaxelMusicInstrument.Viola:
                 Gain = 0.19
-                Send = 0.22
+                Send = 0.4
                 Pan = 0.2
                 StartBowed(220.0, 400.0, 2000.0, 2500.0, 5.2, 0.004)
                 // The scratch as the bow bites.
@@ -265,7 +281,7 @@ QuaxelMusicVoice
                 break
             case QuaxelMusicInstrument.Cello:
                 Gain = 0.29
-                Send = 0.2
+                Send = 0.32
                 Pan = 0.45
                 StartBowed(110.0, 210.0, 1100.0, 1500.0, 5.0, 0.0035)
                 // The scratch as the bow bites.
@@ -303,7 +319,7 @@ QuaxelMusicVoice
     {
         Sampled = true
         Playhead = cursor
-        float touch = Bowed() ? 1.5 * (0.25 + 0.75 * Velocity * Velocity) | 0.45 + 0.55 * Velocity
+        float touch = Bowed() ? 0.33 + 0.86 * Velocity | 0.45 + 0.55 * Velocity
         Gain = 32767.0 * 0.56 * SampleBalance() * touch
         AttackRate = 1.0 - Math.Exp(-1.0 / (0.008 * 48000.0))
         // A recorded hit rings out to its end; the synthesized one is cut
@@ -321,12 +337,14 @@ QuaxelMusicVoice
     // in the stand-in recordings) and the cello, rich already, a little back.
     -float SampleBalance()
     {
+        if Brass { return 1.05 }
         Switch (Instrument)
         {
-            case QuaxelMusicInstrument.Violin: return 1.35
-            case QuaxelMusicInstrument.SecondViolin: return 0.85
-            case QuaxelMusicInstrument.Viola: return 0.9
-            case QuaxelMusicInstrument.Cello: return 0.8
+            case QuaxelMusicInstrument.Lead: return 0.62
+            case QuaxelMusicInstrument.Violin: return 1.16
+            case QuaxelMusicInstrument.SecondViolin: return 1.08
+            case QuaxelMusicInstrument.Viola: return 1.2
+            case QuaxelMusicInstrument.Cello: return 0.91
             // The band's recordings, matched to the synthesized parts they
             // replace: the guitar to their loudness, the hits nearer their
             // peaks, since a dry recorded hit is short where the synthesized
@@ -372,7 +390,7 @@ QuaxelMusicVoice
     // keeps its level.
     -float Swell()
     {
-        if !Bowed() || Shape == QuaxelMusicShape.Even { return 1.0 }
+        if (!Bowed() && !Brass && Instrument != QuaxelMusicInstrument.Lead) || Shape == QuaxelMusicShape.Even { return 1.0 }
         if Shape != QuaxelMusicShape.Natural {
             float t = Math.Clamp((float)Age / (float)Math.Max(1, Hold), 0.0, 1.0)
             if Shape == QuaxelMusicShape.Swell { return 0.82 + 0.36 * 4.0 * t * (1.0 - t) }
@@ -397,7 +415,7 @@ QuaxelMusicVoice
     {
         float [800] out
         bool bowed = Bowed()
-        // Opens from 2.5 kHz for the softest bow to past 14 kHz for the
+        // Opens from 2.2 kHz for the softest bow to 8.2 kHz for the
         // loudest, set once a block. A damped string sounds below 1.6 kHz.
         float colour = 1.0
         if Damped {
@@ -406,10 +424,15 @@ QuaxelMusicVoice
         }
         else if bowed {
             float bow = Math.Clamp(Velocity * Swell(), 0.0, 1.0)
-            colour = 1.0 - Math.Exp(-6.2831853 * (2500.0 + 12000.0 * bow * bow) / 48000.0)
+            colour = 1.0 - Math.Exp(-6.2831853 * (2200.0 + 6000.0 * bow * bow) / 48000.0)
         }
         for i : 0; i < count; i++ {
             float sound = played[i]
+            // The recording supplies the beater and room. Reinforce only
+            // accented strokes so the rolls don't pile up low frequencies.
+            if Instrument == QuaxelMusicInstrument.LowDrum && Pitch <= 36 && Velocity > 0.45 && Age < 96000 {
+                sound += DrumBody() * Velocity * (Pitch <= 30 ? 0.31 | 0.105)
+            }
             if bowed {
                 Tone += colour * (sound - Tone)
                 sound = Tone
@@ -617,7 +640,8 @@ QuaxelMusicVoice
                 RenderDrone(out, count, seconds)
                 break
             case QuaxelMusicInstrument.Pad:
-                RenderPad(out, count, seconds)
+                if Brass { RenderHorn(out, count) }
+                else { RenderPad(out, count, seconds) }
                 break
             case QuaxelMusicInstrument.Bass:
                 RenderBass(out, count)
@@ -672,6 +696,10 @@ QuaxelMusicVoice
         float wet = gain * Send
         for i : 0; i < count; i++ {
             float value = out[i]
+            if DampAfter >= 0 {
+                if DampAfter == 0 { FadeOut(240) }
+                DampAfter--
+            }
             if FadeTotal > 0 {
                 value *= (float)Math.Max(FadeLeft, 0) / (float)FadeTotal
                 FadeLeft--
@@ -687,6 +715,14 @@ QuaxelMusicVoice
         // and under half a sample step it ends at once.
         if Age >= Hold && Level < 0.003 { FadeOut(2400) }
         if Age >= Hold && Level * Gain < 0.5 { Active = false }
+    }
+
+    // Both strokes can be waiting in the same audio block. Count only
+    // frames in which this voice actually sounds, and keep the first cut.
+    DampAt(int frames)
+    {
+        int remaining = Math.Max(0, frames - Wait)
+        if DampAfter < 0 || remaining < DampAfter { DampAfter = remaining }
     }
 
     // Ends the voice with a short linear fade instead of a click.
@@ -723,14 +759,29 @@ QuaxelMusicVoice
         }
     }
 
+    -RenderHorn(float [800]& out, int count)
+    {
+        for i : 0; i < count; i++ {
+            float env = Envelope() * Swell()
+            float f = Frequency * (1.0 - 0.018 * DecayB + 0.0016 * Sine(5, 4.7))
+            float body = 0.56 * Sine(0, f) + 0.58 * Sine(1, f * 2.0)
+            float edge = 0.38 * Sine(2, f * 3.0) + 0.21 * Sine(3, f * 4.0) + 0.12 * Sine(4, f * 5.0)
+            out[i] = env * (body + edge * Velocity * env)
+        }
+    }
+
     -RenderBass(float [800]& out, int count)
     {
         float c = Coefficient(220.0 + 300.0 * Velocity)
         float f = Frequency
         for i : 0; i < count; i++ {
             float env = Envelope()
-            float s = Sine(0, f) + 0.35 * Saw(1, f)
-            out[i] = Filter(s, c, 1.0) * env * (0.7 + 0.3 * DecayA)
+            // Below E2 the fundamental already fills the sub register.
+            // Keep a third harmonic to carry the attack on small speakers.
+            float sub = f >= 80.0 ? 0.42 * Sine(1, f * 0.5) | 0.0
+            float bite = 0.31 * Sine(2, f * 2.0) + 0.19 * Sine(3, f * 3.0)
+            float s = 0.84 * Sine(0, f) + sub + bite * (0.35 + DecayA)
+            out[i] = Filter(s, c, 1.0) * env * (0.76 + 0.24 * DecayA)
         }
     }
 
@@ -787,7 +838,7 @@ QuaxelMusicVoice
             float env = Envelope()
             float tone = Sine(0, f) + 0.33 * Sine(1, f * 3.0) + 0.12 * Sine(2, f * 5.0)
             Filter(White(), breathC, 0.4)
-            out[i] = (tone * 0.6 + Band * 0.35) * env
+            out[i] = (tone * 0.6 + Band * 0.35) * env * Swell()
         }
     }
 
@@ -820,14 +871,19 @@ QuaxelMusicVoice
     }
 
     // A sine whose pitch falls quickly after the hit, with a dull click.
+    -float DrumBody()
+    {
+        // Two modes of the head. The higher one dies away first.
+        float f = Math.Clamp(Frequency, 39.0, 94.0) * (1.0 + 1.35 * DecayB)
+        return DecayA * (0.82 * Sine(0, f) + 0.28 * DecayA * Sine(1, f * 1.59))
+    }
+
     -RenderLowDrum(float [800]& out, int count)
     {
-        float f = Frequency
         for i : 0; i < count; i++ {
             Envelope()
-            float tone = Sine(0, f * (1.0 + 1.5 * DecayB))
             Smooth += 0.08 * (White() - Smooth)
-            out[i] = tone * DecayA + Smooth * DecayC * 2.0
+            out[i] = DrumBody() + Smooth * DecayC * 2.0
         }
         Level = DecayA
     }

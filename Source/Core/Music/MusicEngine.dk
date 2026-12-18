@@ -1,8 +1,8 @@
 // Composes and synthesizes the music. It reads what the game wants only from
 // a QuaxelMusicInbox, once a block in Receive, and reports back only through
 // a QuaxelMusicStatus in Publish, so nothing else touches it and it can run
-// on a thread of its own. The composer writes each section a bar before it
-// plays, from the three before it and the listener's surroundings, and the
+// on a thread of its own. The quartet writes a bar ahead. Live bands take
+// the latest surroundings at the boundary, and the
 // engine turns its notes into synthesized voices with their own reverb.
 QuaxelMusicEngine
 {
@@ -13,7 +13,7 @@ QuaxelMusicEngine
     -QuaxelMusicNote [] Notes
     // The first note not yet started.
     -int NextNote
-    // Segments[0] is playing; one more is written during its last bar.
+    // Segments[0] is playing. The quartet also queues its next section.
     -QuaxelMusicSegment [] Segments
     // Sixteenth notes since the music started, and frames into the current one.
     -long Step
@@ -34,6 +34,7 @@ QuaxelMusicEngine
     -uint VoiceSeed = (uint)0x2545F491
     // What the game last reported, and the smoothed view the music acts on.
     -QuaxelMusicContext Target
+    -float FightHold
     -QuaxelMusicContext Heard
     // Grief from deaths, fading over about a minute; it adds to the game's
     // own Aftermath.
@@ -124,7 +125,10 @@ QuaxelMusicEngine
         for i : 0; i < Voices.Len; i++ {
             if Voices[i].Sampled { Voices[i].Active = false }
         }
-        while Banks.Len < QuaxelMusicInstrument.Count { Banks++ }
+        // The pad has a second articulation, still muted/exported with its stem.
+        while Banks.Len <= QuaxelMusicInstrument.Count { Banks++ }
+        Banks[QuaxelMusicInstrument.Count].Clear()
+        if folder != "" { Banks[QuaxelMusicInstrument.Count].Load(folder + "/Horn.wav") }
         for instrument : QuaxelMusicInstrument {
             int i = instrument.Value
             Banks[i].Clear()
@@ -137,6 +141,13 @@ QuaxelMusicEngine
     // Starts a new piece; the same seed and surroundings play the same music.
     -Start(uint seed, QuaxelMusicContext heard)
     {
+        // Do not carry sustained parts or delayed attacks into a new piece.
+        for i : 0; i < Voices.Len; i++ {
+            if Voices[i].Active {
+                if Voices[i].Wait > 0 { Voices[i].Active = false }
+                else { Voices[i].FadeOut(7200) }
+            }
+        }
         Composer.Begin(seed)
         Notes.Clear()
         Segments.Clear()
@@ -144,6 +155,7 @@ QuaxelMusicEngine
         Step = 0
         StepFrame = 0
         Heard = heard
+        FightHold = heard.Fighting() ? 1.4 | 0.0
         Reverb.Clear()
         Limiter.Clear()
         AdaptRoom()
@@ -162,7 +174,7 @@ QuaxelMusicEngine
             while Notes.Len > kept { Notes-- }
             NextNote = 0
         }
-        long start = 0
+        long start = Step
         if Segments.Len > 0 {
             QuaxelMusicSegment last = Segments[Segments.Len - 1]
             start = last.StartStep + (long)(last.Bars * 16)
@@ -230,15 +242,18 @@ QuaxelMusicEngine
         Playing = false
     }
 
-    // Moves the smoothed surroundings towards the reported ones. Danger rises
-    // within seconds but settles slowly, so a fight is not forgotten at once.
+    // A real attack is audible on the next beat. Hold through brief breaks
+    // in contact, then release much faster than the landscape fades.
     -Listen(float seconds)
     {
         Grief *= Math.Exp(-seconds / 60.0)
-        float fast = 1.0 - Math.Exp(-seconds / 1.5)
-        float slow = 1.0 - Math.Exp(-seconds / 12.0)
+        float fast = 1.0 - Math.Exp(-seconds / 0.16)
+        float slow = 1.0 - Math.Exp(-seconds / 1.35)
         float even = 1.0 - Math.Exp(-seconds / 4.0)
+        FightHold = Target.Fighting() ? 1.4 | Math.Max(0.0, FightHold - seconds)
         Heard.Danger += (Target.Danger - Heard.Danger) * (Target.Danger > Heard.Danger ? fast | slow)
+        if FightHold > 0.0 { Heard.Danger = Math.Max(Heard.Danger, 0.5) }
+        Heard.Purpose += (Target.Purpose - Heard.Purpose) * (Target.Purpose > Heard.Purpose ? fast | slow)
         // Grief is held back while the fight goes on.
         float aftermath = Math.Clamp(Target.Aftermath + Grief * (1.0 - Target.Danger), 0.0, 1.0)
         Heard.Aftermath += (aftermath - Heard.Aftermath) * even
@@ -246,6 +261,8 @@ QuaxelMusicEngine
         Heard.Water += (Target.Water - Heard.Water) * even
         Heard.Mountains += (Target.Mountains - Heard.Mountains) * even
         Heard.Structures += (Target.Structures - Heard.Structures) * even
+        Heard.Plains += (Target.Plains - Heard.Plains) * even
+        Heard.Roads += (Target.Roads - Heard.Roads) * (Target.Roads > Heard.Roads ? fast | slow)
     }
 
     // Indoors the room is smaller and duller; in the mountains it echoes.
@@ -256,45 +273,50 @@ QuaxelMusicEngine
         Reverb.Settings.Wet = Math.Clamp(0.35 + 0.1 * Heard.Mountains + 0.05 * Heard.Water, 0.0, 1.0)
     }
 
-    // True when danger has jumped since the playing section was written and
-    // it is too calm to answer it.
-    -bool MustBreakOff()
+    // Combat takes the next beat. A change of pace on the road, or a
+    // release after danger, waits for the next pair of beats.
+    -bool MustBreakOff(int into)
     {
-        if Segments.Len != 1 { return false }
-        QuaxelMusicSegment playing = Segments[0]
-        return Heard.Danger - playing.Context.Danger > 0.35 && playing.Energy < 0.75
+        if Segments.Len != 1 || into <= 0 || into % 4 != 0 { return false }
+        if Composer.CurrentEnsemble() == QuaxelMusicEnsemble.Battle { return Composer.PhaseChanged() }
+        if Composer.CurrentEnsemble() != QuaxelMusicEnsemble.Band { return false }
+        QuaxelMusicContext was = Segments[0].Context
+        if Heard.Fighting() && !was.Fighting() { return true }
+        return into % 8 == 0 && (was.Fighting() != Heard.Fighting() || was.Travelling() != Heard.Travelling())
     }
 
-    // Ends the playing section at this bar line and writes the next one to
-    // start here. Held chords let go; plucked notes ring out.
-    -BreakOff()
+    -BreakOff(int into)
     {
-        Segments[0].Bars = (int)((Step - Segments[0].StartStep) / 16)
-        Segments[0].Broaden = 0
+        Composer.Interrupted(into)
         while Notes.Len > NextNote { Notes-- }
         if Composer.Inspecting() {
             Composer.InspectDrop(Step, 1)
-            Composer.InspectCut(Segments[0].Bars)
+            Composer.InspectCut((into + 15) / 16)
         }
         for i : 0; i < Voices.Len; i++ {
             if !Voices[i].Active { continue }
             QuaxelMusicInstrument instrument = Voices[i].Instrument
             if instrument == QuaxelMusicInstrument.Drone || instrument == QuaxelMusicInstrument.Pad || instrument == QuaxelMusicInstrument.Wind || instrument == QuaxelMusicInstrument.Lead || instrument == QuaxelMusicInstrument.Bass || instrument == QuaxelMusicInstrument.Erhu || instrument == QuaxelMusicInstrument.Violin || instrument == QuaxelMusicInstrument.SecondViolin || instrument == QuaxelMusicInstrument.Viola || instrument == QuaxelMusicInstrument.Cello { Voices[i].Release(2400) }
         }
-        ComposeAhead(true)
+        Segments.Clear()
+        ComposeAhead(Heard.Fighting())
+        ApplyTempo(Segments[0].Tempo)
     }
 
-    // Moves to the next section when this step starts it, writes the one after
-    // during the last bar, and starts this step's notes.
+    // Keep the entire route, committing the live arrangement on its downbeat.
     -BeginStep()
     {
-        long intoSection = Step - Segments[0].StartStep
-        if intoSection > 0 && intoSection % 16 == 0 && MustBreakOff() { BreakOff() }
+        int intoSection = (int)(Step - Segments[0].StartStep)
+        bool live = Composer.CurrentEnsemble() != QuaxelMusicEnsemble.StringQuartet
+        if Segments.Len == 1 && intoSection >= Segments[0].Bars * 16 {
+            ComposeAhead(live && Heard.Fighting() && !Segments[0].Context.Fighting())
+        }
+        else if MustBreakOff(intoSection) { BreakOff(intoSection) }
         if Segments.Len > 1 && Step >= Segments[1].StartStep {
             Segments -= [0]
             ApplyTempo(Segments[0].Tempo)
         }
-        if Segments.Len == 1 && Step >= Segments[0].StartStep + (long)(Segments[0].Bars * 16 - 16) { ComposeAhead(false) }
+        if !live && Segments.Len == 1 && Step >= Segments[0].StartStep + (long)(Segments[0].Bars * 16 - 16) { ComposeAhead(false) }
         FramesPerStep = FramesOfStep(Step)
         while NextNote < Notes.Len && Notes[NextNote].Step <= Step {
             if Notes[NextNote].Step == Step { StartVoice(Notes[NextNote]) }
@@ -306,6 +328,7 @@ QuaxelMusicEngine
     {
         // A string struck again stops ringing its last note, as a real one does.
         bool restrike = note.Instrument == QuaxelMusicInstrument.Pluck || note.Instrument == QuaxelMusicInstrument.Dulcimer
+        int delay = (int)(Math.Clamp(note.Late, 0.0, 0.25) * 48000.0)
         int active = 0
         int quietest = -1
         // A bowed string's note that ends where this one starts, at another
@@ -317,7 +340,7 @@ QuaxelMusicEngine
         for i : 0; i < Voices.Len; i++ {
             if !Voices[i].Active { continue }
             active++
-            if restrike && Voices[i].Instrument == note.Instrument && Voices[i].Pitch == note.Pitch { Voices[i].FadeOut(240) }
+            if restrike && Voices[i].Instrument == note.Instrument && Voices[i].Pitch == note.Pitch && Voices[i].LeadGuitar == note.LeadGuitar { Voices[i].DampAt(delay) }
             if Voices[i].Instrument == note.Instrument && Voices[i].Bowed() && Voices[i].Pitch != note.Pitch && Voices[i].EndStep == note.Step && slurred { before = i }
             if quietest < 0 || Voices[i].Loudness() < Voices[quietest].Loudness() { quietest = i }
         }
@@ -333,10 +356,10 @@ QuaxelMusicEngine
         VoiceSeed = VoiceSeed * (uint)1664525 + (uint)1013904223
         Voices[slot].Start(note, FramesPerStep, VoiceSeed)
         Voices[slot].EndStep = note.Step + (long)note.Length
-        Voices[slot].Wait = (int)(Math.Clamp(note.Late, 0.0, 0.25) * 48000.0)
+        Voices[slot].Wait = delay
         // A bowed note lasts as its steps will play, through a ritardando.
         if Voices[slot].Bowed() { Voices[slot].Hold = FramesFor(note.Step, note.Length) }
-        int bank = note.Instrument.Value
+        int bank = Voices[slot].BankIndex()
         if bank < Banks.Len && Banks[bank].Loaded() { Voices[slot].UseSamples(Banks[bank].BeginTake(note.Pitch, note.Velocity, note.Take)) }
         if before >= 0 && before != slot && Voices[before].Active {
             // Past the recording's bite, 80 ms in, but not past its loop.
@@ -387,7 +410,7 @@ QuaxelMusicEngine
                     // The bank plays from the voice's cursor; the voice shapes it.
                     QuaxelMusicSampleCursor cursor = Voices[i].Playhead
                     float [800] played
-                    Banks[instrument].Play(cursor, played, count - wait)
+                    Banks[Voices[i].BankIndex()].Play(cursor, played, count - wait)
                     Voices[i].Playhead = cursor
                     Voices[i].RenderSampled(played, music, send, done + wait, count - wait, audible)
                 }
@@ -409,6 +432,62 @@ QuaxelMusicEngine
     }
 }
 T{
+    AThreatInTheLastBarTakesTheNextBeat()
+    {
+        QuaxelMusicEngine engine
+        QuaxelMusicContext field
+        engine.Start((uint)23, field)
+        // The last bar used to have an entire calm verse queued already.
+        engine.Step = 48
+        engine.BeginStep()
+        engine.Target.Danger = 0.6
+        engine.Listen(1.0 / 60.0)
+        engine.Step = 51
+        engine.BeginStep()
+        T.AreEqual(engine.Segments[0].StartStep, (long)0)
+        engine.Step = 52
+        engine.BeginStep()
+        T.AreEqual(engine.Segments[0].StartStep, (long)52)
+        T.IsTrue(engine.Segments[0].Context.Fighting())
+        T.IsTrue(engine.Segments[0].Tempo >= 108.0)
+        engine.Target.Danger = 0.0
+        engine.Target.Purpose = 1.0
+        engine.Listen(0.7)
+        engine.Step = 60
+        engine.BeginStep()
+        T.IsTrue(engine.Segments[0].Context.Fighting())
+        engine.Listen(1.0)
+        engine.Step = 68
+        engine.BeginStep()
+        T.IsTrue(engine.Segments[0].Context.Travelling())
+        T.AreEqual(engine.Segments[0].StartStep, (long)68)
+    }
+
+    DelayedStrokesWaitForTheNextFingerOnTheSameGuitar()
+    {
+        QuaxelMusicEngine engine
+        engine.ApplyTempo(100.0)
+        QuaxelMusicNote note
+        note.Pitch = 60
+        note.Length = 8
+        note.Instrument = QuaxelMusicInstrument.Pluck
+        note.Velocity = 0.8
+        engine.StartVoice(note)
+        note.LeadGuitar = true
+        engine.StartVoice(note)
+        note.LeadGuitar = false
+        note.Late = 0.05
+        engine.StartVoice(note)
+        float [1600] mix
+        float [800] send
+        for i : 0; i < 4; i++ {
+            engine.Voices[0].Render(mix, send, 0, 800, 1.0)
+            engine.Voices[1].Render(mix, send, 0, 800, 1.0)
+            T.AreEqual(engine.Voices[0].Active, i < 3)
+            T.IsTrue(engine.Voices[1].Active)
+        }
+    }
+
     // A section's ritardando lengthens its last steps, up to a fifth, and
     // the next section is back in tempo; one without keeps its tempo.
     TheRitardandoBroadensTheEnd()

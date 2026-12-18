@@ -1,0 +1,274 @@
+// The score is small enough to keep both the future and the entire played
+// prefix. Commit the order before drawing a single instrument. Only revise
+// the unwritten contrast passages when the world changes.
+QuaxelMusicCue
+{
+    QuaxelMusicSection Section
+    QuaxelMusicRole Role
+    // The actual players and first sung interval, filled after composition.
+    int Players
+    int First = -1
+    int Interval
+}
+
+QuaxelMusicComposer
+{
+    -QuaxelMusicCue [] Score
+    -QuaxelMusicRole Role
+    -int RepriseOf = -1
+    -bool Revised
+    -bool EndsOpen
+    -bool BattleTurnPending
+
+    -Cue(QuaxelMusicSection section, QuaxelMusicRole role)
+    {
+        QuaxelMusicCue cue
+        cue.Section = section
+        cue.Role = role
+        Score += cue
+    }
+
+    -PlanSong(QuaxelMusicSection first)
+    {
+        // Form and melodic material use their own stream. A cymbal or
+        // a weather change must never decide how the theme comes back.
+        QuaxelRandom form
+        form.Begin(IntentSeed * (uint)2654435761 + SongsBegun * (uint)7919)
+        for i : 0; i < 9; i++ {
+            MotifSeeds[i] = form.Next()
+            MotifMade[i] = true
+        }
+        bool longForm = form.Unit() < 0.48
+        bool battle = Ensemble == QuaxelMusicEnsemble.Battle
+        bool fierce = battle || Context.Fighting()
+        bool quiet = !fierce && Context.Aftermath > 0.4
+        Cue(first, QuaxelMusicRole.Statement)
+        if first == QuaxelMusicSection.Outro { return }
+        if first == QuaxelMusicSection.PreChorus { Cue(QuaxelMusicSection.Chorus, QuaxelMusicRole.Return) }
+        if first != QuaxelMusicSection.Verse {
+            Cue(QuaxelMusicSection.Verse, QuaxelMusicRole.Answer)
+        }
+        if quiet { Cue(QuaxelMusicSection.Bridge, QuaxelMusicRole.Climb) }
+        else { Cue(QuaxelMusicSection.PreChorus, QuaxelMusicRole.Climb) }
+        Cue(QuaxelMusicSection.Chorus, QuaxelMusicRole.Return)
+
+        // A second pass through the question gives the listener time to
+        // learn it. No full stop until the last return.
+        if fierce || (longForm && !quiet && first != QuaxelMusicSection.Chorus) {
+            Cue(QuaxelMusicSection.Instrumental, QuaxelMusicRole.Answer)
+            Cue(QuaxelMusicSection.Verse, QuaxelMusicRole.Answer)
+            Cue(QuaxelMusicSection.Chorus, QuaxelMusicRole.Return)
+        }
+        Cue(fierce ? QuaxelMusicSection.PostChorus | QuaxelMusicSection.Breakdown, QuaxelMusicRole.Retreat)
+        if quiet || longForm { Cue(QuaxelMusicSection.Verse, QuaxelMusicRole.Answer) }
+        Cue(fierce ? QuaxelMusicSection.PreChorus | QuaxelMusicSection.Bridge, QuaxelMusicRole.Climb)
+        Cue(QuaxelMusicSection.Chorus, QuaxelMusicRole.Peak)
+        // The extra echo lets the high note subside before the coda.
+        if quiet || Score.Len < 7 { Cue(QuaxelMusicSection.Breakdown, QuaxelMusicRole.Retreat) }
+        Cue(QuaxelMusicSection.Outro, QuaxelMusicRole.Farewell)
+        GoalChorus = 0
+        for cue : Score {
+            if cue.Section == QuaxelMusicSection.Chorus { GoalChorus++ }
+        }
+    }
+
+    // Keep every cadence already promised, especially the downbeat after
+    // a build. A change in danger can accelerate the approach or thin it out.
+    -AdaptScore(bool urgent)
+    {
+        Revised = false
+        if SectionsInSong == 0 { return }
+        if BattleTurnPending && Ensemble == QuaxelMusicEnsemble.Battle {
+            // A fight can end before a long form reaches its summit.
+            // Keep the entire played prefix and bring the peak forward at
+            // the change of mode. If already in a chorus, take a breath first.
+            BattleTurnPending = false
+            if !GoalReached {
+                while Score.Len > SectionsInSong { Score-- }
+                if Score[SectionsInSong - 1].Section == QuaxelMusicSection.Chorus {
+                    Cue(QuaxelMusicSection.PostChorus, QuaxelMusicRole.Retreat)
+                }
+                GoalChorus = ChorusesSung + 1
+                Cue(QuaxelMusicSection.Chorus, QuaxelMusicRole.Peak)
+                Cue(QuaxelMusicSection.Instrumental, QuaxelMusicRole.Answer)
+                Cue(QuaxelMusicSection.Verse, QuaxelMusicRole.Answer)
+                Cue(QuaxelMusicSection.PreChorus, QuaxelMusicRole.Climb)
+                Cue(QuaxelMusicSection.Chorus, QuaxelMusicRole.Return)
+                Cue(QuaxelMusicSection.PostChorus, QuaxelMusicRole.Retreat)
+                Cue(QuaxelMusicSection.Outro, QuaxelMusicRole.Farewell)
+                Revised = true
+            }
+        }
+        bool fight = urgent || Context.Fighting()
+        bool grief = !fight && Context.Aftermath > 0.4
+        if !fight && !grief { return }
+        for i : SectionsInSong; i < Score.Len; i++ {
+            QuaxelMusicSection before = Score[i].Section
+            if Score[i].Role == QuaxelMusicRole.Retreat {
+                Score[i].Section = fight ? QuaxelMusicSection.PostChorus | QuaxelMusicSection.Breakdown
+            }
+            if Score[i].Role == QuaxelMusicRole.Climb {
+                Score[i].Section = fight ? QuaxelMusicSection.PreChorus | QuaxelMusicSection.Bridge
+            }
+            if Score[i].Role == QuaxelMusicRole.Answer && i == SectionsInSong && urgent {
+                Score[i].Section = QuaxelMusicSection.Instrumental
+            }
+            if Score[i].Section != before { Revised = true }
+        }
+    }
+
+    -float RoleEnergy(QuaxelMusicSection section)
+    {
+        float base = EnergyOf(section)
+        if Role == QuaxelMusicRole.Statement { return Math.Min(base, 0.54) }
+        if Role == QuaxelMusicRole.Return { return 0.67 }
+        if Role == QuaxelMusicRole.Retreat { return 0.22 }
+        if Role == QuaxelMusicRole.Peak { return 0.94 }
+        if Role == QuaxelMusicRole.Farewell { return 0.14 }
+        return base
+    }
+
+    bool PhaseChanged() { return BattleTurnPending }
+
+    // Only the notes that actually sounded count. A cut before the summit
+    // turns this passage into a climb and leaves the peak due next.
+    Interrupted(int played)
+    {
+        BigBuild = false
+        if !GoalHere || GoalStep < played || SectionsInSong == 0 { return }
+        GoalReached = false
+        Score++
+        for i : (int)Score.Len - 1; i > SectionsInSong; i-- { Score[i] = Score[i - 1] }
+        QuaxelMusicCue peak
+        peak.Role = QuaxelMusicRole.Peak
+        peak.Section = QuaxelMusicSection.Chorus
+        Score[SectionsInSong] = peak
+        Score[SectionsInSong - 1].Role = QuaxelMusicRole.Climb
+        GoalChorus++
+    }
+
+    -bool Journey() { return Ensemble == QuaxelMusicEnsemble.Band && Context.Travelling() }
+    -bool Skirmish() { return Ensemble == QuaxelMusicEnsemble.Band && Context.Fighting() }
+
+    QuaxelMusicSection Upcoming()
+    {
+        if Score.Len == 0 { return Opening }
+        if SectionsInSong >= Score.Len { return QuaxelMusicSection.Intro }
+        return Score[SectionsInSong].Section
+    }
+
+    QuaxelMusicSection ChooseNext() { return Upcoming() }
+
+    QuaxelMusicSegment ComposeNext(long start, QuaxelMusicNote []& notes, bool urgent)
+    {
+        if ChordCount == 0 { AddChord(0, 4) }
+        if Score.Len > 0 && SectionsInSong >= Score.Len {
+            StartSong()
+            if !CustomChords { PickProgression() }
+        }
+        if Score.Len == 0 { PlanSong(SongsBegun == (uint)1 ? Opening | QuaxelMusicSection.Intro) }
+        AdaptScore(urgent)
+        int index = SectionsInSong
+        QuaxelMusicSection section = Score[index].Section
+        Role = Score[index].Role
+        RepriseOf = -1
+        for i : 0; i < index; i++ {
+            if Score[i].Section == section {
+                RepriseOf = i
+                break
+            }
+        }
+        SectionsInSong++
+        QuaxelMusicSegment segment = Compose(section, Upcoming(), start, notes)
+        Score[index].Players = segment.Instruments
+        for s : 0; s < segment.Bars * 16; s++ {
+            if !TuneOn[s] { continue }
+            if Score[index].First < 0 { Score[index].First = TuneDegree[s] }
+            else if TuneDegree[s] != Score[index].First {
+                Score[index].Interval = TuneDegree[s] - Score[index].First
+                break
+            }
+        }
+        return segment
+    }
+}
+T{
+    InterruptedPeakIsStillDue()
+    {
+        QuaxelMusicComposer composer
+        composer.Begin((uint)19)
+        composer.Context.Purpose = 1.0
+        long at = 0
+        for i : 0; i < 16; i++ {
+            QuaxelMusicNote [] notes
+            QuaxelMusicSegment section = composer.ComposeNext(at, notes, false)
+            if section.Role == QuaxelMusicRole.Peak { break }
+            at += (long)(section.Bars * 16)
+        }
+        T.IsTrue(composer.GoalReached)
+        composer.Interrupted(4)
+        T.IsFalse(composer.GoalReached)
+        composer.Context.Danger = 0.9
+        QuaxelMusicNote [] fight
+        QuaxelMusicSegment payoff = composer.ComposeNext(at + 4, fight, true)
+        T.IsTrue(payoff.Role == QuaxelMusicRole.Peak && composer.GoalReached)
+        T.IsTrue(composer.GoalStep > 0)
+    }
+
+    TheFullScoreKeepsItsPromise()
+    {
+        for seed : 1; seed <= 12; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.SetMode(QuaxelMusicMode.Dorian)
+            composer.SetOpening(QuaxelMusicSection.Chorus)
+            composer.Begin((uint)seed)
+            QuaxelMusicNote [] notes
+            QuaxelMusicSegment first = composer.ComposeNext(0, notes, false)
+            T.IsTrue(first.Role == QuaxelMusicRole.Statement)
+            int count = (int)composer.Score.Len
+            T.IsTrue(count >= 8)
+            int [16] opening
+            for s : 0; s < 16; s++ { opening[s] = composer.TunePitch[s] }
+            long start = (long)(first.Bars * 16)
+            int peaks = 0
+            for i : 1; i < count; i++ {
+                QuaxelMusicCue planned = composer.Score[i]
+                notes.Clear()
+                QuaxelMusicSegment segment = composer.ComposeNext(start, notes, false)
+                T.IsTrue(segment.Role == planned.Role && segment.Section == planned.Section)
+                if segment.Role == QuaxelMusicRole.Peak {
+                    peaks++
+                    T.IsTrue(i >= 6 && composer.RepriseOf == 0)
+                    T.IsTrue(composer.GoalReached && composer.GoalStep == 96)
+                    for s : 0; s < 16; s++ { T.AreEqual(composer.TunePitch[s], opening[s]) }
+                }
+                if peaks == 0 { T.IsFalse(composer.GoalReached) }
+                start += (long)(segment.Bars * 16)
+                if i == count - 1 {
+                    T.IsTrue(segment.Role == QuaxelMusicRole.Farewell)
+                    for note : notes { T.IsTrue(note.Step + (long)note.Length <= start - 4) }
+                }
+            }
+            T.AreEqual(peaks, 1)
+            T.IsTrue(composer.Upcoming() == QuaxelMusicSection.Intro)
+        }
+    }
+
+    TheMoultBringsTheSummitForward()
+    {
+        QuaxelMusicComposer composer
+        composer.SetEnsemble(QuaxelMusicEnsemble.Battle)
+        composer.SetMode(QuaxelMusicMode.Phrygian)
+        composer.SetOpening(QuaxelMusicSection.Verse)
+        composer.Begin((uint)1311)
+        QuaxelMusicNote [] notes
+        composer.ComposeNext(0, notes, false)
+        int first = composer.Score[0].First
+        composer.SetMode(QuaxelMusicMode.HarmonicMinor)
+        QuaxelMusicSegment second = composer.ComposeNext(128, notes, false)
+        T.AreEqual(composer.Score[0].First, first)
+        T.IsTrue(second.Role == QuaxelMusicRole.Peak && composer.GoalReached)
+        for note : notes { T.IsFalse(note.Brass) }
+    }
+}

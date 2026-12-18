@@ -75,7 +75,8 @@ QuaxelMusicComposer
     {
         int mask = 0
         for v : 0; v < 4; v++ { mask |= 1 << VoiceInstrument(v) }
-        Carrier = Chance01(Math.Max(0.6, MelodyChance(section))) ? VoiceInstrument(0) | -1
+        bool sings = Chance01(Math.Max(0.6, MelodyChance(section)))
+        Carrier = sings || HasQuartetTheme(section) ? VoiceInstrument(0) | -1
         Answerer = Carrier >= 0 ? VoiceInstrument(1) | -1
         return mask
     }
@@ -86,6 +87,8 @@ QuaxelMusicComposer
     // the more it moves.
     -int QuartetTexture(QuaxelMusicSection section, float energy)
     {
+        // The title has its own moving viola part.
+        if HasQuartetTheme(section) { return 3 }
         if Sparse(section) { return 0 }
         SeedMotif(section.Value)
         QuaxelRandom r
@@ -101,6 +104,10 @@ QuaxelMusicComposer
     -PlanQuartetBass(QuaxelMusicSection section, int bars, bool open)
     {
         if CustomChords { return }
+        if HasQuartetTheme(section) {
+            PlanQuartetTheme(section, bars, open)
+            return
+        }
         if Sparse(section) {
             PlanPedal(bars, open)
             return
@@ -420,6 +427,10 @@ QuaxelMusicComposer
             SectionTexture[section.Value] = texture
         }
         LastTexture = texture
+        if HasQuartetTheme(section) {
+            AccompanyQuartetTheme(section, bars, energy)
+            return
+        }
         bool descant = Carrier < 0
         QuaxelRandom r
         r.Begin(MotifSeeds[section.Value] + (uint)4099)
@@ -694,7 +705,13 @@ T{
                 QuaxelMusicNote [] notes
                 QuaxelMusicSegment segment = band.ComposeNext(at, notes, false)
                 T.AreEqual(segment.Broaden, 0)
-                for note : notes { T.AreEqual(note.Late, 0.0) }
+                for note : notes {
+                    // The band's timing flexes only in the melody and its
+                    // picked response. The rhythm section stays on the grid.
+                    if note.Instrument == QuaxelMusicInstrument.Lead { T.IsTrue(note.Late >= 0.0 && note.Late <= 0.0291) }
+                    else if note.Instrument == QuaxelMusicInstrument.Pluck || note.Instrument == QuaxelMusicInstrument.Dulcimer { T.IsTrue(note.Late >= 0.0 && note.Late <= 0.0211) }
+                    else { T.AreEqual(note.Late, 0.0) }
+                }
                 at += (long)(segment.Bars * 16)
             }
         }

@@ -244,7 +244,7 @@ QuaxelMusicExport
             scene.Seconds = seconds
             return 1
         }
-        if option == "--interior" || option == "--water" || option == "--mountains" || option == "--structures" {
+        if option == "--interior" || option == "--water" || option == "--mountains" || option == "--structures" || option == "--roads" || option == "--plains" || option == "--purpose" {
             float share = 0.0
             if !Fraction(args, i, share) { return Expected(option + " 0 to 1") }
             i++
@@ -255,6 +255,12 @@ QuaxelMusicExport
                 if later { scene.Then.Water = share } else { scene.Context.Water = share }
             } else if option == "--mountains" {
                 if later { scene.Then.Mountains = share } else { scene.Context.Mountains = share }
+            } else if option == "--roads" {
+                if later { scene.Then.Roads = share } else { scene.Context.Roads = share }
+            } else if option == "--purpose" {
+                if later { scene.Then.Purpose = share } else { scene.Context.Purpose = share }
+            } else if option == "--plains" {
+                if later { scene.Then.Plains = share } else { scene.Context.Plains = share }
             } else {
                 if later { scene.Then.Structures = share } else { scene.Context.Structures = share }
             }
@@ -395,8 +401,9 @@ QuaxelMusicExport
         Print("  --out FILE.wav            where the piece goes (.duck/music/MusicPreview.wav)")
         Print("  --seed N                  another piece; the same seed plays the same music")
         Print("  --seconds N               length, 1 to 3600")
-        Print("  --interior/--water/--mountains/--structures 0..1   the surroundings")
+        Print("  --interior/--water/--mountains/--structures/--roads/--plains 0..1   the surroundings")
         Print("  --then SECOND             surroundings given after it apply from that second")
+        Print("  --purpose 0..1            navigation or quest focus")
         Print("  --danger 0..1             how hard the fight is; 0 for no fight")
         Print("  --fight START END         when the fight is, in seconds")
         Print("  --kills N                 enemies killed, spread through the fight")

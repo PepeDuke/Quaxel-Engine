@@ -1,6 +1,5 @@
-// Decides the song's form one section at a time and writes each section's
-// notes. The next section is chosen from the three before it. Each instrument
-// keeps one two-bar pattern per kind of section, so a chorus that comes back
+// Orchestrates each section of the score laid out in MusicForm.dk. Each
+// instrument keeps a two-bar pattern per section, so a chorus that comes back
 // brings its riff back, slightly varied. The surroundings in Context steer
 // every choice: danger brings drums and big sections, a fight's aftermath
 // brings sombre ones, water brings drips and wind dies down indoors.
@@ -18,12 +17,6 @@ QuaxelMusicComposer
     // The quartet's touch (see Lean), drawn apart from Random so it changes
     // nothing else the composer writes.
     -QuaxelRandom Touch
-    // The latest sections as QuaxelMusicSection values, newest first; -1 when unset.
-    -int [3] History
-    // The section chosen to follow the one composed last, or -1, and the
-    // surroundings it was chosen for.
-    -int Pending = -1
-    -QuaxelMusicContext PendingContext
     // Sections composed since the current song's intro.
     -int SectionsInSong
     // The section a piece opens with: the intro's slow wind-up, or straight
@@ -55,8 +48,6 @@ QuaxelMusicComposer
         Random.Begin(seed)
         IntentSeed = seed
         SongsBegun = 0
-        for i : 0; i < 3; i++ { History[i] = -1 }
-        Pending = -1
         LastInstruments = 0
         for i : 0; i < 9; i++ { QuartetHeard[i] = 0 }
         LastTexture = -1
@@ -74,6 +65,7 @@ QuaxelMusicComposer
     SetMode(QuaxelMusicMode mode)
     {
         if mode == Mode && ChordCount > 0 { return }
+        if Ensemble == QuaxelMusicEnsemble.Battle && Score.Len > 0 && mode != Mode { BattleTurnPending = true }
         Mode = mode
         UseScale()
         PickProgression()
@@ -208,6 +200,10 @@ QuaxelMusicComposer
     -StartSong()
     {
         SectionsInSong = 0
+        Score.Clear()
+        BattleTurnPending = false
+        RepriseOf = -1
+        Role = QuaxelMusicRole.Statement
         ForgetMotifs()
         ForgetTension()
         ForgetIntent()
@@ -219,203 +215,12 @@ QuaxelMusicComposer
         }
     }
 
-    // The section the composer has chosen to come after the last composed one.
-    QuaxelMusicSection Upcoming()
-    {
-        if Pending < 0 { return History[0] < 0 ? Opening | QuaxelMusicSection.Intro }
-        return (QuaxelMusicSection)Pending
-    }
-
-    // Writes the next section, starting at the given step, and appends its
-    // notes to the timeline in step order. The section chosen earlier is kept
-    // unless the surroundings have changed a lot since, or urgent is set
-    // because the music broke off to answer them.
-    QuaxelMusicSegment ComposeNext(long start, QuaxelMusicNote []& notes, bool urgent)
-    {
-        if ChordCount == 0 { AddChord(0, 4) }
-        bool stale = Math.Abs(Context.Danger - PendingContext.Danger) > 0.25 || Math.Abs(Context.Aftermath - PendingContext.Aftermath) > 0.25 || Math.Abs(Context.Interior - PendingContext.Interior) > 0.5
-        // An intro chosen after an outro stays: the old song has ended.
-        if Pending == QuaxelMusicSection.Intro.Value { stale = false }
-        int section = Pending >= 0 && !urgent && !stale ? Pending | ChooseNext().Value
-        // For the inspector: how the section came to be chosen, and the odds
-        // it was drawn with (those of the draw that picked it, kept or not).
-        SectionHow = Pending < 0 ? 0 | (urgent ? 2 | (stale ? 3 | 1))
-        for k : 0; k < 9; k++ { SectionOdds[k] = ChoiceOdds[k] }
-        if section == QuaxelMusicSection.Intro.Value && SectionsInSong > 0 {
-            StartSong()
-            if !CustomChords { PickProgression() }
-        }
-        History[2] = History[1]
-        History[1] = History[0]
-        History[0] = section
-        SectionsInSong++
-        Pending = ChooseNext().Value
-        PendingContext = Context
-        return Compose((QuaxelMusicSection)section, (QuaxelMusicSection)Pending, start, notes)
-    }
-
     // The section the next piece (from Begin) opens with, the intro unless set:
     // a title screen may want its theme at once. Songs after the first, which
     // follow an outro, still begin with an intro.
     SetOpening(QuaxelMusicSection section) { Opening = section }
 
     QuaxelMusicSection CurrentOpening() { return Opening }
-
-    // Picks what follows History[0], weighing the usual song forms against
-    // what the last three sections already did.
-    QuaxelMusicSection ChooseNext()
-    {
-        for s : 0; s < 9; s++ { ChoiceOdds[s] = 0.0 }
-        if History[0] < 0 {
-            ChoiceOdds[Opening.Value] = 1.0
-            return Opening
-        }
-        float [9] weights
-        BaseWeights((QuaxelMusicSection)History[0], weights)
-        float total = 0.0
-        for s : 0; s < 9; s++ {
-            weights[s] *= HistoryFactor(s) * ContextFactor((QuaxelMusicSection)s)
-            total += weights[s]
-        }
-        if total <= 0.0 { return QuaxelMusicSection.Verse }
-        for s : 0; s < 9; s++ { ChoiceOdds[s] = weights[s] / total }
-        float pick = Random.Unit() * total
-        for s : 0; s < 9; s++ {
-            pick -= weights[s]
-            if pick < 0.0 && weights[s] > 0.0 { return (QuaxelMusicSection)s }
-        }
-        return QuaxelMusicSection.Verse
-    }
-
-    -W(float [9]& weights, QuaxelMusicSection section, float weight) { weights[section.Value] = weight }
-
-    // How often each section follows the last one in a typical song.
-    -BaseWeights(QuaxelMusicSection last, float [9]& w)
-    {
-        Switch (last)
-        {
-            case QuaxelMusicSection.Intro:
-                W(w, QuaxelMusicSection.Verse, 6.0)
-                W(w, QuaxelMusicSection.Instrumental, 1.0)
-                W(w, QuaxelMusicSection.Breakdown, 1.0)
-                // Rare, unless danger calls for it at once.
-                W(w, QuaxelMusicSection.Chorus, 0.3)
-                break
-            case QuaxelMusicSection.Verse:
-                W(w, QuaxelMusicSection.PreChorus, 5.0)
-                W(w, QuaxelMusicSection.Chorus, 3.0)
-                W(w, QuaxelMusicSection.Verse, 1.0)
-                W(w, QuaxelMusicSection.Instrumental, 0.5)
-                // Rare, unless grief turns the song inward.
-                W(w, QuaxelMusicSection.Bridge, 0.4)
-                W(w, QuaxelMusicSection.Breakdown, 0.3)
-                break
-            case QuaxelMusicSection.PreChorus:
-                W(w, QuaxelMusicSection.Chorus, 10.0)
-                break
-            case QuaxelMusicSection.Chorus:
-                W(w, QuaxelMusicSection.PostChorus, 3.0)
-                W(w, QuaxelMusicSection.Verse, 3.0)
-                W(w, QuaxelMusicSection.Bridge, 2.0)
-                W(w, QuaxelMusicSection.Instrumental, 1.5)
-                W(w, QuaxelMusicSection.Breakdown, 1.5)
-                W(w, QuaxelMusicSection.Outro, 1.0)
-                W(w, QuaxelMusicSection.Chorus, 0.5)
-                break
-            case QuaxelMusicSection.PostChorus:
-                W(w, QuaxelMusicSection.Verse, 4.0)
-                W(w, QuaxelMusicSection.Bridge, 2.0)
-                W(w, QuaxelMusicSection.Instrumental, 1.5)
-                W(w, QuaxelMusicSection.Breakdown, 1.5)
-                W(w, QuaxelMusicSection.Outro, 1.0)
-                break
-            case QuaxelMusicSection.Bridge:
-                W(w, QuaxelMusicSection.Chorus, 5.0)
-                W(w, QuaxelMusicSection.Instrumental, 2.0)
-                W(w, QuaxelMusicSection.Breakdown, 1.0)
-                W(w, QuaxelMusicSection.PreChorus, 1.0)
-                break
-            case QuaxelMusicSection.Instrumental:
-                W(w, QuaxelMusicSection.Chorus, 3.0)
-                W(w, QuaxelMusicSection.Verse, 2.0)
-                W(w, QuaxelMusicSection.Breakdown, 1.5)
-                W(w, QuaxelMusicSection.Bridge, 1.0)
-                W(w, QuaxelMusicSection.Outro, 1.0)
-                break
-            case QuaxelMusicSection.Breakdown:
-                W(w, QuaxelMusicSection.Chorus, 3.0)
-                W(w, QuaxelMusicSection.Verse, 2.0)
-                W(w, QuaxelMusicSection.Instrumental, 2.0)
-                W(w, QuaxelMusicSection.PreChorus, 1.0)
-                W(w, QuaxelMusicSection.Outro, 1.0)
-                break
-            case QuaxelMusicSection.Outro:
-                // A new song follows.
-                W(w, QuaxelMusicSection.Intro, 1.0)
-                break
-        }
-    }
-
-    // Scales a candidate's weight by the last three sections.
-    -float HistoryFactor(int candidate)
-    {
-        int h0 = History[0]
-        int h1 = History[1]
-        int h2 = History[2]
-        int intro = QuaxelMusicSection.Intro.Value
-        int chorus = QuaxelMusicSection.Chorus.Value
-        if candidate == intro { return h0 == QuaxelMusicSection.Outro.Value ? 1.0 | 0.0 }
-        // Never three of the same in a row.
-        if candidate == h0 && candidate == h1 { return 0.0 }
-        float factor = 1.0
-        bool recent = candidate == h0 || candidate == h1 || candidate == h2
-        bool core = candidate == QuaxelMusicSection.Verse.Value || candidate == chorus || candidate == QuaxelMusicSection.PreChorus.Value || candidate == QuaxelMusicSection.PostChorus.Value
-        // Bridges, solos and breakdowns are events; they should not come back soon.
-        // Grief lets the quiet ones return sooner, a fight the solo.
-        if recent && !core {
-            float allowance = candidate == QuaxelMusicSection.Instrumental.Value ? Context.Danger | Context.Aftermath
-            factor *= 0.15 + 0.45 * allowance
-        }
-        // A B A then B would start a loop.
-        if candidate == h1 && h0 == h2 { factor *= 0.4 }
-        // Three sections without a chorus leave the song without a payoff.
-        bool chorusRecently = h0 == chorus || h1 == chorus || h2 == chorus
-        if !chorusRecently && h0 != intro && h1 != intro {
-            // Grief may leave the song without one.
-            float push = 1.0 - Context.Aftermath
-            if candidate == chorus { factor *= 1.0 + 1.5 * push }
-            if candidate == QuaxelMusicSection.PreChorus.Value { factor *= 1.0 + 0.5 * push }
-        }
-        if candidate == QuaxelMusicSection.Outro.Value {
-            if SectionsInSong < 7 { return 0.0 }
-            // Not before the song has reached its goal, unless it never will.
-            if !GoalReached && SectionsInSong < 12 { return 0.0 }
-            factor *= 0.4 * (float)(SectionsInSong - 6)
-        }
-        return factor
-    }
-
-    // Scales a candidate's weight by the surroundings: danger favours the big
-    // sections, a fight's aftermath and interiors the quiet ones, and no song
-    // ends in the middle of a fight.
-    -float ContextFactor(QuaxelMusicSection candidate)
-    {
-        float d = Context.Danger
-        float a = Context.Aftermath
-        float i = Context.Interior
-        Switch (candidate)
-        {
-            case QuaxelMusicSection.Chorus: return (1.0 + 2.0 * d) * (1.0 - 0.6 * a)
-            case QuaxelMusicSection.Instrumental: return (1.0 + 1.5 * d) * (1.0 - 0.6 * a)
-            case QuaxelMusicSection.PreChorus: return (1.0 + d) * (1.0 - 0.6 * a)
-            case QuaxelMusicSection.PostChorus: return (1.0 + 0.5 * d) * (1.0 - 0.4 * a)
-            case QuaxelMusicSection.Breakdown: return (1.0 + 2.0 * a + 0.5 * i) * (1.0 - 0.8 * d)
-            case QuaxelMusicSection.Bridge: return (1.0 + a) * (1.0 - 0.5 * d)
-            case QuaxelMusicSection.Outro: return (1.0 + a) * (1.0 - 0.9 * d)
-            case QuaxelMusicSection.Verse: return 1.0 + 0.5 * i + 0.5 * a
-            default: return 1.0
-        }
-    }
 
     // How much an instrument's chance changes with the surroundings.
     -float ContextScale(int instrument)
@@ -425,25 +230,29 @@ QuaxelMusicComposer
         float i = Context.Interior
         float w = Context.Water
         float m = Context.Mountains
-        float s = Context.Structures
+        // A lane or a roof can define a settlement at just a few percent
+        // coverage. Close the throttle indoors where floors replace fields.
+        float s = Math.Min(1.0, Context.Structures * 6.0)
+        float road = Math.Min(1.0, Context.Roads * 8.0) * (1.0 - i)
+        float field = Context.Plains * (1.0 - i)
         Switch ((QuaxelMusicInstrument)instrument)
         {
             case QuaxelMusicInstrument.Drone: return 1.0 + 0.5 * m + 0.3 * i + 0.3 * a
-            case QuaxelMusicInstrument.Pad: return 1.0 + 0.6 * a
-            case QuaxelMusicInstrument.Bass: return 1.0 + 0.3 * d - 0.3 * a
-            case QuaxelMusicInstrument.Pluck: return (1.0 + 0.4 * s) * (1.0 - 0.5 * a)
-            case QuaxelMusicInstrument.Bell: return (1.0 + 0.6 * a + 0.4 * w) * (1.0 - 0.5 * d)
+            case QuaxelMusicInstrument.Pad: return (1.0 + 0.6 * a + 0.85 * field) * (1.0 - 0.35 * road)
+            case QuaxelMusicInstrument.Bass: return 1.0 + 0.3 * d - 0.3 * a + 0.5 * road + 0.35 * m
+            case QuaxelMusicInstrument.Pluck: return (1.0 + 0.7 * road + 0.35 * field) * (1.0 - 0.5 * a)
+            case QuaxelMusicInstrument.Bell: return (1.0 + 0.6 * a + 0.4 * w + 1.1 * s) * (1.0 - 0.5 * d)
             case QuaxelMusicInstrument.Lead: return 1.0 + 0.5 * d + 0.4 * a
             // No wind indoors; mountain passes howl.
-            case QuaxelMusicInstrument.Wind: return (1.0 + m) * (1.0 - 0.9 * i)
-            case QuaxelMusicInstrument.Metal: return 1.0 + d + 0.8 * i
-            case QuaxelMusicInstrument.LowDrum: return (1.0 + 2.0 * d) * (1.0 - 0.7 * a)
-            case QuaxelMusicInstrument.FrameDrum: return (1.0 + 2.0 * d) * (1.0 - 0.8 * a) * (1.0 - 0.3 * i)
-            case QuaxelMusicInstrument.Shaker: return (1.0 + d) * (1.0 - 0.8 * a)
+            case QuaxelMusicInstrument.Wind: return (1.0 + m + 0.6 * field) * (1.0 - 0.9 * i)
+            case QuaxelMusicInstrument.Metal: return (1.0 + d + 0.8 * i) * (1.0 - 0.65 * field)
+            case QuaxelMusicInstrument.LowDrum: return (1.0 + 2.0 * d + 0.65 * m) * (1.0 - 0.7 * a)
+            case QuaxelMusicInstrument.FrameDrum: return (1.0 + 2.0 * d + 0.9 * road) * (1.0 - 0.8 * a) * (1.0 - 0.3 * i)
+            case QuaxelMusicInstrument.Shaker: return (1.0 + d + 1.25 * road) * (1.0 - 0.8 * a)
             case QuaxelMusicInstrument.Drip: return 1.0 + 2.5 * w + 2.0 * i
             // The erhu laments: it answers grief most of all.
             case QuaxelMusicInstrument.Erhu: return 1.0 + 1.5 * a + 0.3 * d
-            case QuaxelMusicInstrument.Dulcimer: return (1.0 + 0.3 * w + 0.3 * s) * (1.0 - 0.4 * d)
+            case QuaxelMusicInstrument.Dulcimer: return (1.0 + 0.3 * w + 1.2 * s) * (1.0 - 0.4 * d)
             default: return 1.0
         }
     }
@@ -523,9 +332,25 @@ QuaxelMusicComposer
         int lead = 1 << QuaxelMusicInstrument.Lead.Value
         int erhu = 1 << QuaxelMusicInstrument.Erhu.Value
         mask &= ~(lead | erhu)
+        int pluck = 1 << QuaxelMusicInstrument.Pluck.Value
+        int dulcimer = 1 << QuaxelMusicInstrument.Dulcimer.Value
+        if section == QuaxelMusicSection.Intro || section == QuaxelMusicSection.Verse || Journey() || Skirmish() {
+            int bass = QuaxelMusicInstrument.Bass.Value
+            if Weight(bass) > 0.0 && (mask & (1 << bass)) == 0 {
+                mask |= 1 << bass
+                ChosenBy[bass] = QuaxelMusicChoice.OpeningPart
+            }
+            if (mask & (pluck | dulcimer)) == 0 {
+                int strings = Favourite(pluck | dulcimer)
+                if strings >= 0 {
+                    mask |= 1 << strings
+                    ChosenBy[strings] = QuaxelMusicChoice.OpeningPart
+                }
+            }
+        }
         // A fight always has a drum, the low one unless the palette has none.
         int drums = (1 << QuaxelMusicInstrument.LowDrum.Value) | (1 << QuaxelMusicInstrument.FrameDrum.Value)
-        if Context.Danger > 0.5 {
+        if Skirmish() {
             int forced = -1
             if Weight(QuaxelMusicInstrument.LowDrum.Value) > 0.0 { forced = QuaxelMusicInstrument.LowDrum.Value }
             else if (mask & drums) == 0 && Favourite(drums) >= 0 { forced = Favourite(drums) }
@@ -551,11 +376,36 @@ QuaxelMusicComposer
             }
         }
         // The two arpeggiating strings take turns, the preferred one more often.
-        int pluck = 1 << QuaxelMusicInstrument.Pluck.Value
-        int dulcimer = 1 << QuaxelMusicInstrument.Dulcimer.Value
-        if (mask & pluck) != 0 && (mask & dulcimer) != 0 { mask &= ~(Either(QuaxelMusicInstrument.Dulcimer.Value, QuaxelMusicInstrument.Pluck.Value, 0.5) == QuaxelMusicInstrument.Dulcimer.Value ? pluck | dulcimer) }
+        if (mask & pluck) != 0 && (mask & dulcimer) != 0 {
+            float share = Math.Clamp(0.5 + 2.0 * Context.Structures - 1.5 * Context.Roads, 0.15, 0.85)
+            mask &= ~(Either(QuaxelMusicInstrument.Dulcimer.Value, QuaxelMusicInstrument.Pluck.Value, share) == QuaxelMusicInstrument.Dulcimer.Value ? pluck | dulcimer)
+        }
+        // Bring back the original picking hand even after a long interlude.
+        // A new palette can still veto it.
+        if RepriseOf >= 0 {
+            int hand = Score[RepriseOf].Players & (pluck | dulcimer)
+            if (hand == pluck && Weight(QuaxelMusicInstrument.Pluck.Value) > 0.0) || (hand == dulcimer && Weight(QuaxelMusicInstrument.Dulcimer.Value) > 0.0) {
+                mask = (mask & ~(pluck | dulcimer)) | hand
+                int player = hand == pluck ? QuaxelMusicInstrument.Pluck.Value | QuaxelMusicInstrument.Dulcimer.Value
+                ChosenBy[player] = QuaxelMusicChoice.Reprise
+            }
+        }
         // One melody voice at most: two would argue.
         Carrier = ChooseCarrier(section)
+        if section == QuaxelMusicSection.Intro && (mask & (pluck | dulcimer)) != 0 { Carrier = -1 }
+        if Journey() || Skirmish() {
+            // Leave room for the articulated lead and the picked answers.
+            mask &= ~((1 << QuaxelMusicInstrument.Metal.Value) | (1 << QuaxelMusicInstrument.Drip.Value))
+            mask &= ~(1 << QuaxelMusicInstrument.Wind.Value)
+            int frame = QuaxelMusicInstrument.FrameDrum.Value
+            if Role != QuaxelMusicRole.Retreat && Role != QuaxelMusicRole.Farewell && Weight(frame) > 0.0 {
+                mask |= 1 << frame
+                ChosenBy[frame] = Skirmish() ? QuaxelMusicChoice.FightDrum | QuaxelMusicChoice.OpeningPart
+            }
+        }
+        if Journey() || Skirmish() || section == QuaxelMusicSection.Chorus || ((Role == QuaxelMusicRole.Answer || Role == QuaxelMusicRole.Climb) && Weight(QuaxelMusicInstrument.Lead.Value) >= 1.0) {
+            if Weight(QuaxelMusicInstrument.Lead.Value) > 0.0 { Carrier = QuaxelMusicInstrument.Lead.Value }
+        }
         if Carrier >= 0 {
             mask |= 1 << Carrier
             ChosenBy[Carrier] = QuaxelMusicChoice.Carrier
@@ -876,13 +726,22 @@ QuaxelMusicComposer
     {
         QuaxelMusicSegment segment
         segment.Section = section
+        segment.Role = Role
         segment.StartStep = start
         segment.Bars = BarsOf(section)
         float d = Context.Danger
         float a = Context.Aftermath
-        segment.Energy = Math.Clamp(EnergyOf(section) + Random.Range(-0.05, 0.05) + 0.35 * d - 0.25 * a - 0.15 * Context.Interior, 0.05, 1.0)
+        segment.Energy = Math.Clamp(RoleEnergy(section) + 0.35 * d - 0.25 * a - 0.15 * Context.Interior, 0.05, 1.0)
         // Fights push the tempo; their aftermath drags it.
         segment.Tempo = Math.Clamp(BaseTempo * (1.0 + 0.22 * d - 0.08 * a), 40.0, 200.0)
+        if Journey() {
+            segment.Tempo = Math.Clamp(BaseTempo * 1.56, 94.0, 180.0)
+            segment.Energy = Math.Max(segment.Energy, Role == QuaxelMusicRole.Retreat ? 0.27 | 0.46)
+        }
+        if Skirmish() {
+            segment.Tempo = Math.Clamp(BaseTempo * (1.84 + 0.25 * d), 120.0, 200.0)
+            segment.Energy = Math.Max(segment.Energy, Role == QuaxelMusicRole.Retreat ? 0.48 | 0.72)
+        }
         segment.Context = Context
         segment.Instruments = ChooseInstruments(section)
         LastInstruments = segment.Instruments
@@ -893,9 +752,13 @@ QuaxelMusicComposer
         // The bridge starts on the relative minor for a change of colour. Danger
         // and grief start every section there, so the same chords turn minor:
         // Am F C G, with the bridge on F.
-        bool dark = a > 0.4 || d > 0.5
+        bool dark = a > 0.4 || d >= 0.5
         int rotation = section == QuaxelMusicSection.Bridge ? (dark ? 3 | 2) | (dark ? 2 | 0)
         bool rising = EnergyOf(next) > EnergyOf(section) + 0.1 || next == QuaxelMusicSection.Chorus
+        if Score.Len > 0 {
+            rising = Role == QuaxelMusicRole.Climb || (Role == QuaxelMusicRole.Statement && section != QuaxelMusicSection.Chorus)
+        }
+        EndsOpen = rising
         bool falling = next == QuaxelMusicSection.Breakdown || next == QuaxelMusicSection.Outro || next == QuaxelMusicSection.Intro
         int totalSteps = segment.Bars * 16
         float loudness = 0.6 + 0.4 * segment.Energy
@@ -908,6 +771,9 @@ QuaxelMusicComposer
         PlanIntent(section, rising)
         PlanTension(segment.Bars, rising)
         PlanHarmony(section, segment.Bars, rotation, rising, sentence)
+        // Reserve a full half bar of tonic for the long-awaited third or
+        // fifth. The final dominant still has room to lead back to it.
+        if GoalHere && !CustomChords { Plan[10] = Tonic() }
         if Ensemble == QuaxelMusicEnsemble.StringQuartet { PlanQuartetBass(section, segment.Bars, rising) }
         WriteTune(section, segment.Bars, segment.Energy, rising, sentence)
         FinishIntent(rising)
@@ -924,8 +790,28 @@ QuaxelMusicComposer
         // that leads into it; without one, drums roll over the last beat into
         // a bigger section.
         int pauseFrom = BigBuild ? PauseFrom(segment.Bars) | totalSteps
+        // Release together on the last beat and leave the room to decay.
+        if Role == QuaxelMusicRole.Farewell { pauseFrom = totalSteps - 4 }
         int rollFrom = BigBuild ? pauseFrom - 8 | (rising ? totalSteps - 4 | totalSteps)
         bool battle = Ensemble == QuaxelMusicEnsemble.Battle
+        bool wayside = Ensemble == QuaxelMusicEnsemble.Band && (section == QuaxelMusicSection.Intro || section == QuaxelMusicSection.Verse || section == QuaxelMusicSection.Outro)
+        bool journey = Journey()
+        bool skirmish = Skirmish()
+        if journey {
+            parts[QuaxelMusicInstrument.Pluck.Value] = JourneyStrings(false)
+            parts[QuaxelMusicInstrument.Dulcimer.Value] = JourneyStrings(true)
+            parts[QuaxelMusicInstrument.Bass.Value] = JourneyBass()
+            parts[QuaxelMusicInstrument.FrameDrum.Value] = JourneyMarch()
+        } else if skirmish {
+            parts[QuaxelMusicInstrument.Bass.Value] = SkirmishBass()
+            parts[QuaxelMusicInstrument.LowDrum.Value] = SkirmishDrums()
+            parts[QuaxelMusicInstrument.FrameDrum.Value] = SkirmishBackbeat()
+            parts[QuaxelMusicInstrument.Pluck.Value] = SkirmishStrings()
+            parts[QuaxelMusicInstrument.Dulcimer.Value] = SkirmishStrings()
+        } else if wayside {
+            parts[QuaxelMusicInstrument.Pluck.Value] = WaysideStrings(false, segment.Energy)
+            parts[QuaxelMusicInstrument.Dulcimer.Value] = WaysideStrings(true, segment.Energy)
+        }
         if battle { WriteBattle(section, segment.Bars, segment.Energy, rising, pauseFrom, segment.Tempo) }
         for bar : 0; bar < segment.Bars; bar++ {
             bool lastBar = bar == segment.Bars - 1
@@ -957,6 +843,9 @@ QuaxelMusicComposer
                             float sung = TuneVelocity[s] * loudness * Random.Range(0.92, 1.0)
                             Emit(notes, at, Math.Min(Math.Min(TuneLength[s], totalSteps - s + 2), until), TunePitch[s], sung, i)
                             PhraseNote(notes, s)
+                            // Keep middle C on the sweeter side of the reed's
+                            // register break, especially on the long walking call.
+                            if i == QuaxelMusicInstrument.Lead.Value && TunePitch[s] == 60 { notes[notes.Len - 1].Take = 2 }
                         }
                         continue
                     }
@@ -1003,7 +892,19 @@ QuaxelMusicComposer
                     length = Math.Min(length, until)
                     float velocity = (float)hit / 100.0 * loudness * swell * Random.Range(0.92, 1.0)
                     Why = QuaxelMusicWhy.Pattern
-                    EmitPart(notes, i, at, length, chord, parts[i].Degree[ps], step, velocity)
+                    if skirmish && (i == QuaxelMusicInstrument.Pluck.Value || i == QuaxelMusicInstrument.Dulcimer.Value) {
+                        PlaySkirmishStrings(notes, at, step, chord, parts[i].Degree[ps], length, i, velocity)
+                    }
+                    else if (journey || wayside) && (i == QuaxelMusicInstrument.Pluck.Value || i == QuaxelMusicInstrument.Dulcimer.Value) {
+                        if journey { PlayJourney(notes, at, here, chord, parts[i].Degree[ps], length, i, velocity) }
+                        else { PlayWayside(notes, at, here, chord, parts[i].Degree[ps], length, i, velocity) }
+                    }
+                    else if i == QuaxelMusicInstrument.LowDrum.Value && here % 64 == 0 && (skirmish || Payoff || Context.Mountains > 0.12) {
+                        Emit(notes, at, length, 28, velocity, i)
+                    }
+                    else { EmitPart(notes, i, at, length, chord, parts[i].Degree[ps], step, velocity) }
+                    if skirmish && i == QuaxelMusicInstrument.FrameDrum.Value { notes[notes.Len - 1].Level = 1.65 }
+                    if skirmish && i == QuaxelMusicInstrument.Bass.Value { notes[notes.Len - 1].Level = 1.18 }
                 }
                 // Drums roll into a bigger section, louder as they go.
                 if roll >= 0 && here >= rollFrom {

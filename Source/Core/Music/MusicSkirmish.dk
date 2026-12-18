@@ -1,0 +1,207 @@
+// The walking tune under pressure. Keep its fourth or fifth and the
+// descending pair, but turn the leap into a short challenge. The second
+// bar enters an eighth late against the unchanged bass accents.
+QuaxelMusicComposer
+{
+    -QuaxelMusicMotif SkirmishCall(int jump, bool broad)
+    {
+        int [10] at = {0, 3, 6, 8, 10, 12, 18, 21, 24, 28}
+        int [10] line = {0, jump, jump - 1, jump - 2, jump - 1, jump - 2, 0, jump, jump - 1, jump - 2}
+        if broad {
+            // Hold the top of the leap across beat three. On the reply
+            // approach it by step, then overshoot on the last accent.
+            at = {0, 3, 10, 12, 14, 18, 21, 24, 26, 28}
+            line = {0, jump, jump - 1, jump - 2, 1, 0, 2, 3, jump, jump + 1}
+        }
+        QuaxelMusicMotif m
+        for i : 0; i < 10; i++ {
+            int end = i == 9 ? 32 | at[i + 1]
+            m.Add(at[i], end - at[i])
+            m.Interval[i] = line[i]
+        }
+        return m
+    }
+
+    -WriteSkirmishTune(QuaxelMusicSection section, int bars, float energy, bool open, bool sentence)
+    {
+        int unit = bars * 4
+        int total = unit * 4
+        bool broad = Role == QuaxelMusicRole.Return || Role == QuaxelMusicRole.Peak
+        bool climb = Role == QuaxelMusicRole.Climb
+        bool spare = Sparse(section) || Role == QuaxelMusicRole.Retreat
+        SeedMotif(section.Value)
+        QuaxelRandom r
+        r.Begin(MotifSeeds[section.Value] + (uint)1013)
+        QuaxelMusicMotif original = WaysideCall(false)
+        int jump = original.Interval[1]
+        QuaxelMusicMotif whole = SkirmishCall(jump, broad)
+        QuaxelMusicMotif call = QuaxelMusicMotif.Truncate(whole, unit)
+        QuaxelMusicMotif reply = WaysideReply(broad)
+        int start = WaysideLeap(0, broad ? 3 | 1, jump)
+        PlaceIdea(call, 0, start, TuneLow, TuneHigh)
+        int third = unit * 2
+        if spare {
+            Cadence(0, unit, true, false)
+            PlaceIdea(reply, third, start + jump, TuneLow, TuneHigh)
+            Cadence(third, unit, open, true)
+        }
+        else {
+            // Answer from above in a period. In a sentence, sequence
+            // the challenge itself over the changing roots.
+            if sentence || climb {
+                PlaceIdea(call, unit, WaysideLeap(unit, start + 1, jump), TuneLow, TuneHigh)
+            }
+            else {
+                QuaxelMusicMotif late = QuaxelMusicMotif.Delay(reply, 2)
+                PlaceIdea(late, unit, start + jump, TuneLow, TuneHigh)
+            }
+            Cadence(unit, unit, true, false)
+            int again = WaysideLeap(third, start + (climb || broad ? 2 | 0), jump)
+            if climb || Role == QuaxelMusicRole.Peak {
+                // Compress the leap to two beats, climbing a scale step
+                // with each entry until the long goal tone takes over.
+                QuaxelMusicMotif fragment = QuaxelMusicMotif.Truncate(whole, 8)
+                for d : 0; d < unit; d += 8 {
+                    PlaceIdea(fragment, third + d, again + d / 8, TuneLow, TuneHigh)
+                }
+            }
+            else { PlaceIdea(call, third, again, TuneLow, TuneHigh) }
+            PlaceIdea(reply, unit * 3, again + jump, TuneLow, TuneHigh)
+            Cadence(unit * 3, unit, open, true)
+            if GoalHere {
+                ReachGoal(third, Arrival(unit * 3, unit) - 8)
+                if GoalStep < 0 { ReachGoal(unit, Arrival(unit, unit) - 8) }
+            }
+        }
+        FitToChords(total)
+        BreakRepeats(total)
+        Finish(total, energy, third)
+        // Cut the stabs before phrasing so each gets its own attack and
+        // the echo player sees the real rests. Let arrivals sing through.
+        onsets : TuneOnsets(total)
+        for s : onsets {
+            if TuneCadence[s] || s == GoalStep { continue }
+            int beat = s % 32
+            if beat == 0 || beat == 18 || (!broad && (beat == 3 || beat == 21)) {
+                TuneLength[s] = Math.Min(2, TuneLength[s])
+            }
+            if beat == 12 && !broad { TuneLength[s] = Math.Min(3, TuneLength[s]) }
+            if beat == 28 { TuneLength[s] = Math.Min(2, TuneLength[s]) }
+        }
+        Phrase(total, energy)
+        WriteAnswer(total, r)
+    }
+
+    // Two locked downstrokes, then an ascending answer in the gaps
+    // between drum hits. Open the chord when the tune holds its top.
+    -QuaxelMusicPattern SkirmishStrings()
+    {
+        QuaxelMusicPattern p
+        for bar : 0...1 {
+            int at = bar * 16
+            Hit(p, at, 99, 0, 3)
+            Hit(p, at + 3, 83, 0, 2)
+            Hit(p, at + 6, 96, 2, 3)
+            Hit(p, at + 8, 70, 0, 2)
+            Hit(p, at + 10, 78, 1, 2)
+            Hit(p, at + 12, 86, 2, 3)
+            if bar == 1 { Hit(p, at + 14, 68, 3, 2) }
+        }
+        return p
+    }
+
+    -QuaxelMusicPattern SkirmishBackbeat()
+    {
+        QuaxelMusicPattern p
+        Hit(p, 4, 87, 0, 2)
+        Hit(p, 12, 96, 0, 2)
+        Hit(p, 20, 84, 0, 2)
+        Hit(p, 23, 48, 0, 1)
+        Hit(p, 28, 94, 0, 2)
+        return p
+    }
+
+    -PlaySkirmishStrings(QuaxelMusicNote []& notes, long at, int step, int chord, int degree, int length, int i, float velocity)
+    {
+        bool guitar = i == QuaxelMusicInstrument.Pluck.Value
+        bool strong = step == 0 || step == 6 || step == 12
+        if !strong && Role == QuaxelMusicRole.Retreat { return }
+        int pitch = ChordTone(chord, degree, 48)
+        Emit(notes, at, length, pitch, velocity, i)
+        notes[notes.Len - 1].Level = guitar ? 2.8 | 0.75
+        notes[notes.Len - 1].Damped = guitar && !strong
+        if !guitar || !strong { return }
+        // Strum a fifth from the bottom string, then invert on the answer.
+        int other = degree == 0 ? 2 | 3
+        Emit(notes, at, length, ChordTone(chord, other, 48), velocity * 0.86, i)
+        notes[notes.Len - 1].Level = 2.4
+        notes[notes.Len - 1].Late = 0.009
+        notes[notes.Len - 1].Spread = 0.18
+    }
+
+    -QuaxelMusicPattern SkirmishBass()
+    {
+        QuaxelMusicPattern p
+        for bar : 0...1 {
+            int at = bar * 16
+            Hit(p, at, 99, 0, 3)
+            Hit(p, at + 3, 81, 0, 2)
+            Hit(p, at + 6, 91, bar == 0 ? 2 | 3, 2)
+            Hit(p, at + 10, 82, 2, 2)
+            Hit(p, at + 12, 96, 0, bar == 0 ? 4 | 2)
+        }
+        return p
+    }
+
+    -QuaxelMusicPattern SkirmishDrums()
+    {
+        QuaxelMusicPattern p
+        for bar : 0...1 {
+            int at = bar * 16
+            Hit(p, at, 100, 0, 3)
+            Hit(p, at + 3, 71, 1, 1)
+            Hit(p, at + 6, 94, 0, 2)
+            Hit(p, at + 10, 73, 1, 1)
+            Hit(p, at + 12, 91, 0, 2)
+        }
+        if Role == QuaxelMusicRole.Peak || Role == QuaxelMusicRole.Climb {
+            Hit(p, 14, 60, 1, 1)
+            Hit(p, 15, 75, 1, 1)
+        }
+        return p
+    }
+}
+T{
+    SkirmishLeavesSpaceForTheDisplacedReply()
+    {
+        for seed : 1...3 {
+            QuaxelMusicComposer composer
+            composer.SetMode(QuaxelMusicMode.Minor)
+            composer.SetOpening(QuaxelMusicSection.Verse)
+            composer.Context.Danger = 1.0
+            composer.Begin((uint)seed)
+            QuaxelMusicNote [] notes
+            QuaxelMusicSegment segment = composer.ComposeNext(0, notes, false)
+            T.IsTrue(segment.Section == QuaxelMusicSection.Verse)
+            T.IsTrue(composer.TuneOn[0] && composer.TuneOn[3] && composer.TuneOn[6])
+            T.IsTrue(!composer.Sounding[2] && !composer.Sounding[16] && !composer.Sounding[17])
+            T.IsTrue(composer.TuneOn[18] && composer.TuneOn[21])
+            T.IsTrue(composer.TuneArrival[112])
+        }
+    }
+
+    SkirmishStretchesTheWalkingLeapOverTheBass()
+    {
+        QuaxelMusicComposer composer
+        composer.Begin((uint)31)
+        QuaxelMusicMotif walk = composer.WaysideCall(false)
+        QuaxelMusicMotif refrain = composer.SkirmishCall(walk.Interval[1], true)
+        QuaxelMusicPattern bass = composer.SkirmishBass()
+        QuaxelMusicPattern drums = composer.SkirmishDrums()
+        T.AreEqual(refrain.Length[1], 7)
+        T.AreEqual(refrain.Interval[1], walk.Interval[1])
+        T.IsTrue(bass.Hits[6] > 0 && drums.Hits[6] > 0)
+        T.IsTrue(bass.Hits[16] > 0 && drums.Hits[16] > 0)
+        T.AreEqual(refrain.Offset[5], 18)
+    }
+}

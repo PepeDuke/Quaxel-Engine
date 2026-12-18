@@ -1,5 +1,11 @@
-// The high-level parts of a song. The composer picks each one from the three
-// before it and writes it out a section ahead of playback.
+// The job a section does in the full score. A chorus can introduce the
+// theme, bring it back, or finally give it its highest note.
+QuaxelMusicRole : int
+#@{
+    Statement, Answer, Climb, Retreat, Return, Peak, Farewell
+}
+
+// The high-level parts of a song. MusicForm plans these before playback.
 QuaxelMusicSection : int
 #@{
     Intro, Verse, PreChorus, Chorus, PostChorus, Bridge, Instrumental, Breakdown, Outro
@@ -13,7 +19,7 @@ QuaxelMusicInstrument : int
     Drone,
     // Slow chords of detuned saws, like a dark string or choir bed.
     Pad,
-    // Chord roots, a sine with a little saw.
+    // Chord roots with octave support and a brighter attack.
     Bass,
     // The riff: a plucked string (Karplus-Strong), like a nylon guitar.
     Pluck,
@@ -66,7 +72,7 @@ QuaxelMusicEnsemble : int
 
 // What surrounds the listener, each value from 0 to 1. The music smooths
 // changes over a few seconds and writes the next section to suit them.
-// QuaxelTerrain.SampleSurroundings fills in Water, Mountains and Structures.
+// QuaxelTerrain.SampleSurroundings fills the five landscape shares.
 // Interior and Danger come from the game.
 QuaxelMusicContext
 {
@@ -78,11 +84,19 @@ QuaxelMusicContext
     float Mountains
     // The share of buildings and ruins nearby.
     float Structures
+    // Grassland and roads (including bridges), both walkable but musically distinct.
+    float Plains
+    float Roads
+    // The player is navigating with a map, quest log or a known route.
+    float Purpose
     // How threatening the nearby enemies are: 0 alone, 1 in a hard fight.
     float Danger
     // How recently enemies died. QuaxelMusic.EnemyDied raises it and it fades
     // over a minute, so the music turns sombre after a fight.
     float Aftermath
+
+    bool Fighting() { return Danger >= 0.5 }
+    bool Travelling() { return !Fighting() && (Purpose >= 0.5 || (Roads >= 0.08 && Interior < 0.5)) }
 }
 
 // One note on the song's timeline. Steps are sixteenth notes from the start
@@ -102,13 +116,17 @@ QuaxelMusicNote
     float Late
     // How its loudness moves while it sounds, and whether the bow carries on
     // from the note before; see QuaxelMusicShape and QuaxelMusicBow. Only the
-    // bowed strings act on them.
+    // bowed strings use bow changes. Winds and brass also follow Shape.
     QuaxelMusicShape Shape
     QuaxelMusicBow Bow
     // On a joined note: slides into it from the note before (portamento).
     bool Glide
     // A plucked note damped by the palm: dark, and cut short.
     bool Damped
+    // Independent strings, even where the two guitars play in unison.
+    bool LeadGuitar
+    // The pad player takes a solo horn line instead of a string chord.
+    bool Brass
     // Moves the note from its instrument's place in the stereo field, from
     // -1 (further left) to 1; 0 leaves it where the instrument sits.
     float Spread
@@ -184,6 +202,7 @@ QuaxelMusicBow : int
 QuaxelMusicSegment
 {
     QuaxelMusicSection Section
+    QuaxelMusicRole Role
     long StartStep
     int Bars
     // From 0 (sparse, quiet) to 1 (full band).

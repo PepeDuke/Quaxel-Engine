@@ -419,15 +419,34 @@ QuaxelMusicComposer
         TuneLow = slow ? 1 | 0
         // Below the song's goal until it is reached (see MusicIntent.dk).
         TuneHigh = Ceiling()
+        if Ensemble == QuaxelMusicEnsemble.StringQuartet && WriteQuartetTheme(section, energy, open) { return }
+        bool freeSolo = Mode == QuaxelMusicMode.Major && section == QuaxelMusicSection.Instrumental
+        if Skirmish() {
+            WriteSkirmishTune(section, bars, energy, open, sentence)
+            return
+        }
+        if Journey() {
+            WriteJourneyTune(section, bars, energy, open, sentence)
+            return
+        }
+        if Ensemble == QuaxelMusicEnsemble.Band && !freeSolo && !CustomChords {
+            WriteWaysideTune(section, bars, energy, open, sentence)
+            return
+        }
         int source = MotifSource(section)
         SeedMotif(source)
         SeedMotif(section.Value)
         QuaxelRandom ideaRandom
         ideaRandom.Begin(MotifSeeds[source])
         QuaxelMusicMotif whole = MakeMotif(ideaRandom, StyleOf(source))
+        if Ensemble == QuaxelMusicEnsemble.Battle { whole = BattleMotif(section) }
+        if Ensemble == QuaxelMusicEnsemble.Band && section != QuaxelMusicSection.Bridge && section != QuaxelMusicSection.Instrumental {
+            whole = WaysideCall(StyleOf(source) != 1)
+        }
         QuaxelRandom r
         r.Begin(MotifSeeds[section.Value] + (uint)1013)
         QuaxelMusicMotif wholeContrast = MakeMotif(r, StyleOf(section.Value))
+        if Ensemble == QuaxelMusicEnsemble.Battle { wholeContrast = BattleReply() }
         QuaxelMusicMotif idea = QuaxelMusicMotif.Truncate(whole, unit)
         QuaxelMusicMotif contrast = QuaxelMusicMotif.Truncate(wholeContrast, unit)
         int centre = CentreOf(section)
@@ -510,9 +529,9 @@ QuaxelMusicComposer
         // Ornaments fill a rhythmic line; a hook keeps its long notes. Both
         // fill in as the tension rises (see Ornament).
         float fill = energy * (StyleOf(section.Value) == 0 ? 0.2 | 0.6) + (section == QuaxelMusicSection.Instrumental ? 0.3 | 0.0)
-        if !slow { Ornament(total, Math.Clamp(fill, 0.0, 0.9)) }
+        if !slow && Ensemble != QuaxelMusicEnsemble.Battle { Ornament(total, Math.Clamp(fill, 0.0, 0.9)) }
         Finish(total, energy, sentence ? 2 * unit | 3 * unit)
-        if Ensemble != QuaxelMusicEnsemble.Band { Phrase(total, energy) }
+        Phrase(total, energy)
         WriteAnswer(total, r)
     }
 

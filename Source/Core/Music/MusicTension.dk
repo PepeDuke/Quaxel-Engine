@@ -38,7 +38,7 @@ QuaxelMusicComposer
         // A string quartet is chamber music: it rises and falls with its
         // phrases but never stops dead for a chorus.
         if !open || next != QuaxelMusicSection.Chorus || Sparse(section) || Ensemble == QuaxelMusicEnsemble.StringQuartet { return false }
-        return section == QuaxelMusicSection.PreChorus || Random.Unit() < 0.5
+        return section == QuaxelMusicSection.PreChorus || Role == QuaxelMusicRole.Climb
     }
 
     // Where the grand pause starts: the last half bar of an eight-bar section,
@@ -54,6 +54,10 @@ QuaxelMusicComposer
         float from = Payoff ? 0.15 | Math.Clamp(Tension, 0.1, 0.8)
         float to = BigBuild ? 1.0 | (open ? 0.75 | 0.2)
         float peak = Math.Clamp(from + 0.35, 0.6, 0.85)
+        if Role == QuaxelMusicRole.Retreat || Role == QuaxelMusicRole.Farewell {
+            peak = 0.36
+            to = 0.1
+        }
         // The section that reaches the song's goal climbs highest.
         if GoalHere { peak = 0.95 }
         for s : 0; s < 128; s++ {

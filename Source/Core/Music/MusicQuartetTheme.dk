@@ -1,0 +1,317 @@
+// A single Dorian air for the title. In C the head is G, Eb, high C:
+// a short fall, a long reach, then a patient descent through the sixth.
+// The second four bars answer the first. Even the quiet interludes keep
+// the long-short-long rhythm and the same three pitches in a new order.
+QuaxelMusicComposer
+{
+    -bool HasQuartetTheme(QuaxelMusicSection section)
+    {
+        return Mode == QuaxelMusicMode.Dorian && !CustomChords
+    }
+
+    -bool QuietTitle(QuaxelMusicSection section)
+    {
+        return section == QuaxelMusicSection.Intro || Role == QuaxelMusicRole.Retreat || Role == QuaxelMusicRole.Farewell
+    }
+
+    -PlanQuartetTheme(QuaxelMusicSection section, int bars, bool open)
+    {
+        // Cm, Bb, F/A, Gm. The answer begins on the relative major,
+        // keeping G in the viola. The return opens out to a low C.
+        int relative = Tonic()
+        for i : 0; i < ChorusCount; i++ {
+            if RootOf(8 + i) == Scale[2] { relative = 8 + i }
+        }
+        for h : 0; h < bars * 2; h++ {
+            int bar = h / 2
+            int chord = Tonic()
+            if bar == 0 && Role == QuaxelMusicRole.Answer { chord = relative }
+            if bar == 1 { chord = bars == 4 && !QuietTitle(section) ? FourthChord() | Predominant() }
+            if bar == 2 {
+                chord = FourthChord()
+                PlanBass[h] = Scale[5]
+            }
+            if bar == 3 { chord = FifthChord() }
+            if bar == 5 { chord = FourthChord() }
+            if h == bars * 2 - 3 && !open { chord = FifthChord() }
+            if bar == bars - 1 { chord = open ? FifthChord() | Tonic() }
+            // The high note arrives over i, whether the phrase lasts
+            // four bars or eight. Its third or fifth is the summit.
+            if h == bars * 2 - 4 { chord = Tonic() }
+            if h == bars * 2 - 3 && open && bars == 8 { chord = FourthChord() }
+            if chord != FourthChord() { PlanBass[h] = -1 }
+            Plan[h] = chord
+        }
+        if section == QuaxelMusicSection.Intro {
+            Plan[2] = FifthChord()
+            Plan[3] = FifthChord()
+            Plan[4] = Tonic()
+            Plan[5] = open ? FourthChord() | FifthChord()
+            PlanPedal(bars, open)
+        }
+    }
+
+    -TitleHead(int at, int low, int middle, int high)
+    {
+        PutNote(at, 6, middle)
+        PutNote(at + 6, 2, low)
+        PutNote(at + 8, 8, high)
+    }
+
+    -TitleLanding(int at, int degree, int length, bool close)
+    {
+        PutNote(at, length, degree)
+        TuneArrival[at] = true
+        TuneCadence[at] = true
+        TuneCloses[at] = close
+    }
+
+    -TitleQuestion()
+    {
+        if Role == QuaxelMusicRole.Answer {
+            // Invert the leap into a stepwise ascent from the mediant.
+            TitleHead(0, 3, 2, 4)
+            TitleHead(16, 5, 3, 6)
+        }
+        else if Role == QuaxelMusicRole.Climb {
+            TitleHead(0, 2, 4, 7)
+            PutNote(16, 8, 6)
+            PutNote(24, 6, 8)
+            PutNote(30, 2, 6)
+        }
+        else {
+            TitleHead(0, 2, 4, 7)
+            PutNote(16, 6, 6)
+            PutNote(22, 2, 5)
+            PutNote(24, 4, 3)
+            PutNote(28, 4, 4)
+        }
+        PutNote(32, 6, 5)
+        PutNote(38, 2, 4)
+        TuneSigh[32] = true
+        TuneResolve[38] = true
+        PutNote(40, 4, 3)
+        PutNote(44, 4, 2)
+        TitleLanding(48, 1, 8, false)
+    }
+
+    -TitleConclusion(int at, bool open, bool quiet)
+    {
+        if GoalHere {
+            GoalStep = at
+            PutNote(at, 8, GoalDegree)
+        }
+        else if quiet {
+            PutNote(at, 6, 4)
+            PutNote(at + 6, 2, 3)
+        }
+        else {
+            PutNote(at, 6, 7)
+            PutNote(at + 6, 2, 6)
+        }
+        if open {
+            PutNote(at + 8, 6, 5)
+            PutNote(at + 14, 2, 3)
+            TitleLanding(at + 16, 4, 12, false)
+        }
+        else if quiet && !GoalHere {
+            PutNote(at + 8, 4, 2)
+            PutNote(at + 12, 4, 1)
+            TitleLanding(at + 16, 0, 12, true)
+        }
+        else {
+            PutNote(at + 8, 4, GoalHere ? 8 | 4)
+            PutNote(at + 12, 4, 6)
+            // Before the peak, leave the fifth hanging over the tonic.
+            TitleLanding(at + 16, Withheld ? 4 | 7, 14, true)
+        }
+    }
+
+    -bool WriteQuartetTheme(QuaxelMusicSection section, float energy, bool open)
+    {
+        if !HasQuartetTheme(section) { return false }
+        int total = BarsOf(section) * 16
+        int at = total - 64
+        bool quiet = QuietTitle(section)
+        if at > 0 { TitleQuestion() }
+        if quiet {
+            PutNote(at, 12, 4)
+            PutNote(at + 12, 4, 2)
+            PutNote(at + 16, 12, 1)
+            TuneCadence[at + 16] = true
+        }
+        else if Role == QuaxelMusicRole.Climb {
+            TitleHead(at, 3, 2, 4)
+            TitleHead(at + 16, 4, 3, 5)
+        }
+        else if Role == QuaxelMusicRole.Answer {
+            // Answer the high C with a low arc. The last three notes
+            // anticipate the farewell an octave below the peak.
+            TitleHead(at, 3, 2, 4)
+            PutNote(at + 16, 6, 5)
+            PutNote(at + 22, 2, 4)
+            PutNote(at + 24, 6, 3)
+            PutNote(at + 30, 2, 2)
+        }
+        else {
+            TitleHead(at, 2, 4, 7)
+            PutNote(at + 16, 6, 5)
+            PutNote(at + 22, 2, 4)
+            PutNote(at + 24, 4, 5)
+            if GoalHere || Role == QuaxelMusicRole.Peak || Role == QuaxelMusicRole.Return {
+                PutNote(at + 28, 2, 7)
+                PutNote(at + 30, 2, 8)
+            }
+            else { PutNote(at + 28, 4, 6) }
+        }
+        TitleConclusion(total - 32, open, quiet || Role == QuaxelMusicRole.Answer)
+        Finish(total, energy, total - 32)
+        Phrase(total, energy)
+        onsets : TuneOnsets(total)
+        for s : onsets {
+            for t : s; t < s + TuneLength[s]; t++ { Sounding[t] = true }
+        }
+        // A composed answer in the two beats left by the first violin:
+        // the opening rhythm halved, in the dominant minor.
+        if at > 0 {
+            TitleEcho(56, 3, 1, 0.54)
+            TitleEcho(59, 1, -1, 0.43)
+            TitleEcho(60, 4, 4, 0.61)
+        }
+        return true
+    }
+
+    -TitleEcho(int at, int length, int degree, float velocity)
+    {
+        EchoPitch[at] = ScaleTone(degree + 7) - 12
+        EchoVelocity[at] = velocity
+        EchoLength[at] = length
+        for s : at; s < at + length; s++ { EchoBusy[s] = true }
+    }
+
+    -TitlePart(int voice, int step, int degree, int length, float strength)
+    {
+        int pitch = ScaleTone(degree + 14) - 24
+        PutPart(voice, step, pitch, length, strength)
+        LastPitch[voice] = pitch
+    }
+
+    -AccompanyQuartetTheme(QuaxelMusicSection section, int bars, float energy)
+    {
+        bool quiet = QuietTitle(section)
+        bool moving = Role == QuaxelMusicRole.Climb || Role == QuaxelMusicRole.Peak
+        float level = 0.32 + energy * 0.21
+        for h : 0; h < bars * 2; h++ {
+            int at = 8 * h
+            bool last = h >= bars * 2 - 2
+            bool same = h > 0 && Plan[h] == Plan[h - 1]
+            int root = RootOf(Plan[h])
+            // Each voicing lists the cello, viola, second violin and a
+            // lower note the viola can rock to without crossing the bass.
+            int bass = h < 8 && !last ? -7 | -14
+            int viola = -3
+            int second = 2
+            int lower = -5
+            if root == Scale[6] {
+                bass = -8
+                viola = -4
+                second = 1
+                lower = -6
+            }
+            else if root == Scale[2] {
+                bass = -12
+                second = -1
+                lower = -5
+            }
+            else if root == Scale[3] {
+                bass = PlanBass[h] == Scale[5] ? -9 | -11
+                viola = bass == -9 ? -4 | -2
+                second = 0
+                lower = -7
+            }
+            else if root == Scale[4] {
+                bass = -10
+                viola = -6
+                second = -1
+                lower = -3
+            }
+            else if quiet || (Role == QuaxelMusicRole.Answer && h >= 8) || (Role == QuaxelMusicRole.Climb && h % 8 < 2) {
+                viola = -5
+                second = -3
+                lower = -7
+            }
+            if section == QuaxelMusicSection.Intro { bass = PlanBass[h] == 0 ? -14 | -10 }
+            if !same || h % 2 == 0 {
+                int duration = h % 2 == 0 && Plan[h + 1] == Plan[h] ? 16 | 8
+                TitlePart(3, at, bass, duration, level + 0.13)
+                if !quiet && duration == 16 && root == 0 && h % 8 == 0 && Role != QuaxelMusicRole.Answer {
+                    // Opposite to the violin's sixth. The second violin
+                    // holds Eb across the leap, then falls D-C-Bb as the
+                    // upper C rings. Stop on C when the next chord is IV.
+                    TitlePart(1, at, 2, 10, level)
+                    TitlePart(1, at + 10, 1, 2, level + 0.07)
+                    TitlePart(1, at + 12, 0, 4, level + 0.03)
+                }
+                else if !quiet && duration == 16 && root == Scale[6] {
+                    TitlePart(1, at, -1, 4, level)
+                    TitlePart(1, at + 4, 0, 2, level + 0.05)
+                    TitlePart(1, at + 6, 1, 10, level + 0.08)
+                }
+                else if !EchoBusy[at] {
+                    int span = duration == 16 && EchoBusy[at + 8] ? 8 | duration
+                    TitlePart(1, at, second, span, level)
+                }
+            }
+            // Let the viola enter after the violin and move into the
+            // breaths. Accelerate its pulse only during a build.
+            if last || quiet || EchoBusy[at] {
+                TitlePart(2, at, viola, 8, level - 0.04)
+            }
+            else if moving {
+                TitlePart(2, at, viola, 4, level)
+                TitlePart(2, at + 4, lower, 4, level - 0.06)
+            }
+            else if same {
+                TitlePart(2, at, lower, 4, level - 0.05)
+                TitlePart(2, at + 4, viola, 4, level)
+            }
+            else {
+                TitlePart(2, at + 2, viola, 6, level - 0.03)
+            }
+        }
+    }
+}
+T{
+    TheMenuReturnsToItsCallAndSavesTheHighNote()
+    {
+        for seed : 1; seed <= 8; seed++ {
+            QuaxelMusicComposer composer
+            composer.SetEnsemble(QuaxelMusicEnsemble.StringQuartet)
+            composer.SetMode(QuaxelMusicMode.Dorian)
+            composer.SetOpening(QuaxelMusicSection.Chorus)
+            composer.Begin((uint)seed)
+            for hearing : 1; hearing <= 4; hearing++ {
+                QuaxelMusicNote [] notes
+                composer.Compose(QuaxelMusicSection.Chorus, hearing % 2 == 0 ? QuaxelMusicSection.Chorus | QuaxelMusicSection.Verse, 0, notes)
+                T.AreEqual(composer.TuneDegree[0], 4)
+                T.AreEqual(composer.TuneDegree[6], 2)
+                T.AreEqual(composer.TuneDegree[8], 7)
+                T.IsTrue(composer.EchoBusy[56])
+                T.AreEqual(composer.TuneDegree[112], hearing % 2 == 0 || composer.Withheld ? 4 | 7)
+                T.AreEqual(composer.GoalReached, hearing >= composer.GoalChorus)
+                if hearing == composer.GoalChorus { T.AreEqual(composer.GoalStep, 96) }
+            }
+            for section : QuaxelMusicSection {
+                QuaxelMusicNote [] notes
+                composer.Compose(section, QuaxelMusicSection.Verse, 0, notes)
+                long [18] ends
+                for note : notes {
+                    T.IsTrue(composer.InScale(note.Pitch))
+                    T.IsTrue(note.Step >= ends[note.Instrument.Value])
+                    ends[note.Instrument.Value] = note.Step + (long)note.Length
+                    T.IsTrue(ends[note.Instrument.Value] <= (long)(composer.BarsOf(section) * 16))
+                }
+            }
+        }
+    }
+}
