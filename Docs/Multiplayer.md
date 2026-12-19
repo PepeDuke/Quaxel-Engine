@@ -1,11 +1,9 @@
 # Multiplayer master plan
 
-Status: **in progress.** Movement, breaks, prediction, the UDP server and
-encryption work (phases 1 to 5); rewards go through the authority as facts
-(section 13). Still to do: the login and ledger services, the hub, co-op in
-Hellfeather's server and the WebTransport gateway. This document records the
-design decisions and how each one fits the engine (Quaxel) and the first game
-on it (Hellfeather). Every section names the existing code it touches.
+**In progress.** The Windows client and UDP server support accounts,
+characters, shared hubs and co-op. See [section 28](#28-windows-hubs-and-co-op-2026-12-18)
+for the controls, current limits and two-client regression. Earlier sections
+record the design and its implementation history.
 
 The two hard requirements:
 
@@ -788,9 +786,10 @@ which is fine because it's cosmetic.
   normal/rare kill, 50% per boss kill), and quest credit runs through the
   ledger per member (`Counts` vs `HelpOnly`). **Loot is hybrid**: enemy kill
   drops are **personal and instanced** (`OwnerCharacterId = member`, visible
-  and pickable only by that member), while **player-dropped items** thrown
-  onto the ground are **public** (`OwnerCharacterId = 0`, broadcast to all
-  1–5 party members and atomically claimed first-come via the ledger).
+  and pickable only by that member). **Identified items** dropped by a player
+  are public (`OwnerCharacterId = 0`) and go to the first successful claimant.
+  Unidentified finds stay personal because the seal belongs to the owner's
+  vault. The server tells the owner to identify the item before sharing.
 
 ---
 
@@ -2183,7 +2182,7 @@ Online, every trip to another level is the server's (`QuaxelPacketKind.Travel`, 
 
 Still open:
 - Back on the shared level, her client has missed the breaks made while she was away; a hash mismatch triggers a chunk sync for each broken chunk.
-- Players on another level are still sent to everyone; they are simply far away (the Crossing is 14 km east).
+- The server separates players by realm and layer and removes the old neighbours on travel. Section 28 covers the current hub and party rules.
 - Cutscene and story travel (`Cast.dk`, `ActTwoCast.dk` starts) is not asked of the server; online play starts on the shared level, so these only run offline.
 
 ### Lost connections (2026-12-10)
@@ -2448,8 +2447,9 @@ clock (`QuaxelAnimator`) and no nodes (`WakeEnemyUnseen`).
   missing from it leaves her client.
 - Each area or instance has its own stream id; co-op's set the top bit.
   A new stream makes her client forget what it mirrored.
-- A frame whose health is `NoPlayerState` (-1) carries none of her own
-  state; co-op sends that, since an instance keeps its members' health.
+- A frame whose health is `NoPlayerState` (-1) omits the player's state.
+  Co-op sends the receiving member's health and item sequence in the same
+  header as a solo area.
 
 ### The roll pool (GameEvent, reliable)
 - No seed is ever shared. The server's `QuaxelRollPool` is seeded from the
@@ -2475,8 +2475,9 @@ each with a `NetId`, and travel as body views. Her client makes the bodies
 the frames name with the same `Make*Body` calls and removes the ones that
 leave (a skeleton leaves with its bone burst).
 
-### Still untested live
-- **2-player co-op live playtest:** Not yet exercised on live; should be playtested end-to-end once the three solo-online blockers above are resolved.
+### Two-player verification
+See section 28 for local Windows verification. The public server still
+needs a deployment and a separate two-player check.
 
 ## 27. Held steps and cutscenes (2026-12-15)
 
@@ -2552,3 +2553,68 @@ A new screen or hold needs no networking of its own.
   `STREAM_STALL` line, and the desync inspector on the net overlay.
 - A teammate's shot is drawn from its origin on arrival, not fast-forwarded,
   since the enemies it flies at are shown as late (`HearRemoteShot`).
+
+## 28. Windows hubs and co-op (2026-12-18)
+
+### Playing together
+
+1. Sign in with two different accounts. Travel to Orra's Crossing using
+   the waypoint in Ravenford. Nearby players in the same layer see each
+   other move. The roster and chat are visible with network diagnostics
+   turned off. **F10** toggles the diagnostics.
+2. Stand in the same Chalk Yard circle or select the same row at the
+   Party Board. The server checks that each player is at the board and
+   sends them to the selected circle. The first member leads the party.
+   The roster marks the leader with a star. Step out to leave the lobby.
+3. Wait until everyone appears in the roster. The leader presses **F6**
+   to start. Each member enters the same instance and loads its terrain.
+   The six circles currently select lobbies. All runs start in the
+   Fenmarch, where co-op combat uses the instance rules in section 26.
+4. Press **F7** to return to solo play in Ravenford. Remaining members
+   can keep playing. Leave co-op before using solo waypoints or doors.
+
+The tilde key opens the console. Away from the circles, use
+`/party create 1` and have the others type `/party join <id>` with the
+number on the roster. `/party launch` and `/party leave` also work.
+Use `/p <message>` for party chat and `/emote wave` to wave.
+
+### What the server keeps in sync
+
+- The Fenmarch and Orra's Crossing each have their own shared layers.
+  Public terrain breaks stay in the Fenmarch. Co-op terrain remains
+  intact and the server checks its fingerprint against the private run.
+  Players use the streamed terrain of their own area for movement.
+  Travelling removes the old neighbours on both sides and registers
+  the player in the destination before the next snapshot. Private
+  interiors do not share player poses.
+- A party launch saves every member's area before the instance reads
+  their records. The areas release their slots only after the instance
+  opens, without writing another version. Leaving reverses that order.
+  If the server cannot reopen an area, the member stays in co-op and
+  can retry. The server refreshes the roster and visible teammates on
+  each departure. Unlocked waypoints survive the round trip.
+- Identify finds before dropping them for a teammate. Only the owner sees
+  and can recover a dropped unidentified item. A rejected ledger transfer
+  leaves the item on the ground and the player's bag and vault unchanged.
+- The server sends each member's health in actor frames. A health potion
+  consumes an item and heals that member. A fallen member rises in place
+  after three seconds on the server clock. Co-op chat and emotes stay
+  within the instance.
+
+### Regression checks
+
+From the Hellfeather checkout, build the debug Windows game and server.
+Run `python Tests/hub_visibility_udp.py` for two real Windows clients
+on a temporary local encrypted server. The test compares each remote
+avatar's rendered position with the other player's coordinates, joins
+both players to a circle and checks movement together in co-op. One
+returns to town first, disappears from the instance and is visible
+again when the second player returns. The test also checks the ledger
+audit. Use `--release` for a release client and `--server <path>`
+to select the server executable. Run `python Tests/coop_udp.py` for hits,
+projectiles, shared drops and pickup.
+
+The server tests in `Hellfeather.Server.dkp` cover inventory and quest
+state across a handoff, failed return, potions, per-member health and
+recovery. Local tests use disposable accounts. They do not update or
+verify the public server.

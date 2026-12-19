@@ -220,6 +220,9 @@ QuaxelReliableChannel
     -uint32 NextDeliverId = 1
     -uint32 HighestReceivedId
     -uint32 RecvAckBits
+    // A server can queue a burst larger than the receive window. Storage
+    // grows with actual traffic, and the window on the wire stays at 64.
+    int MaxQueued = 64
     int PendingSendCount
     int ResendCount
 
@@ -250,7 +253,7 @@ QuaxelReliableChannel
     // Queues a message for reliable ordered delivery. Returns its assigned MessageId, or 0 if full.
     uint32 Enqueue(QuaxelPacketKind kind, uint8 [256]& data, int length)
     {
-        if length < 0 || length > 256 || Outgoing.Len >= 64 { return (uint32)0 }
+        if length < 0 || length > 256 || Outgoing.Len >= MaxQueued { return (uint32)0 }
         uint32 id = NextSendId
         QuaxelReliableSendMeta meta
         meta.MessageId = id
@@ -271,6 +274,7 @@ QuaxelReliableChannel
         uint32 bestId = (uint32)0
         int count = (int)Outgoing.Len
         for i : 0; i < count; i++ {
+            if Outgoing[i].MessageId - Outgoing[0].MessageId >= (uint32)64 { break }
             bool due = !Outgoing[i].SentOnce || (nowSeconds - Outgoing[i].LastSentSeconds) >= resendIntervalSeconds
             if due {
                 if best < 0 || Outgoing[i].MessageId < bestId {
@@ -425,6 +429,41 @@ QuaxelReliableChannel
     }
 }
 T{
+    BurstsStayBoundedAndDrainInOrderAfterLoss()
+    {
+        QuaxelReliableChannel sender
+        QuaxelReliableChannel receiver
+        sender.MaxQueued = 128
+        uint8 [256] data
+        for i : 1; i <= 128; i++ {
+            QuaxelPacketKind kind = i == 128 ? QuaxelPacketKind.Travel | QuaxelPacketKind.EntityDespawn
+            T.AreEqual(sender.Enqueue(kind, data, 5), (uint32)i)
+        }
+        T.AreEqual(sender.Enqueue(QuaxelPacketKind.EntitySpawn, data, 5), (uint32)0)
+        QuaxelReliableMessage msg
+        // Lose the first message. No packet outside the receive window
+        // should be sent until the gap closes.
+        for i : 1; i <= 64; i++ {
+            T.IsTrue(sender.NextDueToSend(0.0, 1.0, msg))
+            if i != 1 { T.IsTrue(receiver.OnReceive(msg)) }
+        }
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits(), receiver.DeliveredThrough())
+        T.IsFalse(sender.NextDueToSend(0.1, 1.0, msg))
+        T.IsTrue(sender.NextDueToSend(1.0, 1.0, msg))
+        T.IsTrue(receiver.OnReceive(msg))
+        for i : 1; i <= 64; i++ { T.IsTrue(receiver.PopOrdered(msg)) }
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits(), receiver.DeliveredThrough())
+        for i : 65; i <= 128; i++ {
+            T.IsTrue(sender.NextDueToSend(1.0, 1.0, msg))
+            T.IsTrue(receiver.OnReceive(msg))
+            T.IsTrue(receiver.PopOrdered(msg))
+            T.AreEqual(msg.MessageId, (uint32)i)
+        }
+        T.AreEqual(msg.Kind, QuaxelPacketKind.Travel)
+        sender.ProcessRemoteAck(receiver.ReceiveAckId(), receiver.ReceiveAckBits(), receiver.DeliveredThrough())
+        T.AreEqual(sender.PendingSendCount, 0)
+    }
+
     // A message whose ack was lost while more than 32 newer ones arrived can't
     // be acked by bits any more; the delivered mark retires it.
     ReliableChannelRetiresWhatTheDeliveredMarkCovers()

@@ -4,6 +4,7 @@
 QuaxelHubLayerInfo
 {
     uint32 LayerId
+    int Realm
     int PlayerCount
 }
 
@@ -43,31 +44,49 @@ QuaxelHubLayerManager
         return 0
     }
 
+    int RealmOfLayer(uint32 layerId)
+    {
+        for layer : Layers {
+            if layer.LayerId == layerId { return layer.Realm }
+        }
+        return -1
+    }
+
     // Assigns `characterId` to a hub layer. When `preferredFriendCharId` is online in a
     // layer with room below HardCapPerLayer, co-locates them in that same layer.
     uint32 AssignPlayer(uint64 characterId, uint64 preferredFriendCharId)
     {
+        return AssignInRealm(characterId, preferredFriendCharId, 0)
+    }
+
+    // Each shared level fills its own layers. Distance alone cannot isolate
+    // layer chat, friend joins or two levels with overlapping coordinates.
+    uint32 AssignInRealm(uint64 characterId, uint64 preferredFriendCharId, int realm)
+    {
         if characterId == (uint64)0 { return (uint32)0 }
         uint32 existing = LayerOf(characterId)
-        if existing != (uint32)0 { return existing }
+        if existing != (uint32)0 {
+            if RealmOfLayer(existing) == realm { return existing }
+            RemovePlayer(characterId)
+        }
 
         uint32 targetLayer = (uint32)0
         if preferredFriendCharId != (uint64)0 {
             uint32 friendLayer = LayerOf(preferredFriendCharId)
-            if friendLayer != (uint32)0 && PlayerCountInLayer(friendLayer) < HardCapPerLayer {
+            if friendLayer != (uint32)0 && RealmOfLayer(friendLayer) == realm && PlayerCountInLayer(friendLayer) < HardCapPerLayer {
                 targetLayer = friendLayer
             }
         }
         if targetLayer == (uint32)0 {
             for i : 0; i < Layers.Len; i++ {
-                if Layers[i].PlayerCount < SoftCapPerLayer {
+                if Layers[i].Realm == realm && Layers[i].PlayerCount < SoftCapPerLayer {
                     targetLayer = Layers[i].LayerId
                     break
                 }
             }
         }
         if targetLayer == (uint32)0 {
-            targetLayer = CreateLayer()
+            targetLayer = CreateLayer(realm)
         }
 
         MemberCharacterIds += characterId
@@ -90,6 +109,7 @@ QuaxelHubLayerManager
         if PlayerCountInLayer(friendLayer) >= HardCapPerLayer { return false }
 
         if currentLayer != (uint32)0 {
+            if RealmOfLayer(currentLayer) != RealmOfLayer(friendLayer) { return false }
             for i : 0; i < MemberCharacterIds.Len; i++ {
                 if MemberCharacterIds[i] == characterId {
                     IncrementLayerCount(currentLayer, -1)
@@ -100,7 +120,7 @@ QuaxelHubLayerManager
                 }
             }
         }
-        outNewLayerId = AssignPlayer(characterId, friendCharacterId)
+        outNewLayerId = AssignInRealm(characterId, friendCharacterId, RealmOfLayer(friendLayer))
         return outNewLayerId == friendLayer
     }
 
@@ -123,10 +143,11 @@ QuaxelHubLayerManager
         return false
     }
 
-    -uint32 CreateLayer()
+    -uint32 CreateLayer(int realm)
     {
         QuaxelHubLayerInfo info
         info.LayerId = NextLayerId
+        info.Realm = realm
         NextLayerId++
         Layers += info
         return info.LayerId

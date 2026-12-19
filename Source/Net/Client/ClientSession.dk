@@ -340,6 +340,32 @@ QuaxelNetClient
         return sent
     }
 
+    // Motions use the original snapshot layout. A newer server may also
+    // send a short action suffix after every pose has been written.
+    -bool ReadRemotePeers(QuaxelPacketReader& reader, uint8 [1200]& data, uint32 tick, double arrivalSeconds)
+    {
+        if reader.Remaining() == 0 || tick < LastServerAckedTick { return true }
+        uint32 [32] ids
+        int count = (int)reader.ReadU8(data)
+        if count > ids.Len || reader.Remaining() < count * 26 { return false }
+        LastSnapshotRemoteCount = count
+        if count > MaxSnapshotRemoteCount { MaxSnapshotRemoteCount = count }
+        for i : 0; i < count; i++ {
+            ids[i] = reader.ReadU32(data)
+            QuaxelNetMoveState remoteState = reader.ReadMoveState(data)
+            if ids[i] != LocalNetId { RemoteEntities.PushRemoteMoveState(ids[i], tick, arrivalSeconds, remoteState) }
+        }
+        Stats.InterpDelayMs = RemoteEntities.RemoteCount() > 0 ? RemoteEntities.RemoteInterpDelayMsAt(0) | 0.0
+        if reader.Remaining() == 1 + count * 2 && reader.ReadU8(data) == QuaxelNetConstants.RemoteActionTag {
+            for i : 0; i < count; i++ {
+                uint8 buttons = reader.ReadU8(data)
+                uint8 age = reader.ReadU8(data)
+                if ids[i] != LocalNetId && buttons != (uint8)0 { RemoteEntities.PushRemoteAction(ids[i], tick, arrivalSeconds, buttons, age) }
+            }
+        }
+        return !reader.Failed
+    }
+
     // Processes one incoming UDP datagram from `from` with its network-thread arrival timestamp.
     bool OnDatagram(QuaxelNetEndpoint from, uint8 [1200]& payload, int length, double arrivalSeconds, QuaxelPacketOutbox& outbox)
     {
@@ -380,22 +406,7 @@ QuaxelNetClient
                 uint32 relThrough = reader.ReadU32(openBuf)
                 QuaxelNetMoveState authState = reader.ReadMoveState(openBuf)
                 if reader.Failed { return false }
-                if reader.Remaining() > 0 {
-                    uint8 remoteCount = reader.ReadU8(openBuf)
-                    LastSnapshotRemoteCount = (int)remoteCount
-                    if (int)remoteCount > MaxSnapshotRemoteCount { MaxSnapshotRemoteCount = (int)remoteCount }
-                    for r : 0; r < (int)remoteCount; r++ {
-                        uint32 remoteNetId = reader.ReadU32(openBuf)
-                        QuaxelNetMoveState remoteState = reader.ReadMoveState(openBuf)
-                        if reader.Failed { break }
-                        if remoteNetId != LocalNetId {
-                            RemoteEntities.PushRemoteMoveState(remoteNetId, lastProcessedTick, arrivalSeconds, remoteState)
-                        }
-                    }
-                    if RemoteEntities.RemoteCount() > 0 {
-                        Stats.InterpDelayMs = RemoteEntities.RemoteInterpDelayMsAt(0)
-                    }
-                }
+                if !ReadRemotePeers(reader, openBuf, lastProcessedTick, arrivalSeconds) { return false }
                 Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 if lastProcessedTick >= LastServerAckedTick {
                     LastServerAckedTick = lastProcessedTick
@@ -672,22 +683,7 @@ QuaxelNetClient
                 uint32 relThrough = reader.ReadU32(openBuf)
                 QuaxelNetMoveState authState = reader.ReadMoveState(openBuf)
                 if reader.Failed { return false }
-                if reader.Remaining() > 0 {
-                    uint8 remoteCount = reader.ReadU8(openBuf)
-                    LastSnapshotRemoteCount = (int)remoteCount
-                    if (int)remoteCount > MaxSnapshotRemoteCount { MaxSnapshotRemoteCount = (int)remoteCount }
-                    for r : 0; r < (int)remoteCount; r++ {
-                        uint32 remoteNetId = reader.ReadU32(openBuf)
-                        QuaxelNetMoveState remoteState = reader.ReadMoveState(openBuf)
-                        if reader.Failed { break }
-                        if remoteNetId != LocalNetId {
-                            RemoteEntities.PushRemoteMoveState(remoteNetId, lastProcessedTick, link.NowSeconds, remoteState)
-                        }
-                    }
-                    if RemoteEntities.RemoteCount() > 0 {
-                        Stats.InterpDelayMs = RemoteEntities.RemoteInterpDelayMsAt(0)
-                    }
-                }
+                if !ReadRemotePeers(reader, openBuf, lastProcessedTick, link.NowSeconds) { return false }
                 Reliable.ProcessRemoteAck(relAckId, relAckBits, relThrough)
                 if lastProcessedTick >= LastServerAckedTick {
                     LastServerAckedTick = lastProcessedTick
@@ -991,4 +987,52 @@ QuaxelNetClient
     #int BackJumpSnapshots = 3
     // Seconds without a snapshot after which the tick isn't resynced.
     #double SnapshotSilenceSeconds = 0.2
+}
+T{
+    SnapshotActionsAreOptionalAndFollowPoseOrder()
+    {
+        QuaxelNetClient client
+        QuaxelNetEndpoint endpoint = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        client.ServerEndpoint = endpoint
+        QuaxelPacketOutbox outbox
+        QuaxelNetMoveState pose
+        for sample : 0...4 {
+            QuaxelPacketWriter w
+            QuaxelPacketHeader h
+            h.Protocol = QuaxelNetConstants.ProtocolVersion
+            h.Kind = QuaxelPacketKind.ServerSnapshot
+            h.Sequence = (uint32)(sample + 1)
+            w.WriteHeader(h)
+            // A late packet after a newer action.
+            w.WriteU32(sample == 4 ? (uint32)9 | (uint32)(10 + sample))
+            w.WriteU8((uint8)0)
+            for i : 0...2 { w.WriteU32((uint32)0) }
+            w.WriteMoveState(pose)
+            w.WriteU8((uint8)2)
+            w.WriteU32((uint32)8)
+            w.WriteMoveState(pose)
+            w.WriteU32((uint32)3)
+            w.WriteMoveState(pose)
+            if sample == 0 {
+                // Truncated pose lists cannot create a partial crowd.
+                T.IsFalse(client.OnDatagram(endpoint, w.Data, w.Length - 1, 0.0, outbox))
+                T.AreEqual(client.RemoteEntities.RemoteCount(), 0)
+            }
+            // The old layout ends here. An incomplete optional suffix
+            // should keep the poses but animate nobody.
+            if sample > 0 {
+                w.WriteU8(QuaxelNetConstants.RemoteActionTag)
+                w.WriteU8((uint8)0)
+                w.WriteU8((uint8)0)
+                w.WriteU8((uint8)QuaxelCommandButtons.Primary)
+                if sample >= 2 { w.WriteU8(sample == 3 ? (uint8)1 | (uint8)0) }
+            }
+            double now = (double)sample * 0.2
+            T.IsTrue(client.OnDatagram(endpoint, w.Data, w.Length, now, outbox))
+            T.AreEqual(client.RemoteEntities.RemoteCount(), 2)
+            T.AreEqual(client.RemoteEntities.TakeRemoteAction((uint32)8, now + 0.11), (uint16)0)
+            uint16 seen = client.RemoteEntities.TakeRemoteAction((uint32)3, now + 0.11)
+            T.AreEqual(seen, sample == 2 ? (uint16)QuaxelCommandButtons.Primary | (uint16)0)
+        }
+    }
 }

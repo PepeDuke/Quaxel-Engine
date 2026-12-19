@@ -6,6 +6,94 @@ QuaxelHubServerTests
 {
 }
 T{
+    CircleRostersStayInTheirLayerAndUpdatesAreCoalesced()
+    {
+        QuaxelNetServer server
+        QuaxelHubServer hub
+        QuaxelLedgerService ledger
+        hub.Layers.SoftCapPerLayer = 2
+        vec3 center = vec3(1.0, 0.0, 2.0)
+        vec3 still = vec3(0.0, 0.0, 0.0)
+        uint32 circle = hub.Parties.CreateGroupCircle(center, 2.0, (uint32)1, (uint32)1, (uint32)1, (uint32)0)
+        for i : 1; i <= 3; i++ {
+            hub.JoinPlayer((uint32)i, (uint64)i, (uint64)0, center)
+            hub.UpdateMotionAndNotify((uint32)i, center, still, (uint16)0, ledger, server)
+        }
+        QuaxelGroupCircleView a
+        QuaxelGroupCircleView b
+        T.IsTrue(hub.Parties.GetCircleViewInLayer(circle, hub.Layers.LayerOf((uint64)1), a))
+        T.IsTrue(hub.Parties.GetCircleViewInLayer(circle, hub.Layers.LayerOf((uint64)3), b))
+        T.AreNotEqual(a.PartyId, b.PartyId)
+        T.AreEqual(a.MemberCount, 2)
+        T.AreEqual(b.MemberCount, 1)
+        T.AreEqual(hub.BroadcastChangedCircles(server), 2)
+        for step : 0; step < 60; step++ {
+            hub.UpdateMotionAndNotify((uint32)1, center, still, (uint16)0, ledger, server)
+        }
+        T.AreEqual(hub.BroadcastChangedCircles(server), 0)
+        for step : 0; step < 10; step++ {
+            hub.UpdateMotionAndNotify((uint32)3, center + vec3(3.0, 0.0, 0.0), still, (uint16)0, ledger, server)
+            hub.UpdateMotionAndNotify((uint32)3, center, still, (uint16)0, ledger, server)
+        }
+        T.AreEqual(hub.BroadcastChangedCircles(server), 1)
+        T.AreEqual((int)hub.Parties.Parties.Len, 2)
+    }
+
+    SharedRealmTravelIsolatesLayersAndRebuildsBothViews()
+    {
+        QuaxelNetServer server
+        QuaxelHubServer hub
+        QuaxelLedgerService ledger
+        // Identical coordinates on purpose. Realm separation cannot depend on
+        // the size of the map or on how far apart the levels happen to be.
+        vec3 landing = vec3(1.0, 0.0, 2.0)
+        uint32 a = (uint32)11
+        uint32 b = (uint32)22
+        uint64 first = (uint64)4294967296
+        uint64 second = first + (uint64)1
+        T.AreEqual(hub.ArriveInRealm(a, first, (uint32)81, 0, landing, server), (uint32)81)
+        T.AreEqual(hub.ArriveInRealm(b, second, (uint32)82, 0, landing, server), (uint32)82)
+        hub.StepInterestAndDeliver((uint32)1, server)
+        T.IsTrue(hub.IsVisibleTo(a, b))
+        T.IsTrue(hub.IsVisibleTo(b, a))
+
+        hub.ArriveInRealm(b, second, (uint32)82, 1, landing, server)
+        hub.StepInterestAndDeliver((uint32)2, server)
+        T.IsFalse(hub.IsVisibleTo(a, b))
+        T.IsFalse(hub.IsVisibleTo(b, a))
+        T.AreEqual(hub.TotalDespawnsEmitted, 2)
+        T.IsFalse(hub.JoinFriendLayerAndNotify(a, second, server))
+        int delivered = 0
+        T.IsTrue(hub.RouteChat(a, QuaxelChatScope.Hub, "here", (uint32)2, 1.0, server, delivered))
+        T.AreEqual(delivered, 1)
+
+        hub.ArriveInRealm(a, first, (uint32)81, 1, landing, server)
+        hub.StepInterestAndDeliver((uint32)3, server)
+        T.IsTrue(hub.IsVisibleTo(a, b))
+        T.IsTrue(hub.IsVisibleTo(b, a))
+        T.AreEqual(hub.TotalSpawnsEmitted, 4)
+        T.AreEqual(hub.Layers.PlayerCountInLayer(hub.Layers.LayerOf(second)), 2)
+        T.IsTrue(hub.RouteEmote(b, (uint16)1, (uint32)3, server, delivered))
+        T.AreEqual(delivered, 2)
+
+        hub.Parties.CreateGroupCircle(landing, 2.0, (uint32)1, (uint32)1, (uint32)1, (uint32)0)
+        vec3 still = vec3(0.0, 0.0, 0.0)
+        hub.UpdateMotionAndNotify(a, landing, still, (uint16)0, ledger, server)
+        hub.UpdateMotionAndNotify(b, landing, still, (uint16)0, ledger, server)
+        uint32 party = hub.Parties.PartyOf(first)
+        T.AreNotEqual(party, (uint32)0)
+        T.AreEqual(hub.Parties.PartyOf(second), party)
+        hub.UpdateMotionAndNotify(b, landing + vec3(3.0, 0.0, 0.0), still, (uint16)0, ledger, server)
+        T.AreEqual(hub.Parties.PartyOf(second), (uint32)0)
+        T.IsTrue(hub.LeavePlayerAndNotify(a, server))
+        T.AreEqual(hub.TotalDespawnsEmitted, 4)
+        T.AreEqual(hub.Parties.PartyOf(first), (uint32)0)
+        hub.ArriveInRealm(a, first, (uint32)81, 1, landing, server)
+        hub.StepInterestAndDeliver((uint32)4, server)
+        T.IsTrue(hub.IsVisibleTo(a, b))
+        T.IsTrue(hub.IsVisibleTo(b, a))
+    }
+
     HubLayersCoLocateFriendsAndOverflowCleanly()
     {
         QuaxelHubLayerManager layers

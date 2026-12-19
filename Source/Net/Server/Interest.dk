@@ -81,15 +81,16 @@ QuaxelInterestManager
             int best = -1
             float bestPriority = -1.0
             for i : 0; i < count; i++ {
-                if Entries[i].Priority > bestPriority && !Contains(outNetIds, Entries[i].NetId) {
+                if Entries[i].Priority > bestPriority {
                     best = i
                     bestPriority = Entries[i].Priority
                 }
             }
             if best < 0 || bestPriority < 1.0 { break }
             outNetIds += Entries[best].NetId
-            Entries[best].Priority -= 1.0
-            if Entries[best].Priority < 0.0 { Entries[best].Priority = 0.0 }
+            // A pose contains all progress since the last update. Carrying
+            // debt forward lets a crowd of nearby players starve distant ones.
+            Entries[best].Priority = 0.0
         }
         return (int)outNetIds.Len
     }
@@ -103,16 +104,27 @@ QuaxelInterestManager
         return -1
     }
 
-    -bool Contains(uint32 []& list, uint32 value)
-    {
-        int count = (int)list.Len
-        for i : 0; i < count; i++ {
-            if list[i] == value { return true }
-        }
-        return false
-    }
 }
 T{
+    DistantPlayersStillUpdateInAnOvercrowdedHub()
+    {
+        QuaxelInterestManager interest
+        uint32 [] selected
+        int distant = 0
+        vec3 origin = vec3(0.0, 0.0, 0.0)
+        for tick : 0; tick < 60; tick++ {
+            for i : 1; i <= 12; i++ {
+                interest.UpdateEntity((uint32)i, origin, vec3(5.0, 0.0, 0.0))
+            }
+            interest.UpdateEntity((uint32)13, origin, vec3(50.0, 0.0, 0.0))
+            T.AreEqual(interest.SelectForSnapshot(3, selected), 3)
+            for id : selected {
+                if id == (uint32)13 { distant++ }
+            }
+        }
+        T.IsTrue(distant >= 3)
+    }
+
     InterestFiltersByRadiusAndPrioritizesNearbyEntities()
     {
         QuaxelInterestManager interest

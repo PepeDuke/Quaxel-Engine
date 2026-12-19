@@ -8,6 +8,22 @@ QuaxelRemoteEntityTrack
     double LastSeenSeconds
     QuaxelEntitySnapshot Latest
     QuaxelRemoteInterpolator Interp
+    uint32 ActionTick
+    uint8 PendingButtons
+    double ActionAtSeconds
+
+    // Teleports start a new trajectory even when the network id is retained.
+    // Never blend the old map's coordinates into the destination.
+    AcceptPose(uint32 tick, double seconds, QuaxelEntitySnapshot pose)
+    {
+        if Latest.NetId != (uint32)0 && Latest.TeleportCounter != pose.TeleportCounter {
+            Interp.Reset()
+            PendingButtons = (uint8)0
+        }
+        LastSeenSeconds = seconds
+        Latest = pose
+        Interp.Push(tick, seconds, pose.Position, pose.Velocity, QuaxelPlayerCommand.UnquantizeYaw(pose.Yaw))
+    }
 }
 
 QuaxelClientSnapshotTracker
@@ -67,13 +83,38 @@ QuaxelClientSnapshotTracker
             track.ArchetypeId = (uint16)1
             idx = (int)(Remotes += track)
         }
-        Remotes[idx].LastSeenSeconds = serverTimeSeconds
-        Remotes[idx].Latest.NetId = netId
-        Remotes[idx].Latest.Position = pose.Position
-        Remotes[idx].Latest.Velocity = pose.Velocity
-        Remotes[idx].Latest.Yaw = pose.Yaw
-        Remotes[idx].Latest.TeleportCounter = pose.TeleportCounter
-        Remotes[idx].Interp.Push(serverTick, serverTimeSeconds, pose.Position, pose.Velocity, QuaxelPlayerCommand.UnquantizeYaw(pose.Yaw))
+        QuaxelEntitySnapshot entity
+        entity.NetId = netId
+        entity.ArchetypeId = Remotes[idx].ArchetypeId
+        entity.Position = pose.Position
+        entity.Velocity = pose.Velocity
+        entity.Yaw = pose.Yaw
+        entity.TeleportCounter = pose.TeleportCounter
+        Remotes[idx].AcceptPose(serverTick, serverTimeSeconds, entity)
+    }
+
+    // The press tick identifies the same cue in successive snapshots.
+    // Delay it with its pose, accounting for ticks missed in transit.
+    PushRemoteAction(uint32 netId, uint32 tick, double arrivalSeconds, uint8 buttons, uint8 age)
+    {
+        if (int)age >= QuaxelNetConstants.RemoteActionTicks || (uint32)age >= tick { return }
+        int idx = FindRemoteIndex(netId)
+        uint32 pressed = tick - (uint32)age
+        if idx < 0 || pressed <= Remotes[idx].ActionTick { return }
+        Remotes[idx].ActionTick = pressed
+        Remotes[idx].PendingButtons = buttons
+        Remotes[idx].ActionAtSeconds = arrivalSeconds + (double)Remotes[idx].Interp.DelaySeconds - (double)age * Quaxel.FixedDeltaSeconds()
+    }
+
+    // Returns a cosmetic action once. Discard old cues after long loads.
+    uint16 TakeRemoteAction(uint32 netId, double nowSeconds)
+    {
+        int idx = FindRemoteIndex(netId)
+        if idx < 0 || Remotes[idx].PendingButtons == (uint8)0 || nowSeconds < Remotes[idx].ActionAtSeconds { return (uint16)0 }
+        uint16 buttons = (uint16)Remotes[idx].PendingButtons
+        Remotes[idx].PendingButtons = (uint8)0
+        if nowSeconds - Remotes[idx].ActionAtSeconds > 0.3 { return (uint16)0 }
+        return buttons
     }
 
     // Removes any remote entities that have not appeared in a snapshot for `timeoutSeconds`.
@@ -173,9 +214,7 @@ QuaxelClientSnapshotTracker
                 track.ArchetypeId = e.ArchetypeId
                 idx = (int)(Remotes += track)
             }
-            Remotes[idx].LastSeenSeconds = serverTimeSeconds
-            Remotes[idx].Latest = e
-            Remotes[idx].Interp.Push(header.ServerTick, serverTimeSeconds, e.Position, e.Velocity, QuaxelPlayerCommand.UnquantizeYaw(e.Yaw))
+            Remotes[idx].AcceptPose(header.ServerTick, serverTimeSeconds, e)
         }
 
         outSnapshotSeq = header.SnapshotSeq
@@ -234,5 +273,22 @@ QuaxelClientSnapshotTracker
             PoolSeq += seq
             PoolEntities += entities[i]
         }
+    }
+}
+T{
+    TeleportSkipsThePathBetweenMaps()
+    {
+        QuaxelClientSnapshotTracker tracker
+        QuaxelNetMoveState move
+        uint32 id = (uint32)7
+        tracker.PushRemoteMoveState(id, (uint32)99, 1.0, move)
+        tracker.PushRemoteAction(id, (uint32)99, 1.0, (uint8)1, (uint8)0)
+        move.Position.X = 14000.0
+        move.TeleportCounter = (uint16)1
+        tracker.PushRemoteMoveState(id, (uint32)102, 1.05, move)
+        QuaxelRemotePose at = tracker.EvaluateRemote(id, 1.12)
+        T.IsTrue(at.Valid)
+        T.AreEqual(at.Position.X, 14000.0)
+        T.AreEqual(tracker.TakeRemoteAction(id, 1.12), (uint16)0)
     }
 }

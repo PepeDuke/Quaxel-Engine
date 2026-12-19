@@ -6,6 +6,7 @@ QuaxelHubParty
 {
     uint32 PartyId
     uint32 GroupCircleId
+    uint32 GroupLayerId
     uint32 ActNumber
     uint32 AreaId
     uint32 QuestId
@@ -21,7 +22,6 @@ QuaxelHubParty
 QuaxelGroupCircle
 {
     uint32 CircleId
-    uint32 PartyId
     vec3 Center
     float Radius = 3.0
     uint32 ActNumber
@@ -34,6 +34,7 @@ QuaxelHubPartyService
 {
     QuaxelHubParty [] Parties
     QuaxelGroupCircle [] Circles
+    uint32 [] ChangedCircleLayers
     -uint32 NextPartyId = 1
     -uint32 NextCircleId = 1
     -uint64 NextConnectTokenId = 1
@@ -42,6 +43,7 @@ QuaxelHubPartyService
     {
         while Parties.Len > 0 { Parties-- }
         while Circles.Len > 0 { Circles-- }
+        ChangedCircleLayers.Clear()
         NextPartyId = (uint32)1
         NextCircleId = (uint32)1
         NextConnectTokenId = (uint64)1
@@ -69,6 +71,21 @@ QuaxelHubPartyService
             if Parties[i].Active && Parties[i].PartyId == partyId { return (int)i }
         }
         return -1
+    }
+
+    // A circle is a location. Each copy of the hub has its own lobby there.
+    -int PartyAtCircle(uint32 circleId, uint32 layerId)
+    {
+        for i : 0; i < Parties.Len; i++ {
+            if Parties[i].Active && Parties[i].GroupCircleId == circleId && (layerId == (uint32)0 || Parties[i].GroupLayerId == layerId) { return (int)i }
+        }
+        return -1
+    }
+
+    -CircleChanged(uint32 layerId)
+    {
+        for id : ChangedCircleLayers { if id == layerId { return } }
+        ChangedCircleLayers += layerId
     }
 
     uint32 PartyOf(uint64 characterId)
@@ -112,6 +129,14 @@ QuaxelHubPartyService
         p.Members[0].QuestStatus = EvaluateQuestStatus(leaderCharId, prereqQuestId, ledgerSvc)
         p.Members[0].IsLeader = true
         p.Active = true
+        // Repeatedly stepping into and out of a circle must not grow the
+        // party table or the cost of checking every player's membership.
+        for i : 0; i < Parties.Len; i++ {
+            if !Parties[i].Active {
+                Parties[i] = p
+                return p.PartyId
+            }
+        }
         Parties += p
         return p.PartyId
     }
@@ -139,6 +164,7 @@ QuaxelHubPartyService
         Parties[idx].Members[slot].QuestStatus = EvaluateQuestStatus(characterId, Parties[idx].PrereqQuestId, ledgerSvc)
         Parties[idx].Members[slot].IsLeader = false
         Parties[idx].MemberCount++
+        if Parties[idx].GroupCircleId != (uint32)0 { CircleChanged(Parties[idx].GroupLayerId) }
         return true
     }
 
@@ -162,17 +188,10 @@ QuaxelHubPartyService
             Parties[idx].Members[m - 1] = Parties[idx].Members[m]
         }
         Parties[idx].MemberCount--
+        if Parties[idx].GroupCircleId != (uint32)0 { CircleChanged(Parties[idx].GroupLayerId) }
 
         if Parties[idx].MemberCount <= 0 {
-            uint32 cid = Parties[idx].GroupCircleId
             Parties[idx].Active = false
-            if cid != (uint32)0 {
-                for c : 0; c < Circles.Len; c++ {
-                    if Circles[c].CircleId == cid && Circles[c].PartyId == pid {
-                        Circles[c].PartyId = (uint32)0
-                    }
-                }
-            }
         } else if wasLeader {
             Parties[idx].Members[0].IsLeader = true
         }
@@ -182,6 +201,11 @@ QuaxelHubPartyService
     // Updates a hub player's membership in physical group circles based on their XZ position.
     // Stepping into a circle auto-joins its lobby; stepping out auto-leaves.
     uint32 UpdateCircleMembership(uint64 characterId, uint32 netId, vec3 position, QuaxelLedgerService& ledgerSvc)
+    {
+        return UpdateCircleInLayer(characterId, netId, position, (uint32)0, ledgerSvc)
+    }
+
+    uint32 UpdateCircleInLayer(uint64 characterId, uint32 netId, vec3 position, uint32 layerId, QuaxelLedgerService& ledgerSvc)
     {
         int insideCircle = -1
         for i : 0; i < Circles.Len; i++ {
@@ -204,8 +228,8 @@ QuaxelHubPartyService
             return currentParty
         }
 
-        uint32 circleParty = Circles[insideCircle].PartyId
-        if circleParty == (uint32)0 || FindPartyIndex(circleParty) < 0 {
+        int circleIndex = PartyAtCircle(Circles[insideCircle].CircleId, layerId)
+        if circleIndex < 0 {
             uint32 newParty = CreateParty(
                 characterId,
                 netId,
@@ -215,10 +239,15 @@ QuaxelHubPartyService
                 Circles[insideCircle].QuestId,
                 Circles[insideCircle].PrereqQuestId,
                 ledgerSvc)
-            Circles[insideCircle].PartyId = newParty
+            int created = FindPartyIndex(newParty)
+            if created >= 0 {
+                Parties[created].GroupLayerId = layerId
+                CircleChanged(layerId)
+            }
             return newParty
         }
 
+        uint32 circleParty = Parties[circleIndex].PartyId
         if currentParty != circleParty {
             JoinParty(circleParty, characterId, netId, ledgerSvc)
         }
@@ -227,10 +256,15 @@ QuaxelHubPartyService
 
     bool GetCircleView(uint32 circleId, QuaxelGroupCircleView& outView)
     {
+        return GetCircleViewInLayer(circleId, (uint32)0, outView)
+    }
+
+    bool GetCircleViewInLayer(uint32 circleId, uint32 layerId, QuaxelGroupCircleView& outView)
+    {
         for i : 0; i < Circles.Len; i++ {
             if Circles[i].CircleId != circleId { continue }
             outView.CircleId = Circles[i].CircleId
-            outView.PartyId = Circles[i].PartyId
+            outView.PartyId = (uint32)0
             outView.ActNumber = Circles[i].ActNumber
             outView.QuestId = Circles[i].QuestId
             outView.Center = Circles[i].Center
@@ -238,8 +272,9 @@ QuaxelHubPartyService
             outView.MaxMembers = 5
             outView.MemberCount = 0
             outView.Launching = false
-            int pIdx = FindPartyIndex(Circles[i].PartyId)
+            int pIdx = PartyAtCircle(circleId, layerId)
             if pIdx >= 0 {
+                outView.PartyId = Parties[pIdx].PartyId
                 outView.MemberCount = Parties[pIdx].MemberCount
                 outView.MaxMembers = Parties[pIdx].MaxMembers
                 outView.Launching = Parties[pIdx].Launching

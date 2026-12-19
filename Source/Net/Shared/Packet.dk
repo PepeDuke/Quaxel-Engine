@@ -12,6 +12,10 @@ QuaxelNetConstants
     #int MaxGuessedCommandTicks = 6
     // Prediction history capacity in ticks (~4.2 s at 60 Hz, Multiplayer.md section 7.1).
     #int PredictionHistorySize = 256
+    // Optional snapshot suffix. In the same order as the remote poses,
+    // each pair gives a cosmetic action's button bits and age in ticks.
+    #uint8 RemoteActionTag = 0xA1
+    #int RemoteActionTicks = 12
 }
 
 // Packet kind tags placed after the common header.
@@ -266,9 +270,11 @@ QuaxelPacketReader
     QuaxelNetMoveState ReadMoveState(uint8 [1200]& data)
     {
         QuaxelNetMoveState state
-        float px = (float)ReadI32(data) * 0.001
-        float py = (float)ReadI32(data) * 0.001
-        float pz = (float)ReadI32(data) * 0.001
+        // A rounded float reciprocal adds almost a millimetre at 14 km,
+        // enough to trigger reconciliation on an otherwise exact prediction.
+        float px = (float)ReadI32(data) / 1000.0
+        float py = (float)ReadI32(data) / 1000.0
+        float pz = (float)ReadI32(data) / 1000.0
         float vx = (float)ReadI16(data) * 0.01
         float vy = (float)ReadI16(data) * 0.01
         float vz = (float)ReadI16(data) * 0.01
@@ -299,6 +305,19 @@ QuaxelPacketReader
     }
 }
 T{
+    MillimetresStayStableFarFromTheOrigin()
+    {
+        QuaxelNetMoveState state
+        state.Position = vec3(14000.0, 4.375, -14000.0)
+        QuaxelPacketWriter writer
+        writer.WriteMoveState(state)
+        QuaxelPacketReader reader
+        reader.Begin(writer.Length)
+        QuaxelNetMoveState received = reader.ReadMoveState(writer.Data)
+        T.IsFalse(reader.Failed)
+        T.IsTrue((received.Position - state.Position).Length() < 0.0001)
+    }
+
     HeaderAndCommandRoundTrip()
     {
         QuaxelPacketWriter writer

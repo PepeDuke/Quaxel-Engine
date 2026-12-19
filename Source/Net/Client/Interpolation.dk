@@ -85,7 +85,9 @@ QuaxelRemoteInterpolator
                 t = Math.Clamp(t, 0.0, 1.0)
                 result.Position = a.Position.Lerp(b.Position, t)
                 result.Velocity = a.Velocity.Lerp(b.Velocity, t)
-                result.YawRadians = a.YawRadians + (b.YawRadians - a.YawRadians) * t
+                // Aim wraps at north. A small turn across zero must not spin
+                // the other player all the way around.
+                result.YawRadians = a.YawRadians + QuaxelAngle.Wrap(b.YawRadians - a.YawRadians) * t
                 return result
             }
         }
@@ -103,6 +105,19 @@ QuaxelRemoteInterpolator
     }
 }
 T{
+    ShortTurnAcrossZero()
+    {
+        QuaxelRemoteInterpolator interp
+        vec3 still = vec3(0.0, 0.0, 0.0)
+        interp.Push((uint32)1, 1.0, still, still, QuaxelAngle.TwoPi - 0.05)
+        interp.Push((uint32)2, 1.1, still, still, 0.05)
+        interp.Push((uint32)3, 1.2, still, still, QuaxelAngle.TwoPi - 0.05)
+        QuaxelRemotePose left = interp.Evaluate(1.15)
+        QuaxelRemotePose right = interp.Evaluate(1.25)
+        T.IsTrue(Math.Cos(left.YawRadians) > 0.999)
+        T.IsTrue(Math.Cos(right.YawRadians) > 0.999)
+    }
+
     InterpolatesMidpointAndCapsExtrapolation()
     {
         QuaxelRemoteInterpolator interp

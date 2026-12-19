@@ -118,11 +118,16 @@ QuaxelHubServer
     // and QuaxelNetServer share the exact same per-peer EntityNetId).
     uint32 JoinPlayerWithNetId(uint32 clientId, uint64 characterId, uint32 existingNetId, uint64 friendCharId, vec3 spawnPos)
     {
+        return JoinInRealm(clientId, characterId, existingNetId, friendCharId, spawnPos, 0)
+    }
+
+    -uint32 JoinInRealm(uint32 clientId, uint64 characterId, uint32 existingNetId, uint64 friendCharId, vec3 spawnPos, int realm)
+    {
         if clientId == (uint32)0 || characterId == (uint64)0 { return (uint32)0 }
         int existing = FindPlayerByClient(clientId)
         if existing >= 0 { return Players[existing].NetId }
 
-        uint32 layerId = Layers.AssignPlayer(characterId, friendCharId)
+        uint32 layerId = Layers.AssignInRealm(characterId, friendCharId, realm)
         if layerId == (uint32)0 { return (uint32)0 }
 
         int slot = -1
@@ -202,8 +207,23 @@ QuaxelHubServer
         Players[slot].Position = position
         Players[slot].Velocity = velocity
         Players[slot].Yaw = yaw
-        Players[slot].PartyId = Parties.UpdateCircleMembership(Players[slot].CharacterId, Players[slot].NetId, position, ledgerSvc)
+        Players[slot].PartyId = Parties.UpdateCircleInLayer(Players[slot].CharacterId, Players[slot].NetId, position, Players[slot].LayerId, ledgerSvc)
         return true
+    }
+
+    // Walking across a circle boundary changes the roster just like a menu
+    // request. Send the roster to both affected parties, once per transition.
+    UpdateMotionAndNotify(uint32 clientId, vec3 position, vec3 velocity, uint16 yaw, QuaxelLedgerService& ledgerSvc, QuaxelNetServer& server)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot < 0 { return }
+        uint32 previous = Players[slot].PartyId
+        UpdatePlayerMotion(clientId, position, velocity, yaw, ledgerSvc)
+        uint32 current = Players[slot].PartyId
+        if current == previous { return }
+        if previous != (uint32)0 { SendPartyState(previous, server) }
+        if current != (uint32)0 { SendPartyState(current, server) }
+        else { SendEmptyPartyState(clientId, server) }
     }
 
     // Moves a player to their friend's hub layer, emitting despawns to old observers.
@@ -448,40 +468,32 @@ QuaxelHubServer
         }
     }
 
+    // Place a player on a shared level before the next snapshot, even if a
+    // movement command has yet to arrive. Keep their network id and menu party.
+    uint32 ArriveInRealm(uint32 clientId, uint64 characterId, uint32 netId, int realm, vec3 position, QuaxelNetServer& server)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot < 0 { return JoinInRealm(clientId, characterId, netId, (uint64)0, position, realm) }
+        if Players[slot].CharacterId != characterId || Players[slot].NetId != netId { return (uint32)0 }
+        if Layers.RealmOfLayer(Players[slot].LayerId) != realm {
+            ClearInterestAndNotify(slot, QuaxelDespawnReason.LevelTravel, server)
+            Players[slot].LayerId = Layers.AssignInRealm(characterId, (uint64)0, realm)
+        }
+        Players[slot].Position = position
+        Players[slot].Velocity = vec3(0.0, 0.0, 0.0)
+        return netId
+    }
+
     // Removes a player from the hub and notifies every current observer over UDP.
     bool LeavePlayerAndNotify(uint32 clientId, QuaxelNetServer& server)
     {
         int slot = FindPlayerByClient(clientId)
         if slot < 0 { return false }
-        uint32 netId = Players[slot].NetId
         uint64 charId = Players[slot].CharacterId
-        uint8 [256] wire
-        int wireLen = 0
-        QuaxelHubDespawnEvent ds
-        ds.NetId = netId
-        ds.Reason = QuaxelDespawnReason.LoggedOut
-        bool encoded = QuaxelHubCodec.EncodeDespawn(ds, wire, wireLen)
-
-        int count = (int)Players.Len
-        for obs : 0; obs < count; obs++ {
-            if obs == slot || !Players[obs].Active { continue }
-            if Interests[obs].RemoveNetId(netId) {
-                Players[obs].DespawnsReceived++
-                TotalDespawnsEmitted++
-                if encoded { server.SendReliable(Players[obs].ClientId, QuaxelPacketKind.EntityDespawn, wire, wireLen) }
-            }
-        }
-
-        int peerSlot = server.FindPeerSlot(clientId)
-        if peerSlot >= 0 {
-            uint32 [] empty
-            server.SetPeerVisibleNetIds(peerSlot, empty)
-        }
+        ClearInterestAndNotify(slot, QuaxelDespawnReason.LoggedOut, server)
         Parties.LeaveParty(charId)
         Layers.RemovePlayer(charId)
         Players[slot].Active = false
-        Interests[slot].Clear()
-        Snapshots[slot].Reset()
         return true
     }
 
@@ -495,12 +507,22 @@ QuaxelHubServer
         if !Layers.JoinFriendLayer(Players[slot].CharacterId, friendCharId, newLayer) { return false }
         if newLayer == oldLayer { return true }
 
+        ClearInterestAndNotify(slot, QuaxelDespawnReason.LevelTravel, server)
+        Players[slot].LayerId = newLayer
+        return true
+    }
+
+    // A traveller may stay connected after leaving the hub. Despawn the
+    // old neighbours for them as well as removing them from everyone else's view.
+    -ClearInterestAndNotify(int slot, QuaxelDespawnReason reason, QuaxelNetServer& server)
+    {
+        uint32 clientId = Players[slot].ClientId
         uint32 netId = Players[slot].NetId
         uint8 [256] wire
         int wireLen = 0
         QuaxelHubDespawnEvent dsSelf
         dsSelf.NetId = netId
-        dsSelf.Reason = QuaxelDespawnReason.LevelTravel
+        dsSelf.Reason = reason
         bool encodedSelf = QuaxelHubCodec.EncodeDespawn(dsSelf, wire, wireLen)
 
         int count = (int)Players.Len
@@ -523,7 +545,6 @@ QuaxelHubServer
             Players[slot].DespawnsReceived++
             TotalDespawnsEmitted++
         }
-        Players[slot].LayerId = newLayer
         Interests[slot].Clear()
         Snapshots[slot].Reset()
         int peerSlot = server.FindPeerSlot(clientId)
@@ -531,7 +552,6 @@ QuaxelHubServer
             uint32 [] empty
             server.SetPeerVisibleNetIds(peerSlot, empty)
         }
-        return true
     }
 
     // Rate-limits, scopes (Local/Hub/Party), encodes, and delivers a chat message via `server`.
@@ -602,9 +622,34 @@ QuaxelHubServer
         return true
     }
 
-    // Sends current Chalk Yard group-circle occupancy snapshot to all peers in `layerId`
-    // (or all hub layers if `layerId == 0`).
+    // On entry only the new arrival needs a copy.
+    SendCircleStatus(uint32 clientId, QuaxelNetServer& server)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot >= 0 { DeliverCircles(Players[slot].LayerId, clientId, server) }
+    }
+
+    // Combine all changes to a layer into a single occupancy update.
+    int BroadcastChangedCircles(QuaxelNetServer& server)
+    {
+        int changed = (int)Parties.ChangedCircleLayers.Len
+        for id : Parties.ChangedCircleLayers { BroadcastCircleStatus(id, server) }
+        Parties.ChangedCircleLayers.Clear()
+        return changed
+    }
+
     BroadcastCircleStatus(uint32 layerId, QuaxelNetServer& server)
+    {
+        if layerId != (uint32)0 {
+            DeliverCircles(layerId, (uint32)0, server)
+            return
+        }
+        for layer : Layers.Layers {
+            if layer.PlayerCount > 0 { DeliverCircles(layer.LayerId, (uint32)0, server) }
+        }
+    }
+
+    -DeliverCircles(uint32 layerId, uint32 clientId, QuaxelNetServer& server)
     {
         QuaxelCircleStatusPacket pkt
         int n = (int)Parties.Circles.Len
@@ -612,7 +657,7 @@ QuaxelHubServer
         pkt.Count = n
         for i : 0; i < n; i++ {
             QuaxelGroupCircleView v
-            if Parties.GetCircleView(Parties.Circles[i].CircleId, v) {
+            if Parties.GetCircleViewInLayer(Parties.Circles[i].CircleId, layerId, v) {
                 pkt.Circles[i].CircleId = v.CircleId
                 pkt.Circles[i].PartyId = v.PartyId
                 pkt.Circles[i].MemberCount = (uint8)v.MemberCount
@@ -623,11 +668,27 @@ QuaxelHubServer
         uint8 [256] wire
         int wireLen = 0
         if !QuaxelHubCodec.EncodeCircleStatus(pkt, wire, wireLen) { return }
+        if clientId != (uint32)0 {
+            server.SendReliable(clientId, QuaxelPacketKind.Party, wire, wireLen)
+            return
+        }
         int count = (int)Players.Len
         for i : 0; i < count; i++ {
             if !Players[i].Active { continue }
             if layerId != (uint32)0 && Players[i].LayerId != layerId { continue }
             server.SendReliable(Players[i].ClientId, QuaxelPacketKind.Party, wire, wireLen)
+        }
+    }
+
+    SendEmptyPartyState(uint32 clientId, QuaxelNetServer& server)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot >= 0 { Players[slot].PartyId = (uint32)0 }
+        QuaxelPartyStatePacket empty
+        uint8 [256] wire
+        int wireLen = 0
+        if QuaxelHubCodec.EncodePartyState(empty, wire, wireLen) {
+            server.SendReliable(clientId, QuaxelPacketKind.Party, wire, wireLen)
         }
     }
 
@@ -651,6 +712,7 @@ QuaxelHubServer
         for m : 0; m < st.MemberCount; m++ {
             int pSlot = FindPlayerByCharacter(st.Members[m].CharacterId)
             if pSlot >= 0 {
+                Players[pSlot].PartyId = partyId
                 server.SendReliable(Players[pSlot].ClientId, QuaxelPacketKind.Party, wire, wireLen)
             }
         }
