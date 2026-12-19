@@ -278,6 +278,15 @@ QuaxelNetServer
         return true
     }
 
+    // Gameplay can reject part of this tick's press before snapshots go
+    // out. Keep older cues repeating and leave the raw command untouched.
+    FilterActionAt(int slot, uint16 accepted)
+    {
+        if slot < 0 || slot >= (int)Peers.Len || !Peers[slot].Active { return }
+        if Peers[slot].ActionTick != ServerTick { return }
+        Peers[slot].ActionButtons = (uint8)((uint16)Peers[slot].ActionButtons & accepted)
+    }
+
     int SweepTimedOutPeers(double nowSeconds, double timeoutSeconds)
     {
         int dropped = 0
@@ -1394,6 +1403,36 @@ QuaxelNetServer
     }
 }
 T{
+    FilterActionAtOnlyRemovesCurrentRemoteCues()
+    {
+        QuaxelNetServer server
+        QuaxelServerPeer peer
+        peer.Active = true
+        peer.State = QuaxelNetConnectionState.Connected
+        QuaxelPlayerCommand press
+        press.Tick = (uint32)1
+        press.ActionSeq = (uint32)1
+        press.Buttons = (uint16)((uint16)QuaxelCommandButtons.Primary | (uint16)QuaxelCommandButtons.Dash)
+        T.IsTrue(peer.Commands.Push(press))
+        server.Peers += ::peer
+        server.BeginTick()
+        T.AreEqual(server.Peers[0].ActionButtons, (uint8)press.Buttons)
+        server.FilterActionAt(0, (uint16)QuaxelCommandButtons.Primary)
+        server.FilterActionAt(0, press.Buttons)
+        T.AreEqual(server.Peers[0].ActionButtons, (uint8)QuaxelCommandButtons.Primary)
+        T.AreEqual(server.Peers[0].LastTickCommand.Buttons, press.Buttons)
+        server.BeginTick()
+        server.FilterActionAt(0, (uint16)0)
+        T.AreEqual(server.Peers[0].ActionButtons, (uint8)QuaxelCommandButtons.Primary)
+        press.Tick = (uint32)3
+        press.ActionSeq = (uint32)2
+        press.Buttons = (uint16)QuaxelCommandButtons.Dash
+        T.IsTrue(server.Peers[0].Commands.Push(press))
+        server.BeginTick()
+        server.FilterActionAt(0, (uint16)0)
+        T.AreEqual(server.Peers[0].ActionButtons, (uint8)0)
+    }
+
     HandshakeFloodIsRateLimitedAndCappedPerAddress()
     {
         QuaxelNetServer server

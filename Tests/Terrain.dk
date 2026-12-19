@@ -307,6 +307,28 @@ T{
             if terrain.ColumnKind(a, b) == QuaxelTerrainKind.Water { water++ }
         }
         T.IsTrue(water > 20)
+        // A raised deck should have air underneath, then the blue river surface.
+        bool span = false
+        for node : world.NextWith(0, QuaxelComponents.Voxels); node != 0 && !span; node = world.NextWith(node, QuaxelComponents.Voxels) {
+            if world.IsHidden(node) { continue }
+            int volume = world.VolumeOf(node)
+            vec3 at = world.GetPosition(node)
+            int left = terrain.ColumnAt(at.X) - 64
+            int top = terrain.ColumnAt(at.Z) - 64
+            for x : 0; x < 128 && !span; x++ | z : 0; z < 128 && !span; z++ {
+                if terrain.ColumnSurface(left + x, top + z) != QuaxelTerrainSurface.Bridge { continue }
+                int deck = terrain.ColumnHeight(left + x, top + z) - 1
+                if world.GetVoxel(volume, x, deck, z) < 0 || world.GetVoxel(volume, x, deck - 4, z) >= 0 { continue }
+                for y : deck - 5; y >= 0; y-- {
+                    int color = world.GetVoxel(volume, x, y, z)
+                    if color < 0 { continue }
+                    T.IsTrue((color & 255) > ((color >> 16) & 255))
+                    span = true
+                    break
+                }
+            }
+        }
+        T.IsTrue(span)
     }
 
     PlacementsAreRefusedOnReservedPathsAndBlockTheirFootprint()

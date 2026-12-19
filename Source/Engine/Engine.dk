@@ -337,6 +337,9 @@ QuaxelEngine
                 }
             } else if audioOpen { audioOpen = PumpAudio(world, audio) }
 
+            // Project world labels with the very same interpolated camera
+            // that will draw the world, even on a frame without a fixed step.
+            game.RenderAlpha(world, held ? 1.0 | stepper.Alpha())
             QuaxelCpuProfile.Mark(QuaxelCpuProfile.GameHudUpdate)
             game.UpdateUi(ui, world)
             QuaxelCpuProfile.Mark(QuaxelCpuProfile.UiLayout)
@@ -347,7 +350,6 @@ QuaxelEngine
             ui.Layout(width, height, mouseX, mouseY, QuaxelPlatform.IsMouseButtonDown())
 
             // Held, the last step is drawn as it ended, as a replay draws it.
-            game.RenderAlpha(world, held ? 1.0 | stepper.Alpha())
             if RedrawFailed || !Render(world, ui, width, height) {
                 Print("Rendering failed")
                 success = false

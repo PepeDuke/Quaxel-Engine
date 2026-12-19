@@ -316,6 +316,8 @@ QuaxelTerrain
             copy.ShownVolume = -1
             copy.Broken = -1
             copy.Destroyed = false
+            copy.Chipped = false
+            copy.Stamp = -1
             Placements += copy
         }
         FootCells.Clear()

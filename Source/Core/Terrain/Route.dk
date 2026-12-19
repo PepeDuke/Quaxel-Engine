@@ -1,0 +1,87 @@
+QuaxelTerrainModuleRules
+{
+    // A once-only landmark the player should cross on the way to another.
+    int OnWayTo = -1
+}
+
+QuaxelTerrainLayout
+{
+    // Unweighted distances. Omitting a site lets routing test for a true
+    // convergence without mutating the spawn depths used by other modules.
+    int [] DistancesFrom(int from, int omit)
+    {
+        int [] depth
+        for i : 0; i < Sites.Len; i++ { depth += -1 }
+        if from < 0 || from >= Sites.Len || from == omit { return depth }
+        depth[from] = 0
+        int [] pending = {from}
+        for n : 0; n < pending.Len; n++ {
+            int here = pending[n]
+            for edge : Passes {
+                int next = edge.A == here ? edge.B | (edge.B == here ? edge.A | -1)
+                if next < 0 || next == omit || depth[next] >= 0 { continue }
+                depth[next] = depth[here] + 1
+                pending += next
+            }
+        }
+        return depth
+    }
+}
+
+QuaxelTerrain
+{
+    // Reserve the pair together, ahead of ordinary scatter. On a loopy map
+    // prefer a cut vertex. Otherwise keep a junction on a shortest path.
+    // The shuffled order breaks ties deterministically for the same seed.
+    -ReserveRoutes(int []& order, int []& wanted)
+    {
+        for via : 1; via < wanted.Len; via++ {
+            if wanted[via] != 1 { continue }
+            QuaxelTerrainModuleRules stop = ModuleRules(via)
+            int target = stop.OnWayTo
+            if target < 1 || target >= wanted.Len || target == via || wanted[target] != 1 { continue }
+            QuaxelTerrainModuleRules end = ModuleRules(target)
+            int best = -1000000
+            int preferred = -1
+            for choice : order {
+                if choice != SpawnSite && Layout.Sites[choice].Module == 0 && Fits(choice, target, end) {
+                    preferred = choice
+                    break
+                }
+            }
+            int junction = -1
+            int destination = -1
+            for i : order {
+                if i == SpawnSite || Layout.Sites[i].Module != 0 || !Fits(i, via, stop) { continue }
+                int depth = Layout.Sites[i].Depth
+                int ports = Layout.Sites[i].PortCount
+                if ports < 2 { continue }
+                viaDepth : Layout.DistancesFrom(i, -1)
+                without : Layout.DistancesFrom(SpawnSite, i)
+                int beyond = 0
+                for d : without { if d < 0 { beyond++ } }
+                for j : order {
+                    if j == SpawnSite || j == i || Layout.Sites[j].Module != 0 || viaDepth[j] <= 0 { continue }
+                    if depth + viaDepth[j] != Layout.Sites[j].Depth || !Fits(j, target, end) { continue }
+                    float dx = Layout.Sites[i].X - Layout.Sites[j].X
+                    float dz = Layout.Sites[i].Z - Layout.Sites[j].Z
+                    if Math.Hypot(dx, dz) < Math.Max(stop.MinRadius, Layout.Sites[i].Radius) + Math.Max(end.MinRadius, Layout.Sites[j].Radius) { continue }
+                    int score = (without[j] < 0 ? 10000 | 0) + beyond * 8 + (ports >= 3 ? 100 | 0)
+                    if j == preferred { score += 100000 }
+                    score -= (depth - stop.MinDepth) * 30 + Math.Abs(viaDepth[j] - 3) * 6
+                    if score <= best { continue }
+                    best = score
+                    junction = i
+                    destination = j
+                }
+            }
+            if junction < 0 { continue }
+            Layout.Sites[junction].Module = via
+            Layout.Sites[junction].Radius = Math.Max(Layout.Sites[junction].Radius, stop.MinRadius)
+            Layout.Sites[destination].Module = target
+            Layout.Sites[destination].Radius = Math.Max(Layout.Sites[destination].Radius, end.MinRadius)
+            wanted[via]--
+            wanted[target]--
+        }
+    }
+}

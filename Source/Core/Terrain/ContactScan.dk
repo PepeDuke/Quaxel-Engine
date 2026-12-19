@@ -1,0 +1,139 @@
+// A snapshot for several short limb probes in one animation update. Gather
+// visible props once, then walk their actual voxel grids, including damage.
+QuaxelContactVolume
+{
+    int Volume
+    ivec3 Cells
+    mat4 ToLocal
+
+    // Returns a fraction of the segment, or the supplied limit on a miss.
+    float Trace(QuaxelWorld& world, vec3 start, vec3 delta, float limit)
+    {
+        vec3 p = vec3(ToLocal * vec4(start, 1.0))
+        vec3 ray = vec3(ToLocal * vec4(delta, 0.0))
+        float entry = 0.0
+        float exitAt = limit
+        for axis : 0...2 {
+            float count = (float)Cells[axis]
+            p[axis] = (p[axis] + 0.5) * count
+            ray[axis] *= count
+            if Math.Abs(ray[axis]) < 0.000001 {
+                if p[axis] < 0.0 || p[axis] >= count { return limit }
+                continue
+            }
+            float a = -p[axis] / ray[axis]
+            float b = (count - p[axis]) / ray[axis]
+            entry = Math.Max(entry, Math.Min(a, b))
+            exitAt = Math.Min(exitAt, Math.Max(a, b))
+        }
+        // Move just inside each face for the cell lookup. Keep the actual
+        // face intersection for the returned contact.
+        while entry < exitAt {
+            vec3 q = p + ray * Math.Min(entry + 0.00001, (entry + exitAt) * 0.5)
+            ivec3 cell = ivec3((int)Math.Floor(q.X), (int)Math.Floor(q.Y), (int)Math.Floor(q.Z))
+            if cell.X < 0 || cell.Y < 0 || cell.Z < 0 || cell.X >= Cells.X || cell.Y >= Cells.Y || cell.Z >= Cells.Z { break }
+            if world.GetVoxel(Volume, cell.X, cell.Y, cell.Z) >= 0 { return entry }
+            float next = exitAt
+            for axis : 0...2 {
+                if Math.Abs(ray[axis]) < 0.000001 { continue }
+                float face = (float)(ray[axis] > 0.0 ? cell[axis] + 1 | cell[axis])
+                next = Math.Min(next, (face - p[axis]) / ray[axis])
+            }
+            entry = Math.Max(next, entry + 0.00001)
+        }
+        return limit
+    }
+}
+T{
+    ContactTraceFindsFirstOccupiedFaceFromEitherSide()
+    {
+        QuaxelWorld world()
+        QuaxelContactVolume scan
+        scan.Volume = world.CreateVolume(4, 4, 4)
+        scan.Cells = ivec3(4, 4, 4)
+        scan.ToLocal = mat4.Identity()
+        T.IsTrue(world.SetVoxel(scan.Volume, 1, 2, 2, 0x112233))
+        vec3 a = vec3(-1.0, 0.1, 0.1)
+        vec3 b = vec3(1.0, 0.1, 0.1)
+        T.AreEqual(scan.Trace(world, a, b - a, 1.0), 0.375)
+        T.AreEqual(scan.Trace(world, b, a - b, 1.0), 0.5)
+        T.AreEqual(scan.Trace(world, a, b - a, 0.2), 0.2)
+        T.AreEqual(scan.Trace(world, a + vec3(0.0, 0.3, 0.0), b - a, 1.0), 1.0)
+    }
+}
+
+QuaxelContactScan
+{
+    QuaxelContactVolume [] Nearby
+    int X
+    int Z
+    float [19][19] Height
+    bool [19][19] Walkable
+    bool Obstacles
+
+    float HeightAt(vec3 p, bool floorOnly)
+    {
+        int x = (int)Math.Floor(p.X / QuaxelTerrain.Cell) - X
+        int z = (int)Math.Floor(p.Z / QuaxelTerrain.Cell) - Z
+        if x < 0 || z < 0 || x >= 19 || z >= 19 { return -10000.0 }
+        if floorOnly && !Walkable[x][z] { return -10000.0 }
+        return Height[x][z]
+    }
+
+    // Cast against occupied props and the actual tops of terrain columns.
+    // Water, unloaded columns and empty space behind a building are not walls.
+    bool Reach(QuaxelWorld& world, vec3 start, vec3 delta, vec3& contact)
+    {
+        float closest = 1.0
+        for item : Nearby { closest = item.Trace(world, start, delta, closest) }
+        int count = Math.Max(1, (int)Math.Ceil(delta.Length() / (QuaxelTerrain.Cell * 0.25)))
+        for i : 1; i <= count; i++ {
+            float t = (float)i / (float)count
+            if t >= closest { break }
+            vec3 p = start + delta * t
+            if HeightAt(p, false) < p.Y { continue }
+            closest = t
+            break
+        }
+        if closest >= 1.0 { return false }
+        contact = start + delta * closest
+        return true
+    }
+}
+
+
+QuaxelTerrain
+{
+    // One small snapshot shared by both feet and both hands. In open space
+    // skip the placement pass and the outer rows beyond the longest stride.
+    GatherContacts(QuaxelWorld& world, vec3 feet, bool hands, QuaxelContactScan& scan)
+    {
+        scan.Nearby.Clear()
+        scan.X = ColumnAt(feet.X) - 9
+        scan.Z = ColumnAt(feet.Z) - 9
+        scan.Obstacles = hands && CircleBlocked(feet.X, feet.Z, 1.05)
+        int border = scan.Obstacles ? 0 | 2
+        for x : border; x < 19 - border; x++ | z : border; z < 19 - border; z++ {
+            int col = scan.X + x
+            int row = scan.Z + z
+            QuaxelTerrainKind kind = ColumnKind(col, row)
+            int height = DrawnColumnHeight(col, row)
+            scan.Walkable[x][z] = kind == QuaxelTerrainKind.Open
+            scan.Height[x][z] = height < 0 || kind == QuaxelTerrainKind.Water ? -10000.0 | SurfaceY(height)
+        }
+        if !scan.Obstacles { return }
+        int [] placements
+        int [] nodes
+        CollectPlacementsInBox(world, feet + vec3(-1.05, 0.6, -1.05), feet + vec3(1.05, 1.75, 1.05), placements, nodes)
+        for i : 0; i < nodes.Len; i++ {
+            if nodes[i] == 0 { continue }
+            mat4 model = world.VolumeModel(nodes[i])
+            if Math.Abs(model.Determinant()) < 0.0000001 { continue }
+            QuaxelContactVolume item
+            item.Volume = world.VolumeOf(nodes[i])
+            item.Cells = world.VolumeCells(item.Volume)
+            item.ToLocal = model.Inverse()
+            scan.Nearby += item
+        }
+    }
+}

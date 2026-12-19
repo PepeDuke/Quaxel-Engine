@@ -1,0 +1,180 @@
+// The streaming window is disposable. Sparse changes and sleeping debris
+// belong to the run, keyed by layout and world chunk, until a new world.
+QuaxelTerrainPlacement
+{
+    bool Chipped
+}
+
+QuaxelTerrainEdits
+{
+    QuaxelTerrainCarve [] Cuts
+    QuaxelTerrainPlacement [] Props
+}
+
+// A headless terrain owns its broken prop volumes directly. Keep them
+// with their realm journals when the simulation gives up a terrain slot.
+QuaxelTerrainJournal
+{
+    QuaxelTerrainEdits [] Realms
+    QuaxelVoxelVolume [] Breaks
+    int [] FreeBreaks
+
+    // Preserve slot numbers, since dormant realms refer to them by index.
+    MoveTo(QuaxelTerrainJournal& dest)
+    {
+        for i : 0; i < Realms.Len; i++ {
+            realm :: Realms[i]
+            dest.Realms += ::realm
+        }
+        Realms.Clear()
+        for i : 0; i < Breaks.Len; i++ {
+            volume :: Breaks[i]
+            dest.Breaks += ::volume
+        }
+        Breaks.Clear()
+        for hole : FreeBreaks { dest.FreeBreaks += hole }
+        FreeBreaks.Clear()
+    }
+}
+
+QuaxelStoredBody
+{
+    uint64 Scope
+    QuaxelRigidBody Body
+    QuaxelVoxelVolume Voxels
+}
+
+QuaxelWorld
+{
+    // Revive a sparse volume in a pooled slot without retaining its old GPU handle.
+    RestoreVoxelCopy(int dest, QuaxelVoxelVolume& source)
+    {
+        StopSharing(dest)
+        Volumes[dest] = source.Clone()
+        VolumeDirty[dest] = true
+    }
+}
+
+QuaxelTerrain
+{
+    // Zero is the original local world. Party worlds have their own
+    // transient physics and must never import a previous world's delta.
+    uint64 EditScope
+    bool RememberBodies
+    -QuaxelStoredBody [] StoredBodies
+
+    int StoredBodyCount() { return (int)StoredBodies.Len }
+
+    // Only loose debris uses the volume pool. Network gameplay bodies retain
+    // their identity and lifetime under their own authority.
+    -StoreBody(QuaxelWorld& world, int i)
+    {
+        QuaxelStoredBody saved
+        saved.Scope = EditScope
+        saved.Body = PhysicsBodies[i]
+        saved.Voxels = world.CloneVolume(saved.Body.Volume)
+        StoredBodies += ::saved
+        DestroyPhysicsBody(world, i)
+    }
+
+    -StoreChunkBodies(QuaxelWorld& world, int cx, int cz)
+    {
+        if !RememberBodies { return }
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive || PhysicsBodies[i].Gameplay { continue }
+            if PhysicsBodies[i].HomeChunkX == cx && PhysicsBodies[i].HomeChunkZ == cz { StoreBody(world, i) }
+        }
+    }
+
+    -RestoreChunkBodies(QuaxelWorld& world, int cx, int cz)
+    {
+        if !RememberBodies || StoredBodies.Len == 0 { return }
+        for i : (int)StoredBodies.Len - 1; i >= 0; i-- {
+            if StoredBodies[i].Scope != EditScope { continue }
+            if StoredBodies[i].Body.HomeChunkX != cx || StoredBodies[i].Body.HomeChunkZ != cz { continue }
+            if ActiveBodyCount() >= MaxPhysicsBodies { return }
+            int volume = DebrisPool.Acquire(world, StoredBodies[i].Voxels.Cells(0), StoredBodies[i].Voxels.Cells(1), StoredBodies[i].Voxels.Cells(2))
+            if volume < 0 { return }
+            saved :: StoredBodies[i]
+            StoredBodies -= [i]
+            world.RestoreVoxelCopy(volume, saved.Voxels)
+            QuaxelRigidBody body = saved.Body
+            body.Volume = volume
+            body.Node = world.CreateNode()
+            float size = body.VoxelSize
+            QuaxelTransform pose = QuaxelTransform.Make(body.Position, vec3(size, size, size))
+            pose.Rotation = body.Orientation
+            world.AttachTransform(body.Node, pose)
+            world.AttachVoxels(body.Node, volume)
+            int slot = 0
+            while slot < PhysicsBodies.Len && PhysicsBodies[slot].Alive { slot++ }
+            if slot == PhysicsBodies.Len { PhysicsBodies += body }
+            else { PhysicsBodies[slot] = body }
+            RegisterBodyInChunks(slot)
+        }
+    }
+
+    // Keep only deviations from generation. The game supplies a distinct
+    // journal for each realm. Template volume and coordinates identify the
+    // placement even when a quest adds a new prop and shifts its index.
+    EnterEditScope(uint64 scope)
+    {
+        if EditScope == scope { return }
+        for i : (int)StoredBodies.Len - 1; i >= 0; i-- {
+            if StoredBodies[i].Scope != (uint64)0 { StoredBodies -= [i] }
+        }
+        EditScope = scope
+    }
+
+    // Called just before unloading a transient world. Do not retain edited
+    // volume slots or change the journal of the private realm underneath.
+    DiscardTerrainEdits(QuaxelWorld& world)
+    {
+        for i : 0; i < Placements.Len; i++ {
+            if Placements[i].Broken >= 0 || Placements[i].ShownVolume >= 0 {
+                ReleasePlacementEdit(world, i, 0)
+            }
+        }
+    }
+
+    // The destination may already have loaded its first screen from a
+    // pristine template. Bring those columns and collision up to date too.
+    RefreshRestoredEdits(QuaxelWorld& world)
+    {
+        if Carves.Len > 0 {
+            for i : 0; i < Chunks.Len; i++ {
+                if Chunks[i].Valid { ReapplyCarves(world, i) }
+            }
+        }
+        for i : 0; i < Placements.Len; i++ {
+            if Placements[i].Chipped || Placements[i].Destroyed || Placements[i].Broken >= 0 { RefreshPlacementFootprint(world, i) }
+        }
+    }
+
+    KeepTerrainEdits(QuaxelTerrainEdits& edits)
+    {
+        edits.Cuts.Clear()
+        edits.Props.Clear()
+        for cut : Carves { edits.Cuts += cut }
+        for prop : Placements {
+            if prop.Chipped || prop.Destroyed || prop.ShownVolume >= 0 || prop.Broken >= 0 { edits.Props += prop }
+        }
+    }
+
+    RestoreTerrainEdits(QuaxelTerrainEdits& edits)
+    {
+        for cut : edits.Cuts { Carves += cut }
+        for saved : edits.Props {
+            for prop : Placements {
+                if prop.Volume != saved.Volume || prop.Column != saved.Column || prop.Row != saved.Row { continue }
+                prop.Chipped = saved.Chipped
+                prop.Destroyed = saved.Destroyed
+                prop.ShownVolume = saved.ShownVolume
+                prop.Broken = saved.Broken
+                break
+            }
+        }
+        edits.Cuts.Clear()
+        edits.Props.Clear()
+    }
+}

@@ -78,6 +78,9 @@ QuaxelTerrainModuleRules
     float MinRadius
     int MinPorts = 1
     int MaxPorts = 4
+    // A site may host this module only when its primary offer group fits.
+    // The module offers that group first, ahead of optional scenery.
+    int RequiredGroup = -1
     // The clearing must not overlap any other.
     bool Isolated
     // The fraction of clearings wanted, from 0 to 1.

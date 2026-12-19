@@ -1,0 +1,226 @@
+// Immutable art is sampled once per template at the terrain pitch. Original
+// volumes remain authoritative for collision, destruction and network hashes.
+// Each render chunk writes its own intersection, including a neighbour's props.
+QuaxelPropStamp
+{
+    int Volume
+    int Pitch
+    ivec3 Size
+    ivec4 [] Cells
+}
+
+QuaxelTerrainPlacement
+{
+    int Stamp = -1
+}
+
+QuaxelTerrain
+{
+    -int [] StaticTemplates
+    -QuaxelPropStamp [] Stamps
+
+    // Register before Start. Fire, interaction, socket and animation nodes
+    // must keep their own transform. Unregistered art keeps full resolution.
+    RegisterStaticProp(int volume)
+    {
+        if volume < 0 { return }
+        for other : StaticTemplates { if other == volume { return } }
+        StaticTemplates += volume
+    }
+
+    -int StampFor(QuaxelWorld& world, int i)
+    {
+        if !DrawVoxels || StaticTemplates.Len == 0 { return -1 }
+        QuaxelTerrainPlacement p = Placements[i]
+        if !p.Prop || p.Watched || p.Settles || p.LightRadius > 0 || p.VoxelSize <= 0.0 { return -1 }
+        bool registered = false
+        for volume : StaticTemplates { if volume == p.Volume { registered = true } }
+        if !registered { return -1 }
+        for volume : AnimatedVolumes { if volume == p.Volume { return -1 } }
+        if world.VolumeSocketCount(p.Volume) > 0 { return -1 }
+        int pitch = (int)Math.Round(Cell / p.VoxelSize)
+        if pitch < 1 || pitch > 4 || Math.Abs((float)pitch * p.VoxelSize - Cell) > 0.00001 { return -1 }
+        ivec3 dims = world.VolumeCells(p.Volume)
+        if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return -1 }
+        ivec3 size = ivec3((dims.X + pitch - 1) / pitch, (dims.Y + pitch - 1) / pitch, (dims.Z + pitch - 1) / pitch)
+        if p.Base < 0 || p.Base + size.Y > ChunkCells { return -1 }
+        for n : 0; n < Stamps.Len; n++ {
+            if Stamps[n].Volume == p.Volume && Stamps[n].Pitch == pitch { return n }
+        }
+        QuaxelPropStamp stamp
+        stamp.Volume = p.Volume
+        stamp.Pitch = pitch
+        stamp.Size = size
+        for x : 0; x < size.X; x++ | z : 0; z < size.Z; z++ | y : 0; y < size.Y; y++ {
+            int color = StampColor(world, p.Volume, pitch, x, y, z)
+            if color >= 0 { stamp.Cells += ivec4(x, y, z, color) }
+        }
+        Stamps += ::stamp
+        return (int)Stamps.Len - 1
+    }
+
+    // Sample the top-facing voxel first, retaining even a one-voxel rail.
+    -int StampColor(QuaxelWorld& world, int volume, int pitch, int x, int y, int z)
+    {
+        for dy : pitch - 1; dy >= 0; dy-- | dz : pitch - 1; dz >= 0; dz-- | dx : pitch - 1; dx >= 0; dx-- {
+            int rgb = VoxelOf(world, volume, x * pitch + dx, y * pitch + dy, z * pitch + dz)
+            if rgb >= 0 { return rgb }
+        }
+        return -1
+    }
+
+    -PasteChunkProps(QuaxelWorld& world, int slot)
+    {
+        if Stamps.Len == 0 { return }
+        for i : 0; i < Placements.Len; i++ {
+            if Placements[i].Stamp >= 0 && !Placements[i].Destroyed { PasteProp(world, slot, i, false) }
+        }
+    }
+
+    -PasteProp(QuaxelWorld& world, int slot, int i, bool repair)
+    {
+        int s = Placements[i].Stamp
+        ivec3 size = Stamps[s].Size
+        int left = Placements[i].Column - OriginColumn - Chunks[slot].X * ChunkColumns - size.X / 2
+        int top = Placements[i].Row - OriginRow - Chunks[slot].Z * ChunkColumns - size.Z / 2
+        if left >= ChunkColumns || left + size.X <= 0 || top >= ChunkColumns || top + size.Z <= 0 { return }
+        int dest = Chunks[slot].Volume
+        int source = ShownVolumeOf(i)
+        bool edited = source != Stamps[s].Volume
+        for n : 0; n < Stamps[s].Cells.Len; n++ {
+            ivec4 pixel = Stamps[s].Cells[n]
+            int x = left + pixel.X
+            int z = top + pixel.Z
+            if x < 0 || z < 0 || x >= ChunkColumns || z >= ChunkColumns { continue }
+            int y = Placements[i].Base + pixel.Y
+            if y < Chunks[slot].ViewHeights[x * ChunkColumns + z] { continue }
+            int rgb = pixel.W
+            if Placements[i].Destroyed { rgb = -1 }
+            else if edited { rgb = StampColor(world, source, Stamps[s].Pitch, pixel.X, pixel.Y, pixel.Z) }
+            if rgb >= 0 || repair { world.SetVoxel(dest, x, y, z, rgb) }
+        }
+    }
+
+    // Carves and replicated repairs touch the exact original cells, never
+    // resetting the chunk or filling a hole from the pristine template.
+    -RepaintProp(QuaxelWorld& world, int i)
+    {
+        if Placements[i].Stamp < 0 { return }
+        for slot : 0; slot < Chunks.Len; slot++ {
+            if Chunks[slot].Valid && Chunks[slot].Volume >= 0 && IsDrawn(Chunks[slot].State) {
+                PasteProp(world, slot, i, true)
+            }
+        }
+    }
+}
+T{
+    StaticPropCrossesFourChunksAndBreaksWithoutLeavingGhosts()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.PlainsAmplitude = 0
+        T.IsTrue(terrain.Configure(config))
+        int stone = world.CreateVolume(8, 8, 8)
+        for x : 0...7 | y : 0...7 | z : 0...7 { world.SetVoxel(stone, x, y, z, 0x965A37) }
+        terrain.RegisterStaticProp(stone)
+        terrain.RegisterDestructibleVolume(stone, QuaxelDestructibleMaterial.Wood())
+        int p = terrain.PlaceAt(stone, 0.0, 0.0, 2, 4, 0.0625)
+        terrain.Placements[p].Settles = false
+        int watched = terrain.PlaceAt(stone, 2.0, 0.0, 2, 4, 0.0625)
+        terrain.WatchPlacement(watched)
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        T.IsTrue(terrain.Placements[p].Stamp >= 0)
+        T.AreEqual(terrain.PlacementNodeOf(p), 0)
+        T.IsTrue(terrain.PlacementNodeOf(watched) > 0)
+        for dx : 0...1 | dz : 0...1 {
+            vec3 corner = vec3((float)dx * 0.125 - 0.0625, 0.31, (float)dz * 0.125 - 0.0625)
+            T.IsTrue(world.IsSolidAt(corner))
+        }
+        uint8 [] whole
+        T.IsTrue(terrain.ExportChunkDelta(world, 0, 0, whole))
+        QuaxelBreakRequest hit
+        hit.Shape = QuaxelBreakShape.Sphere
+        hit.Origin = vec3(0.0, 0.25, 0.0)
+        hit.Radius = 1.0
+        hit.BreakPower = 99
+        hit.TargetFlags = QuaxelVoxelMaterial.All
+        hit.CarveToDebris = false
+        QuaxelBreakResult result = terrain.ApplyBreak(world, hit)
+        T.IsTrue(result.VoxelsRemoved > 0)
+        T.IsTrue(terrain.Placements[p].Destroyed)
+        for dx : 0...1 | dz : 0...1 {
+            vec3 corner = vec3((float)dx * 0.125 - 0.0625, 0.31, (float)dz * 0.125 - 0.0625)
+            T.IsFalse(world.IsSolidAt(corner))
+            T.IsTrue(terrain.ColumnKind(dx - 1, dz - 1) == QuaxelTerrainKind.Open)
+        }
+        T.IsTrue(terrain.ImportChunkDelta(world, 0, 0, whole))
+        for dx : 0...1 | dz : 0...1 {
+            vec3 corner = vec3((float)dx * 0.125 - 0.0625, 0.31, (float)dz * 0.125 - 0.0625)
+            T.IsTrue(world.IsSolidAt(corner))
+            T.IsTrue(terrain.ColumnKind(dx - 1, dz - 1) == QuaxelTerrainKind.Structure)
+        }
+    }
+
+    DestroyedPropsGiveTheLastEditSlotBackOnBothPeers()
+    {
+        for pass : 0...1 {
+            QuaxelWorld world()
+            QuaxelTerrain terrain()
+            terrain.DrawVoxels = pass == 1
+            terrain.MaxEditedPlacements = 1
+            QuaxelTerrainConfig config
+            config.PlainsAmplitude = 0
+            T.IsTrue(terrain.Configure(config))
+            int wood = world.CreateVolume(4, 4, 4)
+            for x : 0...3 | y : 0...3 | z : 0...3 { world.SetVoxel(wood, x, y, z, 0x965A37) }
+            terrain.RegisterDestructibleVolume(wood, QuaxelDestructibleMaterial.Wood())
+            int p = terrain.PlaceAt(wood, 1.0, 0.0, 2, 4, 0.125)
+            int q = terrain.PlaceAt(wood, 3.0, 0.0, 2, 4, 0.125)
+            T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+            QuaxelBreakRequest hit
+            hit.Shape = QuaxelBreakShape.Sphere
+            hit.Radius = 1.0
+            hit.BreakPower = 99
+            hit.TargetFlags = QuaxelVoxelMaterial.Wood
+            hit.CarveToDebris = false
+            hit.Origin = vec3(1.0, 0.25, 0.0)
+            terrain.ApplyBreak(world, hit)
+            T.IsTrue(terrain.Placements[p].Destroyed && !terrain.Placements[q].Destroyed)
+            hit.Origin = vec3(3.0, 0.25, 0.0)
+            terrain.ApplyBreak(world, hit)
+            T.IsTrue(terrain.Placements[p].Destroyed && terrain.Placements[q].Destroyed)
+            T.AreEqual(world.GetVoxel(wood, 2, 2, 2), 0x965A37)
+        }
+    }
+
+    ABodyChangesChunksThenReturnsWithItsVoxelsAndVelocity()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        terrain.RememberBodies = true
+        QuaxelTerrainConfig config
+        T.IsTrue(terrain.Configure(config))
+        vec3 zero = vec3(0.0, 0.0, 0.0)
+        T.IsTrue(terrain.Start(world, zero))
+        int vol = terrain.AcquireDebrisVolume(world, 2, 2, 2)
+        world.SetVoxel(vol, 1, 1, 1, 0x874325)
+        quat identity
+        int slot = terrain.SpawnDebrisBody(world, vol, vec3(-0.02, 2.0, 0.25), identity, 0.125, 1, vec3(0.125, 0.125, 0.125), QuaxelDestructibleMaterial.Wood(), vec3(3.0, 0.0, 0.0), zero)
+        T.AreEqual(terrain.PhysicsBodies[slot].HomeChunkX, -1)
+        terrain.StepPhysics(world, 0.025)
+        QuaxelRigidBody left = terrain.PhysicsBodies[slot]
+        T.AreEqual(left.HomeChunkX, 0)
+        T.IsTrue(terrain.Reconfigure(world, config, vec3(96.0, 0.0, 0.0)))
+        T.AreEqual(terrain.StoredBodyCount(), 1)
+        T.AreEqual(terrain.ActiveBodyCount(), 0)
+        T.IsTrue(terrain.Reconfigure(world, config, zero))
+        T.AreEqual(terrain.StoredBodyCount(), 0)
+        T.AreEqual(terrain.ActiveBodyCount(), 1)
+        QuaxelRigidBody back = terrain.PhysicsBodies[slot]
+        T.AreEqual(back.Id, left.Id)
+        T.IsTrue(back.Position (0.001)== left.Position)
+        T.IsTrue(back.LinearVelocity (0.001)== left.LinearVelocity)
+        T.AreEqual(world.GetVoxel(back.Volume, 1, 1, 1), 0x874325)
+    }
+}

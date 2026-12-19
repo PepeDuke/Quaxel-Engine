@@ -29,7 +29,7 @@ QuaxelTerrainPlacement
     // The volume shown in its place instead of Volume, as a game shows the
     // stump of a prop that was broken, or -1 for Volume itself.
     int ShownVolume = -1
-    // On undrawn ground, its voxels as broken, kept by the terrain (Breaks),
+    // On undrawn ground, its voxels as broken, kept by the terrain (Journal.Breaks),
     // or -1 when unbroken.
     int Broken = -1
     // True once destruction has removed every voxel of this placement.
@@ -100,6 +100,8 @@ QuaxelTerrainChunk
     int [] Heights
     // The lowest cell of each column's drawn shell in the play view.
     int [] PlayLows
+    // Original water height under the deck, zero elsewhere.
+    uint8 [] BridgeWater
     // Original generated heights before topsoil carving, and whether topsoil was removed.
     int [] OriginalHeights
     bool [] Carved
@@ -298,6 +300,7 @@ QuaxelTerrain
     -int [] CoreHeight
     -QuaxelTerrainKind [] CoreKind
     -int [] CoreSurface
+    -uint8 [] CoreWater
     // Whether water lies at each column of the padded grid, and BridgeRamp more
     // past its high sides, which have no padding. Worked out only where a
     // bridge asks: WetSerial * 2 for dry, one more for wet, and
@@ -409,8 +412,11 @@ QuaxelTerrain
             int share = rules.Share > 0.0 ? Math.Max(1, (int)(rules.Share * (float)sites)) | 0
             wanted += id == 0 ? 0 | Math.Min(share, rules.MaxCount)
         }
+        Placements.Clear()
+        ReserveRoutes(order, wanted)
         for i : 0; i < sites; i++ {
             int index = order[i]
+            if Layout.Sites[index].Module != 0 { continue }
             if index == SpawnSite {
                 int spawnModule = SpawnModule()
                 QuaxelTerrainModuleRules rules = ModuleRules(spawnModule)
@@ -421,7 +427,7 @@ QuaxelTerrain
             for id : 1; id < count; id++ {
                 if wanted[id] <= 0 { continue }
                 QuaxelTerrainModuleRules rules = ModuleRules(id)
-                if !Fits(index, rules) { continue }
+                if !Fits(index, id, rules) { continue }
                 Layout.Sites[index].Module = id
                 Layout.Sites[index].Radius = Math.Max(Layout.Sites[index].Radius, rules.MinRadius)
                 wanted[id]--
@@ -446,22 +452,36 @@ QuaxelTerrain
         return best
     }
 
-    -bool Fits(int index, QuaxelTerrainModuleRules rules)
+    -bool Fits(int index, int id, QuaxelTerrainModuleRules rules)
     {
         int ports = Layout.Sites[index].PortCount
         if ports < rules.MinPorts || ports > rules.MaxPorts { return false }
         int depth = Layout.Sites[index].Depth
         if depth < rules.MinDepth || depth > rules.MaxDepth { return false }
-        if !rules.Isolated { return true }
         float radius = Math.Max(Layout.Sites[index].Radius, rules.MinRadius)
-        for i : 0; i < Layout.Sites.Len; i++ {
+        for i : 0; rules.Isolated && i < Layout.Sites.Len; i++ {
             if i == index { continue }
             float x = Layout.Sites[i].X - Layout.Sites[index].X
             float z = Layout.Sites[i].Z - Layout.Sites[index].Z
             float gap = radius + Layout.Sites[i].Radius
             if x * x + z * z < gap * gap { return false }
         }
-        return true
+        if rules.RequiredGroup < 0 { return true }
+        // Check the actual warped footprint, sight line and reserved roads
+        // before selecting this junction. Do not retain a trial placement.
+        QuaxelTerrainSite site = Layout.Sites[index]
+        site.Module = id
+        site.Radius = radius
+        QuaxelTerrainPlacer placer()
+        ModulePlace(id, site, placer)
+        float previous = Layout.Sites[index].Radius
+        Layout.Sites[index].Radius = site.Radius
+        CollectSite(site)
+        Layout.Sites[index].Radius = previous
+        for offer : placer.Offers {
+            if offer.Group == rules.RequiredGroup && TryPlace(site, offer, false) { return true }
+        }
+        return false
     }
 
     -Allocate()
@@ -491,10 +511,12 @@ QuaxelTerrain
         CoreHeight.Clear()
         CoreKind.Clear()
         CoreSurface.Clear()
+        CoreWater.Clear()
         for i : 0; i < Core * Core; i++ {
             CoreHeight += 0
             CoreKind += QuaxelTerrainKind.Open
             CoreSurface += 0
+            CoreWater += (uint8)0
         }
     }
 
@@ -725,25 +747,12 @@ QuaxelTerrain
     // Runs each module's placement requests through the generator's checks.
     -ResolvePlacements()
     {
-        Placements.Clear()
         FootCells.Clear()
         for i : 0; i < Layout.Sites.Len; i++ {
             QuaxelTerrainSite site = Layout.Sites[i]
             QuaxelTerrainPlacer placer()
             ModulePlace(site.Module, site, placer)
-            if placer.Offers.Len == 0 { continue }
-            float reach = site.Radius + 16.0
-            CollectNear(site.X - reach, site.Z - reach, site.X + reach, site.Z + reach)
-            int [] filled
-            for o : 0; o < placer.Offers.Len; o++ {
-                QuaxelTerrainOffer offer = placer.Offers[o]
-                bool done = false
-                for f : 0; f < filled.Len; f++ {
-                    if filled[f] == offer.Group { done = true }
-                }
-                if done { continue }
-                if TryPlace(site, offer) { filled += offer.Group }
-            }
+            PlaceOffers((int)i, placer)
         }
     }
 
@@ -756,8 +765,7 @@ QuaxelTerrain
     {
         if siteIndex < 0 || siteIndex >= Layout.Sites.Len || placer.Offers.Len == 0 { return 0 }
         QuaxelTerrainSite site = Layout.Sites[siteIndex]
-        float reach = site.Radius + 16.0
-        CollectNear(site.X - reach, site.Z - reach, site.X + reach, site.Z + reach)
+        CollectSite(site)
         int [] filled
         for o : 0; o < placer.Offers.Len; o++ {
             QuaxelTerrainOffer offer = placer.Offers[o]
@@ -766,12 +774,18 @@ QuaxelTerrain
                 if filled[f] == offer.Group { done = true }
             }
             if done { continue }
-            if TryPlace(site, offer) { filled += offer.Group }
+            if TryPlace(site, offer, true) { filled += offer.Group }
         }
         return (int)filled.Len
     }
 
-    -bool TryPlace(QuaxelTerrainSite site, QuaxelTerrainOffer offer)
+    -CollectSite(QuaxelTerrainSite site)
+    {
+        float reach = site.Radius + 16.0
+        CollectNear(site.X - reach, site.Z - reach, site.X + reach, site.Z + reach)
+    }
+
+    -bool TryPlace(QuaxelTerrainSite site, QuaxelTerrainOffer offer, bool commit)
     {
         float x = 0.0
         float z = 0.0
@@ -806,6 +820,7 @@ QuaxelTerrain
                 if d < 0.0 && OnReservedPath(px, pz, body ? 1.0 | 0.0) { return false }
             }
         }
+        if !commit { return true }
         QuaxelTerrainPlacement placement
         placement.Column = column
         placement.Row = row
@@ -850,6 +865,7 @@ QuaxelTerrain
             else if Chunks[i].Render >= 0 { ReleaseRender(world, (int)i) }
         }
         LoadSlot = -1
+        ClearServerViews()
         Expecting = false
         Carves.Clear()
         BuildPhase = 0
@@ -1286,10 +1302,12 @@ QuaxelTerrain
         world.SetHidden(Chunks[slot].Anchor, false)
         Chunks[slot].Showing = true
         Chunks[slot].State = QuaxelTerrainChunkState.Shown
+        RestoreChunkBodies(world, Chunks[slot].X, Chunks[slot].Z)
     }
 
     -HideChunk(QuaxelWorld& world, int slot)
     {
+        StoreChunkBodies(world, Chunks[slot].X, Chunks[slot].Z)
         if Chunks[slot].Render >= 0 { world.SetHidden(Chunks[slot].Node, true) }
         world.SetHidden(Chunks[slot].Anchor, true)
         Chunks[slot].Showing = false
@@ -1354,6 +1372,7 @@ QuaxelTerrain
             ((float)ChunkCells * 0.5 - (float)SpawnLevel) * Cell,
             ((float)Chunks[slot].Z + 0.5) * (float)ChunkColumns * Cell)
         world.SetTransform(Chunks[slot].Node, transform)
+        PasteChunkProps(world, slot)
         world.HoldVolume(Chunks[slot].Volume, false)
         world.PreloadVolume(Chunks[slot].Volume)
         Chunks[slot].State = QuaxelTerrainChunkState.Loaded
@@ -1382,10 +1401,11 @@ QuaxelTerrain
     // only. Its owned nodes stay, hidden under its anchor.
     -ReleaseRender(QuaxelWorld& world, int slot)
     {
+        StoreChunkBodies(world, Chunks[slot].X, Chunks[slot].Z)
         if LoadSlot == slot { LoadSlot = -1 }
         for n : 0; n < Chunks[slot].PlacementNodes.Len; n++ {
             PlacementGone(Chunks[slot].PlacementIndexes[n])
-            world.DestroyNode(Chunks[slot].PlacementNodes[n])
+            if Chunks[slot].PlacementNodes[n] != 0 { world.DestroyNode(Chunks[slot].PlacementNodes[n]) }
         }
         Chunks[slot].PlacementNodes.Clear()
         Chunks[slot].PlacementIndexes.Clear()
@@ -1711,6 +1731,7 @@ QuaxelTerrain
         for j : 0; j < Core; j++ {
             int source = (i + Pad) * Span + j + Pad
             int target = i * Core + j
+            CoreWater[target] = (uint8)0
             int floor = FloorGrid[source]
             if Dist[source] >= 0.0 {
                 float qx = QueryX[source]
@@ -1766,12 +1787,13 @@ QuaxelTerrain
             ApplyPlacements(BuildStartColumn + Pad + i, BuildStartRow + Pad + j, column)
             if column.Kind != QuaxelTerrainKind.Open && OnReservedPath(qx, qz, 0.0) {
                 bool wet = column.Kind == QuaxelTerrainKind.Water
+                if wet { CoreWater[target] = (uint8)Math.Clamp(column.Height, 0, ChunkCells) }
                 column.Height = column.Floor
                 column.Kind = QuaxelTerrainKind.Open
                 if wet { BridgeColumn(BridgeAt(i + Pad, j + Pad), column) }
                 else { column.Surface = QuaxelTerrainSurface.Grass }
             }
-            if column.Surface == QuaxelTerrainSurface.Grass {
+            if column.Surface == QuaxelTerrainSurface.Grass && column.Kind != QuaxelTerrainKind.Structure {
                 DressGround(BuildStartColumn + Pad + i, BuildStartRow + Pad + j, qx, qz, column)
             }
             CoreHeight[target] = column.Height
@@ -1888,6 +1910,11 @@ QuaxelTerrain
                 column.Floor = Placements[i].Base
             }
             if cell == 2 || (cell == 1 && !Placements[i].Prop) {
+                // Level just the solid footprint. Leave open paths between
+                // roots and the water under a reed bed at their natural level.
+                if Placements[i].Prop && column.Kind == QuaxelTerrainKind.Open && Math.Abs(column.Height - Placements[i].Base) <= 3 {
+                    column.Height = Placements[i].Base
+                }
                 column.Kind = QuaxelTerrainKind.Structure
                 return
             }
@@ -1918,6 +1945,7 @@ QuaxelTerrain
     {
         for i : 0; i < Placements.Len; i++ {
             if Placements[i].FootStart >= 0 { continue }
+            Placements[i].Stamp = StampFor(world, i)
             int shape = ShapeOf(world, Placements[i].Volume, Placements[i].VoxelSize)
             bool prop = Placements[i].Prop
             int half = Placements[i].Half
@@ -2075,12 +2103,38 @@ QuaxelTerrain
     -int WindowLow(int center, float forward, int radius) { return center - radius - (forward > 0.1 ? CameraSideChunks | 0) }
     -int WindowHigh(int center, float forward, int radius) { return center + radius + (forward < -0.1 ? CameraSideChunks | 0) }
 
-    -bool InWindow(int x, int z, int radius)
+    // A headless simulation can rotate its stream budget between several
+    // viewers. Keep the shown ground around each one resident while work
+    // proceeds elsewhere, so their placements still take part in collision.
+    -ivec3 [] ServerViews
+
+    ClearServerViews() { ServerViews.Clear() }
+
+    AddServerView(vec3 at)
     {
-        return x >= WindowLow(CenterX, ViewForward.X, radius) && x <= WindowHigh(CenterX, ViewForward.X, radius) && z >= WindowLow(CenterZ, ViewForward.Z, radius) && z <= WindowHigh(CenterZ, ViewForward.Z, radius)
+        if DrawVoxels { return }
+        int x = ChunkOf(at.X)
+        int z = ChunkOf(at.Z)
+        for view : ServerViews {
+            if x == view.X && z == view.Z { return }
+        }
+        ServerViews += ivec3(x, 0, z)
+        // Only the current focus gets the large generation window. Reserve
+        // enough data slots for independent shown areas, even on a dash.
+        int side = 2 * ShowRadius + 1
+        int needed = WindowChunks(GenerateRadius) + (int)ServerViews.Len * side * side
+        while Chunks.Len < needed { Chunks++ }
     }
 
-    // How many chunks a window can hold, whichever way the camera looks.
+    -bool InWindow(int x, int z, int radius)
+    {
+        if x >= WindowLow(CenterX, ViewForward.X, radius) && x <= WindowHigh(CenterX, ViewForward.X, radius) && z >= WindowLow(CenterZ, ViewForward.Z, radius) && z <= WindowHigh(CenterZ, ViewForward.Z, radius) { return true }
+        for view : ServerViews {
+            if Math.Abs(x - view.X) <= ShowRadius && Math.Abs(z - view.Z) <= ShowRadius { return true }
+        }
+        return false
+    }
+
     -int WindowChunks(int radius)
     {
         int side = 2 * radius + 1 + CameraSideChunks
@@ -2149,6 +2203,7 @@ QuaxelTerrain
             Chunks[slot].Walls += 0.0
             Chunks[slot].Glows += 0.0
             Chunks[slot].PlayLows += 0
+            Chunks[slot].BridgeWater += (uint8)0
         }
     }
 
@@ -2193,6 +2248,7 @@ QuaxelTerrain
             }
             if !drawable { continue }
             Chunks[BuildSlot].ViewHeights[target] = CoreHeight[index]
+            Chunks[BuildSlot].BridgeWater[target] = CoreWater[index]
             int height = Math.Min(CoreHeight[index], ChunkCells)
             Chunks[BuildSlot].PlayLows[target] = Math.Max(0, Math.Min(Math.Min(CoreHeight[index + Core], CoreHeight[index + 1]), height - 1))
         }
@@ -2222,6 +2278,13 @@ QuaxelTerrain
             int row = Placements[i].Row - OriginRow
             if QuaxelNoise.FloorDiv(column, ChunkColumns) != BuildChunkX || QuaxelNoise.FloorDiv(row, ChunkColumns) != BuildChunkZ { continue }
             Placements[i].Base = Chunks[slot].Heights[(column - BuildChunkX * ChunkColumns) * ChunkColumns + row - BuildChunkZ * ChunkColumns]
+        }
+        // The placement anchor can be in a different chunk, still outside
+        // the load radius. Apply its collision edits to this piece now.
+        for i : 0; i < Placements.Len; i++ {
+            if Placements[i].Destroyed || Placements[i].Broken >= 0 || Placements[i].ShownVolume >= 0 {
+                UpdateFootCells(world, i, slot)
+            }
         }
     }
 
@@ -2428,6 +2491,7 @@ QuaxelTerrain
         for x : 0; x < ChunkColumns; x++ {
             if !RewriteRow(world, slot, x, play) { return false }
         }
+        PasteChunkProps(world, slot)
         return true
     }
 
@@ -2459,18 +2523,32 @@ QuaxelTerrain
                 cell.Height = height
                 cell.Wall = Chunks[slot].Walls[n]
                 float glow = Chunks[slot].Glows[n]
+                int water = (int)Chunks[slot].BridgeWater[n]
+                if water > 0 { low = Math.Min(low, water - 1) }
                 for y : low; y < height; y++ {
+                    if water > 0 && y >= water && y < height - BridgeThickness { continue }
                     int hash = (worldX + x) * 73856093 ^ y * 19349663 ^ (worldZ + z) * 83492791
                     cell.Hash = (hash ^ (hash >> 13)) & 2147483647
                     cell.Y = y
                     bool exposedFloor = Chunks[slot].Carved[n] && y == height - 1
                     cell.Top = (y == height - 1) && !exposedFloor
-                    int col = exposedFloor ? ExposedSubsoilColor(cell, glow) | Lit(SurfaceColor(cell), glow)
+                    int col = ColumnColor(cell, glow, exposedFloor, water)
                     if !world.SetVoxel(volume, x, y, z, col) { return false }
                 }
             }
         }
         return true
+    }
+
+    // Keep the walkable deck height independent of the river surface below it.
+    -int ColumnColor(QuaxelTerrainCell cell, float glow, bool exposedFloor, int water)
+    {
+        if water > 0 && cell.Y < Math.Min(water, cell.Height - BridgeThickness) {
+            cell.Surface = QuaxelTerrainSurface.Water
+            cell.Height = water
+            cell.Top = cell.Y == water - 1
+        }
+        return exposedFloor ? ExposedSubsoilColor(cell, glow) | Lit(SurfaceColor(cell), glow)
     }
 
     // The drawn height beside a chunk's column, inside it or in the next one.
@@ -2527,11 +2605,10 @@ QuaxelTerrain
             int row = Placements[i].Row - OriginRow
             if QuaxelNoise.FloorDiv(column, ChunkColumns) != Chunks[slot].X { continue }
             if QuaxelNoise.FloorDiv(row, ChunkColumns) != Chunks[slot].Z { continue }
-            if !DrawVoxels {
-                // Undrawn: the record stands for it (PlacementVolumeModel).
+            if !DrawVoxels || Placements[i].Stamp >= 0 {
+                // Pasted or undrawn, the record supplies the collision transform.
                 Chunks[slot].PlacementNodes += 0
                 Chunks[slot].PlacementIndexes += i
-                if Placements[i].ShownVolume >= 0 || Placements[i].Broken >= 0 || Placements[i].Destroyed { RefreshPlacementFootprint(world, i) }
                 continue
             }
             // Under the chunk's anchor: shown with the chunk, gone with it.
@@ -2549,7 +2626,6 @@ QuaxelTerrain
             if !replaced && !Placements[i].Destroyed { Animate(world, node, Placements[i].Volume, Placements[i].Column, Placements[i].Row) }
             Chunks[slot].PlacementNodes += node
             Chunks[slot].PlacementIndexes += i
-            if replaced || Placements[i].Destroyed { RefreshPlacementFootprint(world, i) }
             if Placements[i].Watched {
                 PlacementEventIndexes += i
                 PlacementEventNodes += node
@@ -2921,67 +2997,74 @@ QuaxelTerrain
 
     // Undrawn ground's breaks: each broken placement's voxels as they stand
     // now, kept here rather than as volumes of the world. A volume v <= -2
-    // in the reads below names Breaks[-2 - v]; any other is the world's.
-    -QuaxelVoxelVolume [] Breaks
+    // in the reads below names Journal.Breaks[-2 - v]; any other is the world's.
+    QuaxelTerrainJournal Journal
 
     ivec3 CellsOf(QuaxelWorld& world, int volume)
     {
         if volume > -2 { return world.VolumeCells(volume) }
         int k = -2 - volume
-        return ivec3(Breaks[k].Cells(0), Breaks[k].Cells(1), Breaks[k].Cells(2))
+        return ivec3(Journal.Breaks[k].Cells(0), Journal.Breaks[k].Cells(1), Journal.Breaks[k].Cells(2))
     }
 
     int VoxelOf(QuaxelWorld& world, int volume, int x, int y, int z)
     {
         if volume > -2 { return world.GetVoxel(volume, x, y, z) }
-        return Breaks[-2 - volume].GetVoxel(x, y, z)
+        return Journal.Breaks[-2 - volume].GetVoxel(x, y, z)
     }
 
     bool SetVoxelOf(QuaxelWorld& world, int volume, int x, int y, int z, int rgb)
     {
         if volume > -2 { return world.SetVoxel(volume, x, y, z, rgb) }
-        return Breaks[-2 - volume].SetVoxel(x, y, z, rgb)
+        return Journal.Breaks[-2 - volume].SetVoxel(x, y, z, rgb)
     }
 
     int OccupancyOf(QuaxelWorld& world, int volume, int x, int y, int z, int side)
     {
         if volume > -2 { return world.VolumeBlockOccupancy(volume, x, y, z, side) }
-        return Breaks[-2 - volume].BlockOccupancy(x, y, z, side)
+        return Journal.Breaks[-2 - volume].BlockOccupancy(x, y, z, side)
     }
 
     QuaxelVolumeBounds TightOf(QuaxelWorld& world, int volume)
     {
         if volume > -2 { return world.TightVolumeBounds(volume) }
-        return Breaks[-2 - volume].TightBounds()
+        return Journal.Breaks[-2 - volume].TightBounds()
     }
 
     // Copies a world volume's voxels over another volume, or over a break.
     bool CopyVoxelsOf(QuaxelWorld& world, int source, int dest)
     {
         if dest > -2 { return world.CopyVolumeVoxels(source, dest) }
-        Breaks[-2 - dest] = world.CloneVolume(source)
+        Journal.Breaks[-2 - dest] = world.CloneVolume(source)
         return true
     }
 
-    // Breaks a placement of undrawn ground: from now its voxels are a copy
+    // Journal.Breaks a placement of undrawn ground: from now its voxels are a copy
     // the terrain keeps (Broken). Gives the break's volume, or -1.
     int BreakPlacement(QuaxelWorld& world, int i, int limit)
     {
         if Placements[i].Broken >= 0 { return -2 - Placements[i].Broken }
-        if Breaks.Len >= limit { return -1 }
+        if Journal.FreeBreaks.Len == 0 && Journal.Breaks.Len >= limit { return -1 }
         int source = ShownVolumeOf(i)
         ivec3 dims = world.VolumeCells(source)
         if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return -1 }
         copy : world.CloneVolume(source)
-        Breaks += ::copy
-        Placements[i].Broken = (int)Breaks.Len - 1
+        if Journal.FreeBreaks.Len > 0 {
+            int free = (Journal.FreeBreaks--)
+            Journal.Breaks[free] :: copy
+            Placements[i].Broken = free
+        } else {
+            Journal.Breaks += ::copy
+            Placements[i].Broken = (int)Journal.Breaks.Len - 1
+        }
         return -2 - Placements[i].Broken
     }
 
     // Forgets every break, as the layout's placements go.
     ForgetBreaks()
     {
-        Breaks.Clear()
+        Journal.Breaks.Clear()
+        Journal.FreeBreaks.Clear()
         for i : 0; i < Placements.Len; i++ { Placements[i].Broken = -1 }
     }
 
@@ -3008,7 +3091,7 @@ QuaxelTerrain
         int broken = Placements[i].Broken
         if broken < 0 { return world.VolumeModelAt(PlacementPose(i), ShownVolumeOf(i)) }
         QuaxelTransform pose = PlacementPose(i)
-        return pose.LocalMatrix() * QuaxelMat4.Translation(Breaks[broken].Center) * QuaxelMat4.Scaling(Breaks[broken].Size)
+        return pose.LocalMatrix() * QuaxelMat4.Translation(Journal.Breaks[broken].Center) * QuaxelMat4.Scaling(Journal.Breaks[broken].Size)
     }
 
     // ModelMatrix of placement i: its node's, or with no node its record's.
@@ -3131,7 +3214,9 @@ QuaxelTerrain
         float colMaxX = colMinX + Cell
         float colMinZ = (float)wRow * Cell
         float colMaxZ = colMinZ + Cell
-        float minY = groundY + FlatProp
+        // Edited volumes include replicated damage and undrawn server breaks.
+        bool edited = Placements[placement].ShownVolume >= 0 || Placements[placement].Broken >= 0
+        float minY = groundY + (edited ? 3.0 * Cell | FlatProp)
         float maxY = groundY + maxHeight
         int vx0 = cells.X
         int vx1 = -1
@@ -3185,53 +3270,61 @@ QuaxelTerrain
     RefreshPlacementFootprint(QuaxelWorld& world, int placementIndex)
     {
         if placementIndex < 0 || placementIndex >= Placements.Len { return }
-        int anchorCol = Placements[placementIndex].Column - OriginColumn
-        int anchorRow = Placements[placementIndex].Row - OriginRow
-        int minDx = -Placements[placementIndex].Half
-        int maxDx = Placements[placementIndex].Half - 1
-        int minDz = -Placements[placementIndex].Half
-        int maxDz = Placements[placementIndex].Half - 1
-        if Placements[placementIndex].FootStart >= 0 {
-            minDx = Math.Min(minDx, Placements[placementIndex].FootLeft)
-            maxDx = Math.Max(maxDx, Placements[placementIndex].FootLeft + Placements[placementIndex].FootWide - 1)
-            minDz = Math.Min(minDz, Placements[placementIndex].FootTop)
-            maxDz = Math.Max(maxDz, Placements[placementIndex].FootTop + Placements[placementIndex].FootDeep - 1)
-        }
-        float walkerHeight = 1.85
-        float regionMinX = (float)(anchorCol + minDx) * Cell - Cell
-        float regionMaxX = (float)(anchorCol + maxDx + 1) * Cell + Cell
-        float regionMinZ = (float)(anchorRow + minDz) * Cell - Cell
-        float regionMaxZ = (float)(anchorRow + maxDz + 1) * Cell + Cell
-        int [] nearPlacements
-        int [] nearNodes
-        CollectPlacementsInBox(world, vec3(regionMinX, -1000.0, regionMinZ), vec3(regionMaxX, 1000.0, regionMaxZ), nearPlacements, nearNodes)
+        RepaintProp(world, placementIndex)
+        UpdateFootCells(world, placementIndex, -1)
+    }
 
-        for dx : minDx; dx <= maxDx; dx++ {
-            for dz : minDz; dz <= maxDz; dz++ {
-                int wCol = anchorCol + dx
-                int wRow = anchorRow + dz
-                int cx = QuaxelNoise.FloorDiv(wCol, ChunkColumns)
-                int cz = QuaxelNoise.FloorDiv(wRow, ChunkColumns)
-                int slot = FindChunk(cx, cz)
-                if slot < 0 { continue }
-                int lx = wCol - cx * ChunkColumns
-                int lz = wRow - cz * ChunkColumns
-                int cellIdx = lx * ChunkColumns + lz
-                if ShapeKind(slot, cellIdx) != QuaxelTerrainKind.Structure { continue }
-                float groundY = SurfaceY(Chunks[slot].Heights[cellIdx])
-                bool stillBlocked = false
-                for k : 0; k < nearNodes.Len && !stillBlocked; k++ {
-                    if PlacementColumnSolidForWalker(world, nearPlacements[k], nearNodes[k], wCol, wRow, groundY, walkerHeight) {
-                        stillBlocked = true
-                    }
-                }
-                if !stillBlocked {
-                    OwnShape(slot)
-                    FootRevision++
-                    Chunks[slot].Kinds[cellIdx] = QuaxelTerrainKind.Open
-                    Chunks[slot].ChangeRevision++
+    // Use the immutable footprint and surviving voxels, independent of which
+    // chunks have visible nodes. Authoritative deltas can restore solids too.
+    -UpdateFootCells(QuaxelWorld& world, int i, int only)
+    {
+        if Placements[i].FootStart < 0 { return }
+        int ax = Placements[i].Column - OriginColumn
+        int az = Placements[i].Row - OriginRow
+        int x0 = ax + Placements[i].FootLeft
+        int z0 = az + Placements[i].FootTop
+        int x1 = x0 + Placements[i].FootWide
+        int z1 = z0 + Placements[i].FootDeep
+        if only >= 0 {
+            int left = Chunks[only].X * ChunkColumns
+            int top = Chunks[only].Z * ChunkColumns
+            x0 = Math.Max(x0, left)
+            z0 = Math.Max(z0, top)
+            x1 = Math.Min(x1, left + ChunkColumns)
+            z1 = Math.Min(z1, top + ChunkColumns)
+        }
+        if x1 <= x0 || z1 <= z0 { return }
+        int [] overlaps
+        for j : 0; j < Placements.Len; j++ {
+            if Placements[j].Destroyed || Placements[j].FootStart < 0 { continue }
+            int left = Placements[j].Column - OriginColumn + Placements[j].FootLeft
+            int top = Placements[j].Row - OriginRow + Placements[j].FootTop
+            if left >= x1 || top >= z1 { continue }
+            if left + Placements[j].FootWide <= x0 || top + Placements[j].FootDeep <= z0 { continue }
+            overlaps += j
+        }
+        for x : x0; x < x1; x++ | z : z0; z < z1; z++ {
+            if FootCellAt(i, x - ax, z - az) == 0 { continue }
+            int slot = only
+            if slot < 0 { slot = FindChunk(QuaxelNoise.FloorDiv(x, ChunkColumns), QuaxelNoise.FloorDiv(z, ChunkColumns)) }
+            if slot < 0 { continue }
+            int idx = (x - Chunks[slot].X * ChunkColumns) * ChunkColumns + z - Chunks[slot].Z * ChunkColumns
+            QuaxelTerrainKind was = ShapeKind(slot, idx)
+            if was != QuaxelTerrainKind.Structure && was != QuaxelTerrainKind.Open { continue }
+            QuaxelTerrainKind now = QuaxelTerrainKind.Open
+            for j : overlaps {
+                if FootCellAt(j, x + OriginColumn - Placements[j].Column, z + OriginRow - Placements[j].Row) == 0 { continue }
+                bool edited = Placements[j].ShownVolume >= 0 || Placements[j].Broken >= 0
+                if !edited || PlacementColumnSolidForWalker(world, j, 0, x, z, SurfaceY(Chunks[slot].Heights[idx]), 1.85) {
+                    now = QuaxelTerrainKind.Structure
+                    break
                 }
             }
+            if now == was { continue }
+            OwnShape(slot)
+            FootRevision++
+            Chunks[slot].Kinds[idx] = now
+            Chunks[slot].ChangeRevision++
         }
     }
 
@@ -3366,14 +3459,16 @@ QuaxelTerrain
         cell.Row = worldRow
         cell.Height = h
         cell.Wall = Chunks[slot].Walls[idx]
+        int water = (int)Chunks[slot].BridgeWater[idx]
         for y : wantLow; y < h; y++ {
+            if water > 0 && y >= water && y < h - BridgeThickness { continue }
             bool exposedFloor = carved && y == h - 1
             if !exposedFloor && world.GetVoxel(vol, lx, y, lz) >= 0 { continue }
             int hash = worldCol * 73856093 ^ y * 19349663 ^ worldRow * 83492791
             cell.Hash = (hash ^ (hash >> 13)) & 2147483647
             cell.Y = y
             cell.Top = (y == h - 1) && !exposedFloor
-            int color = exposedFloor ? ExposedSubsoilColor(cell, glow) | Lit(SurfaceColor(cell), glow)
+            int color = ColumnColor(cell, glow, exposedFloor, water)
             world.SetVoxel(vol, lx, y, lz, color)
         }
         Chunks[slot].PlayLows[idx] = Math.Min(curLow, wantLow)
@@ -3543,7 +3638,11 @@ QuaxelTerrain
         uint8 [] raw
         raw += (uint8)0x51
         raw += (uint8)0x43
-        raw += (uint8)0x01
+        raw += EditScope == (uint64)0 ? (uint8)1 | (uint8)2
+        if EditScope != (uint64)0 {
+            AppendDeltaU32(raw, (uint32)EditScope)
+            AppendDeltaU32(raw, (uint32)(EditScope >> (uint64)32))
+        }
         AppendDeltaU32(raw, (uint32)cx)
         AppendDeltaU32(raw, (uint32)cz)
 
@@ -3614,7 +3713,13 @@ QuaxelTerrain
         uint32 rcx = (uint32)0
         uint32 rcz = (uint32)0
         if !ReadDeltaU8(raw, cursor, m0) || !ReadDeltaU8(raw, cursor, m1) || !ReadDeltaU8(raw, cursor, ver) { return false }
-        if m0 != (uint8)0x51 || m1 != (uint8)0x43 || ver != (uint8)0x01 { return false }
+        if m0 != (uint8)0x51 || m1 != (uint8)0x43 { return false }
+        if EditScope != (uint64)0 {
+            uint32 low = (uint32)0
+            uint32 high = (uint32)0
+            if ver != (uint8)2 || !ReadDeltaU32(raw, cursor, low) || !ReadDeltaU32(raw, cursor, high) { return false }
+            if low != (uint32)EditScope || high != (uint32)(EditScope >> (uint64)32) { return false }
+        } else if ver != (uint8)1 { return false }
         if !ReadDeltaU32(raw, cursor, rcx) || !ReadDeltaU32(raw, cursor, rcz) { return false }
         if (int)rcx != cx || (int)rcz != cz { return false }
 
@@ -3696,17 +3801,13 @@ QuaxelTerrain
             }
 
             if state == (uint8)0 {
+                if !Placements[pIdx].Destroyed && Placements[pIdx].ShownVolume < 0 && Placements[pIdx].Broken < 0 { continue }
                 Placements[pIdx].Destroyed = false
-                if Placements[pIdx].ShownVolume >= 0 {
-                    ReplacePlacement(world, pIdx, Placements[pIdx].Volume)
-                    Placements[pIdx].ShownVolume = -1
-                }
-                Placements[pIdx].Broken = -1
-                if pNode > 0 { world.SetHidden(pNode, false) }
+                ReleasePlacementEdit(world, pIdx, pNode)
                 RefreshPlacementFootprint(world, pIdx)
             } else if state == (uint8)1 {
                 Placements[pIdx].Destroyed = true
-                if pNode > 0 { world.SetHidden(pNode, true) }
+                ReleasePlacementEdit(world, pIdx, pNode)
                 RefreshPlacementFootprint(world, pIdx)
             } else if state == (uint8)2 {
                 uint16 dx = (uint16)0
@@ -3763,6 +3864,7 @@ QuaxelTerrain
     // the nearest bank. The ramp must stay within Pad.
     #int BridgeRamp = 16
     #int BridgePeak = 5
+    #int BridgeThickness = 4
     #int WetSpan = 225
     // Writing a column's voxels costs about this many field columns of budget.
     #int VoxelColumnCost = 3

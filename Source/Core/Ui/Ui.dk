@@ -85,6 +85,8 @@ QuaxelUi
 
     OverlayText(int x, int y, string text, uint color) { Overlay.Text(x, y, text, color) }
 
+    OverlayCompactText(int x, int y, string text, uint color) { Overlay.CompactText(x, y, text, color) }
+
     OverlaySprite(int x, int y, int atlasX, int atlasY, int width, int height)
     {
         Overlay.Sprite(x, y, atlasX, atlasY, width, height, AtlasWidth)

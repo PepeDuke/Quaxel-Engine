@@ -1,0 +1,135 @@
+// The three points and the bend direction are in a common space. Rotations
+// are deltas from the authored pose, not absolute bone orientations.
+QuaxelTwoBone
+{
+    vec3 Joint
+    vec3 End
+    quat UpperTurn
+    quat LowerTurn
+
+    // Shortest rotation between two directions, including a half turn.
+    -quat Turn(vec3 a, vec3 b)
+    {
+        vec3 axis = a.Cross(b)
+        float along = a.Dot(b)
+        if axis.Length() > 0.000001 {
+            return quat.FromAxisAngle(axis, Math.Atan2(axis.Length(), along))
+        }
+        if along >= 0.0 { return quat.Identity() }
+        vec3 fallback = Math.Abs(a.X) < Math.Abs(a.Y) ? vec3(1.0, 0.0, 0.0) | vec3(0.0, 1.0, 0.0)
+        return quat.FromAxisAngle(a.Cross(fallback), QuaxelAngle.Pi)
+    }
+
+    bool Solve(vec3 root, vec3 middle, vec3 tip, vec3 target, vec3 bend)
+    {
+        return SolveLimited(root, middle, tip, target, bend, 0.0, QuaxelAngle.Pi)
+    }
+
+    // Flexion is the angle between successive links, in radians. A straight
+    // limb is zero. Limit the target distance before computing the joint so
+    // a close target cannot fold the elbow through the upper arm.
+    bool SolveLimited(vec3 root, vec3 middle, vec3 tip, vec3 target, vec3 bend, float minFlex, float maxFlex)
+    {
+        Joint = middle
+        End = tip
+        UpperTurn = quat.Identity()
+        LowerTurn = quat.Identity()
+        float upper = (middle - root).Length()
+        float lower = (tip - middle).Length()
+        vec3 reach = target - root
+        if upper < 0.0001 || lower < 0.0001 || reach.Length() < 0.0001 { return false }
+        // Intersect the two spheres about root and target. Clamp at both
+        // ends of the reachable interval to avoid stretching either link.
+        float low = Math.Clamp(minFlex, 0.0, QuaxelAngle.Pi)
+        float high = Math.Clamp(maxFlex, low, QuaxelAngle.Pi)
+        float squared = upper * upper + lower * lower
+        float twice = 2.0 * upper * lower
+        float nearest = Math.Sqrt(Math.Max(0.0, squared + twice * Math.Cos(high)))
+        float furthest = Math.Sqrt(Math.Max(0.0, squared + twice * Math.Cos(low)))
+        float distance = Math.Max(0.00001, Math.Clamp(reach.Length(), nearest, furthest))
+        vec3 axis = Math.Normalize(reach)
+        vec3 pole = bend - axis * bend.Dot(axis)
+        if pole.Length() < 0.0001 {
+            vec3 alternate = Math.Abs(axis.X) < 0.8 ? vec3(1.0, 0.0, 0.0) | vec3(0.0, 0.0, 1.0)
+            pole = alternate - axis * alternate.Dot(axis)
+        }
+        float along = (upper * upper - lower * lower + distance * distance) / (2.0 * distance)
+        float across = Math.Sqrt(Math.Max(0.0, upper * upper - along * along))
+        Joint = root + axis * along + Math.Normalize(pole) * across
+        End = root + axis * distance
+        UpperTurn = Turn(middle - root, Joint - root)
+        LowerTurn = Turn(tip - middle, End - Joint)
+        return true
+    }
+}
+T{
+    TwoBoneLimitsFlexionAtBothStops()
+    {
+        QuaxelTwoBone ik
+        vec3 zero = vec3(0.0, 0.0, 0.0)
+        vec3 down = vec3(0.0, -1.0, 0.0)
+        vec3 pole = vec3(0.0, 0.0, 1.0)
+        for i : 0...1 {
+            float distance = i == 0 ? 0.04 | 5.0
+            T.IsTrue(ik.SolveLimited(zero, down, down * 2.0, down * distance, pole, 0.15, 2.4))
+            float cosine = ik.Joint.Dot(ik.End - ik.Joint)
+            T.IsTrue(Math.Abs(cosine - Math.Cos(i == 0 ? 2.4 | 0.15)) < 0.0001)
+            T.IsTrue(ik.Joint.Z > 0.0)
+        }
+    }
+
+    TwoBonePreservesBothLengthsAndFollowsThePole()
+    {
+        QuaxelTwoBone ik
+        vec3 root = vec3(0.0, 0.0, 0.0)
+        vec3 mid = vec3(0.0, -2.0, 0.0)
+        vec3 tip = vec3(0.0, -3.0, 0.0)
+        vec3 goal = vec3(1.0, -1.0, 0.0)
+        T.IsTrue(ik.Solve(root, mid, tip, goal, vec3(0.0, 0.0, 1.0)))
+        T.IsTrue(ik.Joint.Z > 0.0)
+        T.IsTrue((ik.End - goal).Length() < 0.0001)
+        T.IsTrue((ik.UpperTurn.Rotate(mid) - ik.Joint).Length() < 0.0001)
+        T.IsTrue((ik.Joint + ik.LowerTurn.Rotate(tip - mid) - goal).Length() < 0.0001)
+        T.IsTrue(ik.Solve(root, mid, tip, mid * -5.0, mid))
+        T.IsTrue(Math.Abs(ik.End.Y - 3.0) < 0.0001)
+        T.IsTrue((ik.UpperTurn.Rotate(mid) - ik.Joint).Length() < 0.0001)
+        T.IsTrue(ik.Solve(root, mid, tip, mid * 0.01, mid))
+        T.IsTrue(Math.Abs(ik.End.Length() - 1.0) < 0.0001)
+        T.IsFalse(ik.Solve(root, mid, tip, root, mid))
+        T.IsTrue((ik.End - tip).Length() < 0.0001)
+    }
+}
+
+// Damped spring with a bounded response to impulses. Omega is radians per
+// second. Substep long frames, dropping time lost during pauses or loads.
+QuaxelPoseSpring
+{
+    float Value
+    float Velocity
+
+    float Step(float target, float omega, float damping, float limit, float delta)
+    {
+        float remaining = Math.Min(0.1, delta)
+        while remaining > 0.0 {
+            float dt = Math.Min(remaining, 1.0 / 120.0)
+            remaining -= dt
+            Velocity += ((target - Value) * omega * omega - 2.0 * damping * omega * Velocity) * dt
+            Value += Velocity * dt
+            if Math.Abs(Value) > limit {
+                Value = Math.Clamp(Value, -limit, limit)
+                Velocity = 0.0
+            }
+        }
+        return Value
+    }
+}
+T{
+    PoseSpringLimitsHitchesAndReturnsToRest()
+    {
+        QuaxelPoseSpring spring
+        spring.Velocity = 100.0
+        T.IsTrue(Math.Abs(spring.Step(0.0, 20.0, 0.5, 0.2, 1.0)) <= 0.2)
+        for i : 0...119 { spring.Step(0.0, 20.0, 0.5, 0.2, 1.0 / 60.0) }
+        T.IsTrue(Math.Abs(spring.Value) < 0.0001)
+    }
+}

@@ -511,6 +511,7 @@ QuaxelTerrain
             if PhysicsBodies[i].Alive { DestroyPhysicsBody(world, (int)i) }
         }
         PhysicsBodies.Clear()
+        StoredBodies.Clear()
         PhysicsBuckets.Clear()
     }
 
@@ -527,7 +528,7 @@ QuaxelTerrain
         int [] evictedX
         int [] evictedZ
         DrainEvictedChunks(evictedX, evictedZ)
-        if evictedX.Len > 0 {
+        if !RememberBodies && evictedX.Len > 0 {
             for i : 0; i < PhysicsBodies.Len; i++ {
                 if !PhysicsBodies[i].Alive || PhysicsBodies[i].Gameplay { continue }
                 bool gone = false
@@ -545,6 +546,12 @@ QuaxelTerrain
         bool anyAwake = false
         for i : 0; i < PhysicsBodies.Len; i++ {
             if !PhysicsBodies[i].Alive { continue }
+            // Integration may have carried the body over an already-hidden
+            // border. Freeze it before applying gravity to absent ground.
+            if RememberBodies && !PhysicsBodies[i].Gameplay && ChunkState(PhysicsBodies[i].HomeChunkX, PhysicsBodies[i].HomeChunkZ) != QuaxelTerrainChunkState.Shown {
+                StoreBody(world, i)
+                continue
+            }
             if PhysicsBodies[i].Sleeping {
                 if !PhysicsBodies[i].Gameplay && !IsChunkResident(PhysicsBodies[i].HomeChunkX, PhysicsBodies[i].HomeChunkZ) {
                     DestroyPhysicsBody(world, (int)i)
