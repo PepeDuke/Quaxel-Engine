@@ -1,0 +1,225 @@
+// The outer rings of a high camera view are render-only. Each proxy is
+// one volume for the entire chunk, including scenery. The normal terrain
+// retains all authority over walking, cuts, streaming and net hashes.
+QuaxelTerrainLod
+{
+    int X
+    int Z
+    int Pitch
+    int Layout
+    int Node
+    int Volume
+    bool Visible
+}
+
+QuaxelTerrain
+{
+    -QuaxelTerrainLod [] Distant
+    -int OldForce
+    -int OldShow
+    -int OldLoad
+    -int OldGenerate
+    bool HighView
+
+    // A module opting in supplies its ordinary ground function at sparse
+    // sample points beyond residency. A loaded column always wins.
+    DistantColumn(float x, float z, QuaxelTerrainColumn& column) {}
+
+    SetHighView(QuaxelWorld& world, bool enabled)
+    {
+        if enabled == HighView || !DrawVoxels { return }
+        HighView = enabled
+        if enabled {
+            OldForce = ForceRadius
+            OldShow = ShowRadius
+            OldLoad = LoadRadius
+            OldGenerate = GenerateRadius
+            ForceRadius = 0
+            ShowRadius = Math.Min(1, ShowRadius)
+            LoadRadius = Math.Min(2, LoadRadius)
+            GenerateRadius = Math.Min(2, GenerateRadius)
+        } else {
+            ForceRadius = OldForce
+            ShowRadius = OldShow
+            LoadRadius = OldLoad
+            GenerateRadius = OldGenerate
+            for tile : Distant {
+                if tile.Visible { world.SetHidden(tile.Node, true) }
+                tile.Visible = false
+            }
+        }
+    }
+
+    int ChunkDetail(int x, int z)
+    {
+        if ChunkState(x, z) == QuaxelTerrainChunkState.Shown { return 1 }
+        for tile : Distant {
+            if tile.Visible && tile.X == x && tile.Z == z { return tile.Pitch }
+        }
+        return 0
+    }
+
+    -int DetailAt(int x, int z, int centerX, int centerZ)
+    {
+        int distance = Math.Max(Math.Abs(x - centerX), Math.Abs(z - centerZ))
+        if distance > 3 || ChunkState(x, z) == QuaxelTerrainChunkState.Shown { return 0 }
+        return distance <= 2 ? 4 | 8
+    }
+
+    // Recycle a slot at its own pitch. Updating the whole ring once when
+    // crossing a boundary avoids any gaps during high-speed traversal.
+    bool DrawDistant(QuaxelWorld& world, vec3 focus)
+    {
+        if !HighView || !DrawVoxels { return true }
+        int cx = ChunkOf(focus.X)
+        int cz = ChunkOf(focus.Z)
+        for tile : Distant {
+            if !tile.Visible { continue }
+            if tile.Layout == LayoutVersion && DetailAt(tile.X, tile.Z, cx, cz) == tile.Pitch { continue }
+            world.SetHidden(tile.Node, true)
+            tile.Visible = false
+        }
+        for x : cx - 3; x <= cx + 3; x++ | z : cz - 3; z <= cz + 3; z++ {
+            int pitch = DetailAt(x, z, cx, cz)
+            if pitch == 0 { continue }
+            int slot = -1
+            bool drawn = false
+            for i : 0; i < Distant.Len; i++ {
+                if Distant[i].Pitch != pitch { continue }
+                if !Distant[i].Visible { slot = i }
+                else if Distant[i].X == x && Distant[i].Z == z {
+                    drawn = true
+                    break
+                }
+            }
+            if drawn { continue }
+            int width = ChunkColumns / pitch
+            if slot < 0 {
+                QuaxelTerrainLod tile
+                tile.Pitch = pitch
+                tile.Volume = world.CreateVolume(width, ChunkCells / pitch, width)
+                if tile.Volume < 0 { return false }
+                tile.Node = world.CreateNode()
+                if !world.AttachVoxels(tile.Node, tile.Volume) { return false }
+                world.SetCover(tile.Node, QuaxelCover.Window)
+                world.SetHidden(tile.Node, true)
+                float cell = Cell * (float)pitch
+                world.AttachTransform(tile.Node, QuaxelTransform.Make(vec3(0.0, 0.0, 0.0), vec3(cell, cell, cell)))
+                slot = (int)(Distant += tile)
+            }
+            if !DrawLodVolume(world, Distant[slot].Volume, x, z, pitch) { return false }
+            QuaxelTransform tr = world.GetTransform(Distant[slot].Node)
+            tr.Position = vec3(((float)x + 0.5) * (float)ChunkColumns * Cell,
+                0.0, ((float)z + 0.5) * (float)ChunkColumns * Cell)
+            world.SetTransform(Distant[slot].Node, tr)
+            Distant[slot].X = x
+            Distant[slot].Z = z
+            Distant[slot].Layout = LayoutVersion
+            Distant[slot].Visible = true
+            world.SetHidden(Distant[slot].Node, false)
+        }
+        return true
+    }
+
+    -bool DrawLodVolume(QuaxelWorld& world, int volume, int cx, int cz, int pitch)
+    {
+        if !world.ResetVolume(volume) { return false }
+        int width = ChunkColumns / pitch
+        int slot = FindChunk(cx, cz)
+        int startX = cx * ChunkColumns
+        int startZ = cz * ChunkColumns
+        for x : 0; x < width; x++ | z : 0; z < width; z++ {
+            int u = x * pitch + pitch / 2
+            int v = z * pitch + pitch / 2
+            int col = startX + u
+            int row = startZ + v
+            QuaxelTerrainColumn sample
+            sample.Floor = SpawnLevel
+            sample.Height = SpawnLevel
+            if slot >= 0 && Chunks[slot].Valid {
+                int n = u * ChunkColumns + v
+                sample.Height = Chunks[slot].Heights[n]
+                sample.Surface = ShapeSurface(slot, n)
+            } else {
+                DistantColumn(((float)col + 0.5) * Cell, ((float)row + 0.5) * Cell, sample)
+            }
+            QuaxelTerrainCell cell
+            cell.Column = col
+            cell.Row = row
+            cell.Height = sample.Height
+            cell.Y = sample.Height - 1
+            cell.Surface = sample.Surface
+            cell.Top = true
+            int hash = col * 73856093 ^ cell.Y * 19349663 ^ row * 83492791
+            cell.Hash = (hash ^ (hash >> 13)) & 2147483647
+            int color = ColumnColor(cell, 0.0, false, 0)
+            int top = (int)Math.Round((float)(cell.Height - SpawnLevel) / (float)pitch)
+            int base = (ChunkCells / pitch) / 2
+            for y : Math.Max(0, base + top - 3); y < Math.Min(ChunkCells / pitch, base + top); y++ {
+                if !world.SetVoxel(volume, x, y, z, color) { return false }
+            }
+        }
+        // Paste one reduced copy of each prop in the chunk that owns its
+        // anchor. Hidden, destroyed and animated objects need no draw call.
+        for i : 0; i < Placements.Len; i++ {
+            p : Placements[i]
+            if p.Destroyed || p.VoxelSize <= 0.0 || p.Height < pitch { continue }
+            int u = p.Column - OriginColumn - startX
+            int v = p.Row - OriginRow - startZ
+            if u < 0 || v < 0 || u >= ChunkColumns || v >= ChunkColumns { continue }
+            int src = ShownVolumeOf(i)
+            if src < 0 { continue }
+            int scale = Math.Max(1, (int)Math.Round((float)pitch * Cell / p.VoxelSize))
+            ivec3 d = world.VolumeCells(src)
+            ivec3 size = ivec3((d.X + scale - 1) / scale, (d.Y + scale - 1) / scale, (d.Z + scale - 1) / scale)
+            int s = BuildPropStamp(world, src, scale, size)
+            int bottom = (ChunkCells / pitch) / 2 + (int)Math.Round((float)(p.Base - SpawnLevel) / (float)pitch)
+            int left = Math.Clamp(u / pitch - size.X / 2, 0, Math.Max(0, width - size.X))
+            int back = Math.Clamp(v / pitch - size.Z / 2, 0, Math.Max(0, width - size.Z))
+            for n : 0; n < Stamps[s].Cells.Len; n++ {
+                pixel : Stamps[s].Cells[n]
+                int y = bottom + pixel.Y
+                if y < 0 || y >= ChunkCells / pitch || pixel.X + left >= width || pixel.Z + back >= width { continue }
+                if !world.SetVoxel(volume, left + pixel.X, y, back + pixel.Z, pixel.W) { return false }
+            }
+        }
+        return true
+    }
+}
+T{
+    DistantChunksChangePitchAndReturnToTheGroundView()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.PlainsAmplitude = 0
+        T.IsTrue(terrain.Configure(config))
+        vec3 focus = vec3(3.0, 0.0, 3.0)
+        terrain.SetHighView(world, true)
+        T.IsTrue(terrain.Start(world, focus))
+        uint64 before = terrain.HashChunk(world, 0, 0)
+        T.IsTrue(terrain.DrawDistant(world, focus))
+        T.AreEqual(terrain.ChunkDetail(0, 0), 1)
+        T.AreEqual(terrain.ChunkDetail(-2, 0), 4)
+        T.AreEqual(terrain.ChunkDetail(-3, 0), 8)
+        T.AreEqual(terrain.ChunkDetail(-4, 0), 0)
+        T.AreEqual(before, terrain.HashChunk(world, 0, 0))
+        int slots = (int)terrain.Distant.Len
+        T.IsTrue(terrain.DrawDistant(world, focus))
+        T.AreEqual((int)terrain.Distant.Len, slots)
+        focus.X -= 16.0
+        T.IsTrue(terrain.Stream(world, focus, 1000000))
+        T.IsTrue(terrain.DrawDistant(world, focus))
+        T.AreEqual(terrain.ChunkDetail(-3, 0), 4)
+        T.AreEqual(terrain.ChunkDetail(-4, 0), 8)
+        terrain.SetHighView(world, false)
+        T.AreEqual(terrain.ChunkDetail(-4, 0), 0)
+        T.AreEqual(terrain.ForceRadius, 1)
+        T.AreEqual(terrain.ShowRadius, 2)
+        T.AreEqual(terrain.LoadRadius, 3)
+        T.AreEqual(terrain.GenerateRadius, 4)
+        terrain.DrawVoxels = false
+        terrain.SetHighView(world, true)
+        T.IsFalse(terrain.HighView)
+    }
+}

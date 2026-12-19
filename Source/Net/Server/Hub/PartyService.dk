@@ -207,17 +207,23 @@ QuaxelHubPartyService
 
     uint32 UpdateCircleInLayer(uint64 characterId, uint32 netId, vec3 position, uint32 layerId, QuaxelLedgerService& ledgerSvc)
     {
-        int insideCircle = -1
+        int insideCircle = CircleAt(position)
+        return UpdateAtCircle(characterId, netId, insideCircle, layerId, ledgerSvc)
+    }
+
+    int CircleAt(vec3 position)
+    {
         for i : 0; i < Circles.Len; i++ {
             vec3 d = vec3(position.X - Circles[i].Center.X, 0.0, position.Z - Circles[i].Center.Z)
-            if d.Length() <= Circles[i].Radius {
-                insideCircle = (int)i
-                break
-            }
+            if d.Length() <= Circles[i].Radius { return (int)i }
         }
+        return -1
+    }
 
+    uint32 UpdateAtCircle(uint64 characterId, uint32 netId, int insideCircle, uint32 layerId, QuaxelLedgerService& ledgerSvc)
+    {
         uint32 currentParty = PartyOf(characterId)
-        if insideCircle < 0 {
+        if insideCircle < 0 || insideCircle >= Circles.Len {
             if currentParty != (uint32)0 {
                 int pIdx = FindPartyIndex(currentParty)
                 if pIdx >= 0 && Parties[pIdx].GroupCircleId != (uint32)0 && !Parties[pIdx].Launching {

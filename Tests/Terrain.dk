@@ -710,6 +710,19 @@ T{
         T.AreEqual(bareY.Len, drawnY.Len)
         T.AreEqual(bare.ColumnHeight(3, 5), drawn.ColumnHeight(3, 5))
         T.AreEqual(bare.HashChunk(bareWorld, 0, 0), drawn.HashChunk(drawnWorld, 0, 0))
+
+        // A deeper cut updates the same journal entry, even after syncing
+        // the drawn peer from the server's chunk delta.
+        uint8 [] delta
+        T.IsTrue(bare.ExportChunkDelta(bareWorld, 0, 0, delta))
+        T.IsTrue(drawn.ImportChunkDelta(drawnWorld, 0, 0, delta))
+        T.IsTrue(drawn.CarveTerrainColumn(drawnWorld, 3, 5, 1, 8, drawnY, drawnColor))
+        T.IsTrue(bare.CarveTerrainColumn(bareWorld, 3, 5, 1, 8, bareY, bareColor))
+        QuaxelTerrainEdits edits
+        drawn.KeepTerrainEdits(edits)
+        T.AreEqual(edits.Cuts.Len, 1)
+        T.AreEqual(edits.Cuts[0].Height, drawn.ColumnHeight(3, 5))
+        T.AreEqual(bare.HashChunk(bareWorld, 0, 0), drawn.HashChunk(drawnWorld, 0, 0))
     }
 
     // Two undrawn terrains of one layout that share ground (a server's

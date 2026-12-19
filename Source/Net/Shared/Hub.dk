@@ -98,7 +98,8 @@ QuaxelPartyPacketTag : uint8
 #@{
     Request,
     PartyState,
-    CircleStatus
+    CircleStatus,
+    Social
 }
 
 QuaxelPartyRequest
@@ -142,13 +143,13 @@ QuaxelHubCodec
         cur++
     }
 
-    -WriteU16(uint8 [256]& buf, int& cur, uint16 v)
+    WriteU16(uint8 [256]& buf, int& cur, uint16 v)
     {
         WriteU8(buf, cur, (uint8)(v & (uint16)255))
         WriteU8(buf, cur, (uint8)((v >> (uint16)8) & (uint16)255))
     }
 
-    -WriteU32(uint8 [256]& buf, int& cur, uint32 v)
+    WriteU32(uint8 [256]& buf, int& cur, uint32 v)
     {
         WriteU8(buf, cur, (uint8)(v & (uint32)255))
         WriteU8(buf, cur, (uint8)((v >> (uint32)8) & (uint32)255))
@@ -163,14 +164,14 @@ QuaxelHubCodec
         return v
     }
 
-    -uint16 ReadU16(uint8 [256]& buf, int& cur)
+    uint16 ReadU16(uint8 [256]& buf, int& cur)
     {
         uint16 lo = (uint16)ReadU8(buf, cur)
         uint16 hi = (uint16)ReadU8(buf, cur)
         return lo | (hi << (uint16)8)
     }
 
-    -uint32 ReadU32(uint8 [256]& buf, int& cur)
+    uint32 ReadU32(uint8 [256]& buf, int& cur)
     {
         uint32 b0 = (uint32)ReadU8(buf, cur)
         uint32 b1 = (uint32)ReadU8(buf, cur)
@@ -305,13 +306,13 @@ QuaxelHubCodec
         return out
     }
 
-    -WriteU64(uint8 [256]& buf, int& cur, uint64 v)
+    WriteU64(uint8 [256]& buf, int& cur, uint64 v)
     {
         WriteU32(buf, cur, (uint32)(v & (uint64)0xFFFFFFFF))
         WriteU32(buf, cur, (uint32)((v >> (uint64)32) & (uint64)0xFFFFFFFF))
     }
 
-    -uint64 ReadU64(uint8 [256]& buf, int& cur)
+    uint64 ReadU64(uint8 [256]& buf, int& cur)
     {
         uint64 lo = (uint64)ReadU32(buf, cur)
         uint64 hi = (uint64)ReadU32(buf, cur)

@@ -44,15 +44,20 @@ QuaxelTerrain
         if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return -1 }
         ivec3 size = ivec3((dims.X + pitch - 1) / pitch, (dims.Y + pitch - 1) / pitch, (dims.Z + pitch - 1) / pitch)
         if p.Base < 0 || p.Base + size.Y > ChunkCells { return -1 }
+        return BuildPropStamp(world, p.Volume, pitch, size)
+    }
+
+    -int BuildPropStamp(QuaxelWorld& world, int volume, int pitch, ivec3 size)
+    {
         for n : 0; n < Stamps.Len; n++ {
-            if Stamps[n].Volume == p.Volume && Stamps[n].Pitch == pitch { return n }
+            if Stamps[n].Volume == volume && Stamps[n].Pitch == pitch { return n }
         }
         QuaxelPropStamp stamp
-        stamp.Volume = p.Volume
+        stamp.Volume = volume
         stamp.Pitch = pitch
         stamp.Size = size
         for x : 0; x < size.X; x++ | z : 0; z < size.Z; z++ | y : 0; y < size.Y; y++ {
-            int color = StampColor(world, p.Volume, pitch, x, y, z)
+            int color = StampColor(world, volume, pitch, x, y, z)
             if color >= 0 { stamp.Cells += ivec4(x, y, z, color) }
         }
         Stamps += ::stamp
@@ -62,7 +67,8 @@ QuaxelTerrain
     // Sample the top-facing voxel first, retaining even a one-voxel rail.
     -int StampColor(QuaxelWorld& world, int volume, int pitch, int x, int y, int z)
     {
-        for dy : pitch - 1; dy >= 0; dy-- | dz : pitch - 1; dz >= 0; dz-- | dx : pitch - 1; dx >= 0; dx-- {
+        int stride = Math.Max(1, pitch / 4)
+        for dy : pitch - 1; dy >= 0; dy -= stride | dz : pitch - 1; dz >= 0; dz -= stride | dx : pitch - 1; dx >= 0; dx -= stride {
             int rgb = VoxelOf(world, volume, x * pitch + dx, y * pitch + dy, z * pitch + dz)
             if rgb >= 0 { return rgb }
         }

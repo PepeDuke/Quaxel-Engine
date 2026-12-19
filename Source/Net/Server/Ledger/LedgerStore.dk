@@ -82,6 +82,7 @@ QuaxelLedgerStore
         if db.Execute("CREATE TABLE IF NOT EXISTS accounts (id BIGINT PRIMARY KEY, username VARCHAR(64) NOT NULL, username_lower VARCHAR(64) NOT NULL, email VARCHAR(128) NOT NULL, salt BLOB NOT NULL, hash BLOB NOT NULL, memory_kib BIGINT NOT NULL, passes BIGINT NOT NULL, created_sec BIGINT NOT NULL, KEY idx_accounts_user (username_lower), KEY idx_accounts_email (email))") < 0 { return false }
         if db.Execute("CREATE TABLE IF NOT EXISTS account_registrations (id BIGINT AUTO_INCREMENT PRIMARY KEY, addr_key BLOB NOT NULL, seconds BIGINT NOT NULL)") < 0 { return false }
         if db.Execute("CREATE TABLE IF NOT EXISTS roster_characters (character_id BIGINT PRIMARY KEY, account_id BIGINT NOT NULL, nickname VARCHAR(64) NOT NULL, created_sec BIGINT NOT NULL, deleted BOOLEAN NOT NULL)") < 0 { return false }
+        if db.Execute("CREATE TABLE IF NOT EXISTS roster_friends (sender_id BIGINT NOT NULL, receiver_id BIGINT NOT NULL, accepted BOOLEAN NOT NULL, PRIMARY KEY (sender_id, receiver_id))") < 0 { return false }
         return true
     }
 

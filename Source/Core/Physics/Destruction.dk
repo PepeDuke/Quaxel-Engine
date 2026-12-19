@@ -367,8 +367,21 @@ QuaxelTerrain
         }
     }
 
-    -int EnsureEditablePlacement(QuaxelWorld& world, int placementIndex)
+    // Removing a complete prop is the same operation on a hitting peer, a
+    // joining peer and ground whose chunk has yet to stream in.
+    DestroyPlacement(QuaxelWorld& world, int i)
     {
+        if i < 0 || i >= Placements.Len { return }
+        Placements[i].Destroyed = true
+        ReleasePlacementEdit(world, i, PlacementNodeOf(i))
+        RefreshPlacementFootprint(world, i)
+    }
+
+    // Returns a placement's writable voxels, or -1 on failure. Use SetVoxelOf
+    // for both drawn and undrawn ground, then RefreshPlacementFootprint.
+    int EnsureEditablePlacement(QuaxelWorld& world, int placementIndex)
+    {
+        if placementIndex < 0 || placementIndex >= Placements.Len { return -1 }
         QuaxelTerrainPlacement p = PlacementAt(placementIndex)
         // Undrawn ground breaks into a copy of its own, not a world volume.
         if !DrawVoxels { return BreakPlacement(world, placementIndex, MaxEditedPlacements) }
@@ -1374,12 +1387,8 @@ QuaxelTerrain
                     Placements[pIdx].Chipped = true
                     FirstBreaks += pIdx
                 }
-                if becameEmpty {
-                    Placements[pIdx].Destroyed = true
-                    ReleasePlacementEdit(world, pIdx, pNode)
-                }
-                // Refresh collision footprint AFTER structural detachment & hiding!
-                RefreshPlacementFootprint(world, pIdx)
+                if becameEmpty { DestroyPlacement(world, pIdx) }
+                else { RefreshPlacementFootprint(world, pIdx) }
             }
         }
 
@@ -1727,11 +1736,12 @@ T{
         T.IsTrue(res.HitAnything)
         T.IsTrue(res.ClumpsSpawned > 0)
 
-        // Zero voxels may remain floating anywhere in the tree's edited volume!
+        // The entire crown has detached. The empty placement must be
+        // hidden and its editable volume released back to the pool.
         QuaxelTerrainPlacement updated = terrain.PlacementAt(targetIdx)
-        T.IsTrue(updated.ShownVolume >= 0)
-        QuaxelVolumeBounds rem = world.TightVolumeBounds(updated.ShownVolume)
-        T.IsFalse(rem.Occupied)
+        T.IsTrue(updated.Destroyed)
+        T.AreEqual(updated.ShownVolume, -1)
+        T.AreEqual(updated.Broken, -1)
         T.IsTrue(world.IsHidden(pNode))
     }
 

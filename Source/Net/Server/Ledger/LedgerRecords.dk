@@ -64,17 +64,26 @@ QuaxelLedgerService
             RecordsRefused++
             return false
         }
+        // Only publish the version after the store commits. A refused save
+        // must be retryable against the exact same campaign record.
+        uint64 next = current + (uint64)1
+        bool saved = true
+        if Ledger.Store.IsOpen() {
+            saved = PersistRecordToStore(characterId, next, data)
+        } else if Length(RecordFolder) > 0 {
+            saved = PersistRecord(characterId, next, data)
+        }
+        if !saved {
+            RecordsRefused++
+            Print("A character record could not be written")
+            return false
+        }
         if i < 0 { i = (int)(Records += NewRecord(characterId)) }
         Records[i].Data.Clear()
         for k : 0; k < data.Len; k++ { Records[i].Data += data[k] }
-        Records[i].Version = current + (uint64)1
+        Records[i].Version = next
         outNewVersion = Records[i].Version
         RecordsWritten++
-        if Ledger.Store.IsOpen() {
-            if !PersistRecordToStore(characterId, outNewVersion, data) {
-                Print("A character record could not be written to the database")
-            }
-        } else if Length(RecordFolder) > 0 { PersistRecord(i) }
         return true
     }
 
@@ -121,14 +130,13 @@ QuaxelLedgerService
         return best
     }
 
-    -PersistRecord(int i)
+    -bool PersistRecord(uint64 id, uint64 version, uint8 []& data)
     {
         QuaxelFiles.MakeFolders(RecordFolder)
-        uint64 id = Records[i].CharacterId
         int newest = NewestRecordFile(id)
         int target = newest == 0 ? 1 | 0
         uint8 [] bytes
-        QuaxelLedgerRecordFormat.Begin(bytes, id, Records[i].Version)
+        QuaxelLedgerRecordFormat.Begin(bytes, id, version)
         // Her quest progress in the ledger travels with her record.
         int rows = 0
         for q : 0; q < Quests.Len; q++ {
@@ -142,9 +150,9 @@ QuaxelLedgerService
             QuaxelLedgerRecordFormat.PutU32(bytes, Quests[q].Completed ? (uint32)1 | (uint32)0)
             for c : 0; c < 16; c++ { QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Quests[q].Counts[c]) }
         }
-        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Records[i].Data.Len)
-        for k : 0; k < Records[i].Data.Len; k++ { bytes += Records[i].Data[k] }
-        if !QuaxelFiles.WriteBytes(RecordPath(id, target), bytes) { Print("A character record could not be written") }
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)data.Len)
+        for k : 0; k < data.Len; k++ { bytes += data[k] }
+        return QuaxelFiles.WriteBytes(RecordPath(id, target), bytes)
     }
 
     // Puts a record read from disk in memory, with its quest progress.
@@ -260,6 +268,31 @@ QuaxelLedgerRecordFormat
     }
 }
 T{
+    DatabaseRefusalRetainsThePreviousRecordForRetry()
+    {
+        QuaxelLedgerService service
+        T.IsTrue(service.OpenDatabase("sqlite::memory:"))
+        uint64 id = (uint64)988
+        uint8 [] first = {(uint8)1}
+        uint8 [] second = {(uint8)2}
+        uint64 version = (uint64)0
+        T.IsTrue(service.WriteRecord(id, (uint64)0, first, version))
+        // Force BEGIN to fail without affecting any real database.
+        T.IsTrue(service.Ledger.Store.BeginImmediate())
+        T.IsFalse(service.WriteRecord(id, version, second, version))
+        service.Ledger.Store.RollbackTx()
+        T.AreEqual(version, (uint64)1)
+        uint8 [] read
+        T.IsTrue(service.ReadRecord(id, read, version))
+        T.AreEqual(version, (uint64)1)
+        T.AreEqual(read[0], (uint8)1)
+        T.IsTrue(service.WriteRecord(id, version, second, version))
+        T.AreEqual(version, (uint64)2)
+        T.AreEqual(service.RecordsWritten, 2)
+        T.AreEqual(service.RecordsRefused, 1)
+        service.CloseDatabase()
+    }
+
     // A record is written only with the version it replaces, survives on disk
     // across a fresh ledger, and brings her ledger quest progress with it.
     CharacterRecordsAreVersionedAndKeptOnDisk()

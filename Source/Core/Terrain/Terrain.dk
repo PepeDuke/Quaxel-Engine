@@ -3376,8 +3376,7 @@ QuaxelTerrain
             Chunks[slot].ViewHeights[idx] = Math.Min(Chunks[slot].ViewHeights[idx], newH)
             Chunks[slot].Raw[idx] = newH
         }
-        Chunks[slot].Carved[idx] = true
-        RecordCarve(cx, cz, lx, lz, newH)
+        RecordCarve(slot, lx, lz, newH)
         // Backfill exposed subsoil floor on this column and side walls on its 4 neighbors.
         BackfillColumnShell(world, worldCol, worldRow)
         BackfillColumnShell(world, worldCol - 1, worldRow)
@@ -3404,14 +3403,22 @@ QuaxelTerrain
         return Chunks[chunk].ViewHeights[x * ChunkColumns + z]
     }
 
-    -RecordCarve(int cx, int cz, int lx, int lz, int newH)
+    -RecordCarve(int slot, int lx, int lz, int newH)
     {
-        for i : 0; i < Carves.Len; i++ {
-            if Carves[i].ChunkX == cx && Carves[i].ChunkZ == cz && Carves[i].LocalX == lx && Carves[i].LocalZ == lz {
-                Carves[i].Height = Math.Min(Carves[i].Height, newH)
-                return
+        int cx = Chunks[slot].X
+        int cz = Chunks[slot].Z
+        int idx = lx * ChunkColumns + lz
+        // A first cut cannot already have a journal entry. Only a deeper
+        // cut needs to find the previous height and merge it.
+        if Chunks[slot].Carved[idx] {
+            for i : 0; i < Carves.Len; i++ {
+                if Carves[i].ChunkX == cx && Carves[i].ChunkZ == cz && Carves[i].LocalX == lx && Carves[i].LocalZ == lz {
+                    Carves[i].Height = Math.Min(Carves[i].Height, newH)
+                    return
+                }
             }
         }
+        Chunks[slot].Carved[idx] = true
         QuaxelTerrainCarve c
         c.ChunkX = cx
         c.ChunkZ = cz
@@ -3771,8 +3778,7 @@ QuaxelTerrain
                 Chunks[slot].ViewHeights[idx] = Math.Min(Chunks[slot].ViewHeights[idx], newH)
                 Chunks[slot].Raw[idx] = newH
             }
-            Chunks[slot].Carved[idx] = true
-            RecordCarve(cx, cz, lx, lz, newH)
+            RecordCarve(slot, lx, lz, newH)
             int wCol = cx * ChunkColumns + lx
             int wRow = cz * ChunkColumns + lz
             BackfillColumnShell(world, wCol, wRow)
@@ -3806,9 +3812,7 @@ QuaxelTerrain
                 ReleasePlacementEdit(world, pIdx, pNode)
                 RefreshPlacementFootprint(world, pIdx)
             } else if state == (uint8)1 {
-                Placements[pIdx].Destroyed = true
-                ReleasePlacementEdit(world, pIdx, pNode)
-                RefreshPlacementFootprint(world, pIdx)
+                DestroyPlacement(world, pIdx)
             } else if state == (uint8)2 {
                 uint16 dx = (uint16)0
                 uint16 dy = (uint16)0

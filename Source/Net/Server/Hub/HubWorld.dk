@@ -202,13 +202,21 @@ QuaxelHubServer
     // Updates a hub player's pose and refreshes their group circle membership.
     bool UpdatePlayerMotion(uint32 clientId, vec3 position, vec3 velocity, uint16 yaw, QuaxelLedgerService& ledgerSvc)
     {
-        int slot = FindPlayerByClient(clientId)
+        int slot = TrackMotion(clientId, position, velocity, yaw)
         if slot < 0 { return false }
+        Players[slot].PartyId = Parties.UpdateCircleInLayer(Players[slot].CharacterId, Players[slot].NetId, position, Players[slot].LayerId, ledgerSvc)
+        return true
+    }
+
+    // A group following a leader still moves independently in its own layer.
+    int TrackMotion(uint32 clientId, vec3 position, vec3 velocity, uint16 yaw)
+    {
+        int slot = FindPlayerByClient(clientId)
+        if slot < 0 { return -1 }
         Players[slot].Position = position
         Players[slot].Velocity = velocity
         Players[slot].Yaw = yaw
-        Players[slot].PartyId = Parties.UpdateCircleInLayer(Players[slot].CharacterId, Players[slot].NetId, position, Players[slot].LayerId, ledgerSvc)
-        return true
+        return slot
     }
 
     // Walking across a circle boundary changes the roster just like a menu
