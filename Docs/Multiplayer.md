@@ -1174,8 +1174,8 @@ sharing the server's single read-only `QuaxelWorld` and pre-built
 `HellfeatherServerTemplate` (`Source/Sim/ServerTemplate.dk`), and steps each
 from that player's commands (`StepPuppet`, `Source/Game/ServerPuppet.dk`):
 
-- Movement stays with the server's shared move step on the shared level and
-  moves to the player's own area ground after a trip (`Travel`).
+- Movement uses the player's own streamed area from login onward. A
+  launched party moves on its instance terrain.
 - Each area runs her enemies, combat and story; cutscenes and menus never
   hold it. Everything it witnesses (kills, quest fights won, levels entered)
   goes to the ledger through the quest book. Talks are checked in her own
@@ -2177,13 +2177,11 @@ Online, every trip to another level is the server's (`QuaxelPacketKind.Travel`, 
 - **Checking:** the server starts the same trip in her own area copy (`PuppetTravel`), with the game's checks. A waypoint must be lit, its act open, and she must stand within reach (3 m + 1.5 m slack) of a lit fire on her level. A spot must be in reach and lead to another level. A raven portal is opened in her area when she uses one (`DoItemAction` with `UsePortal`), so going through it can be checked the same way.
 - **Building without stalling:** the new level's ground is built over the server's next ticks (`StepTrip`, `QuaxelTerrain.BeginReconfigure` and a budgeted `Stream`), with nothing built all at once, so other players' ticks don't wait. Meanwhile she stands still on the server. In a debug build a trip to the Crossing takes about 600 ticks (about 10 s), at about 8 ms a tick with a worst tick of about 134 ms.
 - **Answering:** once built, the server puts her where the trip landed (teleport counter + 1) and answers. Her client makes the trip itself and stands where the server says. A refused trip leaves her where she was, with a banner.
-- **Walking afterwards:** on a level apart from the shared one, the server moves her on her area's ground (`HellfeatherAreaRuns.Move`) and makes no shared terrain breaks for her. Her client ignores the shared level's breaks and chunk syncs until she is back on it.
+- The server moves each solo player on her area's ground (`HellfeatherAreaRuns.Move`). A terrain break in the Fenmarch changes only that copy. Any chunk resync uses the same copy.
 - **Server ground:** the server's copies wait for ground only 1 chunk around her (`ShowRadius = 1`, `ForceRadius = 0`); the rest streams in as they step.
 
-Still open:
-- Back on the shared level, her client has missed the breaks made while she was away; a hash mismatch triggers a chunk sync for each broken chunk.
 - The server separates players by realm and layer and removes the old neighbours on travel. Section 28 covers the current hub and party rules.
-- Cutscene and story travel (`Cast.dk`, `ActTwoCast.dk` starts) is not asked of the server; online play starts on the shared level, so these only run offline.
+- The story starts in `Cast.dk` and `ActTwoCast.dk` run offline. Online characters start in private Ravenford.
 
 ### Lost connections (2026-12-10)
 
@@ -2213,7 +2211,7 @@ Live test on `0.0.0.0:7777` confirmed that connection stability and waypoint tel
 - **Root cause:** Each chunk is `128 × 0.125 = 16 m`; `game.Terrain` starts at `(0, 0)` with `ShowRadius = 1` (`X, Z ∈ [-16, 32)`) and never calls `Stream(...)`. Because `HellfeatherServerMain.dk` routed Fenmarch movement to `game.Terrain` instead of each player's own streamed `HellfeatherAreaRun`, walking past the bridge hit unloaded chunk `(0, 2)` at `Z = 32 m` (`CircleBlocked` returns blocked for non-resident columns).
 - **Fix:**
   - Routed online player movement on Fenmarch through `HellfeatherAreaRuns.Move` (her own area's streamed terrain, which calls `StreamFor` every tick and shares generated chunk shapes via `QuaxelTerrainShapes`), with `EnsureWalkChunks` checking all 4 circle corners (`±PlayerRadius`) so fast dashes never hit an unloaded border; `--hub-only` peers without an area still fall back to `game.Terrain`.
-  - Mirrored shared Ravenford breaks into active Fenmarch areas (`HellfeatherAreaRuns.ApplyBreakOnRealm`), and updated `GroundPrint` and `ChunkSync` in `HellfeatherServerMain.dk` to check the player's own area on Fenmarch when outside `game.Terrain`'s hub window.
+  - The earlier shared Ravenford break handling was superseded by private areas in section 28. `GroundPrint` and `ChunkSync` use the player's own Fenmarch terrain.
   - Wired incremental terrain streaming (`StreamFor` round-robin per tick + target-chunk check in `Move`) into `HellfeatherCoopRuns.dk` so co-op parties can also leave Ravenford freely.
   - Pre-loaded all enemy animations once in `HellfeatherServerTemplate.Capture` (`ServerTemplate.dk`) so waking Ford Road enemies outside Ravenford never stalls a live 60 Hz tick on disk I/O, and fixed `CheckDesync` (`HellfeatherNetClient.dk`) to use `PlayerPlace.Position` instead of `(0, 0, 0)` when a prediction-buffer slot misses after a clock resync.
 - **Verified:** `HellfeatherAreaRuns.SoloPlayerWalksOutOfRavenfordPastTheBridgeWithoutHittingAnUnloadedWall` (8/8 `HellfeatherAreaRuns` tests passed), live encrypted UDP test `Tests/leave_ravenford_udp.py` (`LEAVE_TOWN_SMOKE_OK px=0 pz=50 corrections=13 maxCorrCm=40`, `groundMismatches=0`, `auditClean=1`), plus `quest_persistence_udp.py`, `multiplayer_udp.py`, `coop_udp.py`, and `physics_ownership_udp.py`.
@@ -2554,13 +2552,14 @@ A new screen or hold needs no networking of its own.
 - A teammate's shot is drawn from its origin on arrival, not fast-forwarded,
   since the enemies it flies at are shown as late (`HearRemoteShot`).
 
-## 28. Windows hubs and co-op (2026-12-18)
+## 28. Private online play, the hub and co-op (2026-12-19)
 
 ### Playing together
 
-1. Sign in with two different accounts. Travel to Orra's Crossing using
-   the waypoint in Ravenford. Nearby players in the same layer see each
-   other move. The roster and chat are visible with network diagnostics
+1. Sign in with two different accounts. Each character starts alone in a
+   private online copy of Ravenford. Travel to Orra's Crossing using
+   the waypoint. Players in the same hub layer see each other move.
+   The roster and chat are visible with network diagnostics
    turned off. **F10** toggles the diagnostics.
 2. Stand in the same Chalk Yard circle or select the same row at the
    Party Board. The server checks that each player is at the board and
@@ -2573,20 +2572,22 @@ A new screen or hold needs no networking of its own.
 4. Press **F7** to return to solo play in Ravenford. Remaining members
    can keep playing. Leave co-op before using solo waypoints or doors.
 
-The tilde key opens the console. Away from the circles, use
+The tilde key opens the console. In Orra's Crossing, away from the circles, use
 `/party create 1` and have the others type `/party join <id>` with the
 number on the roster. `/party launch` and `/party leave` also work.
 Use `/p <message>` for party chat and `/emote wave` to wave.
 
 ### What the server keeps in sync
 
-- The Fenmarch and Orra's Crossing each have their own shared layers.
-  Public terrain breaks stay in the Fenmarch. Co-op terrain remains
-  intact and the server checks its fingerprint against the private run.
-  Players use the streamed terrain of their own area for movement.
-  Travelling removes the old neighbours on both sides and registers
-  the player in the destination before the next snapshot. Private
-  interiors do not share player poses.
+- Orra's Crossing is the only public hub. Entering a layer introduces
+  players by name. A normal waypoint trip out of the hub clears the
+  player's lobby and visibility in both directions. Each solo character
+  has independent enemies, loot and breakable terrain in the Fenmarch,
+  even at identical coordinates. Only the owner receives terrain changes.
+- A launched co-op instance shares movement and combat only among
+  its members. Co-op terrain stays intact. The server checks its
+  fingerprint against the private run. Leaving with **F7** clears
+  the old teammate list before the next movement snapshot.
 - A party launch saves every member's area before the instance reads
   their records. The areas release their slots only after the instance
   opens, without writing another version. Leaving reverses that order.
@@ -2608,9 +2609,13 @@ Run `python Tests/hub_visibility_udp.py` for two real Windows clients
 on a temporary local encrypted server. The test compares each remote
 avatar's rendered position with the other player's coordinates, joins
 both players to a circle and checks movement together in co-op. One
-returns to town first, disappears from the instance and is visible
-again when the second player returns. The test also checks the ledger
-audit. Use `--release` for a release client and `--server <path>`
+returns to town first and disappears from the instance. Both must be
+alone after leaving, meet again in the hub and return through a waypoint
+to separate copies of Ravenford. The test checks rendered models, remote
+poses in snapshots and the ledger audit. Run `python Tests/multiplayer_udp.py`
+to check that solo players receive no introductions, chat, emotes or
+terrain breaks from another game. Use `--release` with the visibility
+test for a release client and `--server <path>`
 to select the server executable. Run `python Tests/coop_udp.py` for hits,
 projectiles, shared drops and pickup.
 

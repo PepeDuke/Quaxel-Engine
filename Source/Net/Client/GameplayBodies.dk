@@ -6,6 +6,9 @@
 QuaxelClientGameplayBody
 {
     uint32 NetId
+    // Keep the shape available when a handoff arrives before the world is built.
+    QuaxelGameplayBodyKind Kind
+    vec3 HalfExtents
     QuaxelBodyOwnerKind OwnerKind = QuaxelBodyOwnerKind.None
     uint32 OwnerClientId
     QuaxelBodyNetState LocalState
@@ -68,9 +71,11 @@ QuaxelClientGameplayBodies
         int idx = FindIndex(change.NetId)
         if idx < 0 {
             Register(change.NetId, change.State, change.OwnerKind, change.OwnerClientId)
-            return true
+            idx = (int)Bodies.Len - 1
         }
         vec3 oldVisual = Bodies[idx].LocalState.Position + Bodies[idx].VisualOffset
+        Bodies[idx].Kind = change.Kind
+        Bodies[idx].HalfExtents = change.HalfExtents
         Bodies[idx].OwnerKind = change.OwnerKind
         Bodies[idx].OwnerClientId = change.OwnerClientId
         Bodies[idx].LocalState = change.State
