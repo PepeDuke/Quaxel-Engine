@@ -1,0 +1,237 @@
+// Per-terrain-chunk spatial bucket registering overlapping rigid bodies for
+// broadphase collisions and chunk-change sleep/wake notifications.
+QuaxelPhysicsChunkBucket
+{
+    int ChunkX
+    int ChunkZ
+    int [] Bodies
+}
+
+QuaxelTerrain
+{
+}
+T{
+    PhysicsBucketsKeepFirstVisitOrderAcrossSignedCoordinates()
+    {
+        QuaxelTerrain terrain()
+        T.AreEqual(terrain.FindOrCreatePhysicsBucket(-4, 7), 0)
+        T.AreEqual(terrain.FindOrCreatePhysicsBucket(7, -4), 1)
+        T.AreEqual(terrain.FindOrCreatePhysicsBucket(-4, 7), 0)
+        T.AreEqual(terrain.FindOrCreatePhysicsBucket(int.Min, int.Max), 2)
+        T.AreEqual(terrain.FindOrCreatePhysicsBucket(int.Max, int.Min), 3)
+        for i : 0; i < 1600; i++ {
+            T.AreEqual(terrain.FindOrCreatePhysicsBucket(i, -i), i + 4)
+        }
+        for i : 1599; i >= 0; i-- {
+            T.AreEqual(terrain.FindOrCreatePhysicsBucket(i, -i), i + 4)
+        }
+        T.AreEqual(terrain.PhysicsBuckets.Len, 1604)
+        terrain.ClearPhysicsBroadphase()
+        T.AreEqual(terrain.FindOrCreatePhysicsBucket(7, -4), 0)
+        T.AreEqual(terrain.PhysicsBuckets.Len, 1)
+    }
+
+    PhysicsBoundsRefreshForRotatedMovedAndReusedBodies()
+    {
+        QuaxelTerrain terrain()
+        QuaxelRigidBody body
+        body.Alive = true
+        body.HalfExtents = vec3(2.0, 1.0, 3.0)
+        body.Position = vec3(-10.0, 1.0, -10.0)
+        terrain.PhysicsBodies += body
+        terrain.RebuildPhysicsBuckets()
+        T.AreEqual(terrain.PhysicsBounds[0].X, 2.0)
+        T.AreEqual(terrain.PhysicsBounds[0].Z, 3.0)
+        int oldBucket = terrain.FindOrCreatePhysicsBucket(terrain.PhysicsBodies[0].HomeChunkX, terrain.PhysicsBodies[0].HomeChunkZ)
+        terrain.PhysicsBodies[0].Orientation = quat.FromEuler(0.0, 1.57079633, 0.0)
+        terrain.PhysicsBodies[0].Position = vec3(30.0, 1.0, 30.0)
+        terrain.PhysicsBodies[0].Sleeping = true
+        terrain.RebuildPhysicsBuckets()
+        T.IsTrue(Math.Abs(terrain.PhysicsBounds[0].X - 3.0) < 0.0001)
+        T.IsTrue(Math.Abs(terrain.PhysicsBounds[0].Z - 2.0) < 0.0001)
+        T.AreEqual(terrain.PhysicsBuckets[oldBucket].Bodies.Len, 0)
+        terrain.PhysicsBodies[0].Alive = false
+        terrain.RebuildPhysicsBuckets()
+        for bucket : terrain.PhysicsBuckets { T.AreEqual(bucket.Bodies.Len, 0) }
+        body.HalfExtents = vec3(0.25, 0.5, 0.75)
+        terrain.PhysicsBodies[0] = body
+        terrain.RebuildPhysicsBuckets()
+        T.AreEqual(terrain.PhysicsBounds[0].X, 0.25)
+        T.AreEqual(terrain.PhysicsBounds[0].Y, 0.5)
+        T.AreEqual(terrain.PhysicsBounds[0].Z, 0.75)
+    }
+
+    ActivePhysicsBucketsKeepHistoricalOrderWithLargeEmptyHistory()
+    {
+        QuaxelTerrain terrain()
+        for i : 0; i < 8192; i++ { T.AreEqual(terrain.FindOrCreatePhysicsBucket(i, 0), i) }
+        float chunkWidth = (float)QuaxelTerrain.ChunkColumns * QuaxelTerrain.Cell
+        // Spawn/restore can register outside a rebuild, in the reverse of the
+        // historical bucket order, and revisit old slots after a long journey.
+        for i : 0; i < 256; i++ {
+            QuaxelRigidBody body
+            body.Alive = true
+            body.Volume = -1
+            body.HalfExtents = vec3(0.125, 0.125, 0.125)
+            body.Position = vec3(((float)((255 - i) * 31) + 0.5) * chunkWidth, 1.0, chunkWidth * 0.5)
+            terrain.PhysicsBodies += body
+            terrain.RegisterBodyInChunks(i)
+        }
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 256)
+        terrain.RebuildPhysicsBuckets()
+        for i : 0; i < 256; i++ {
+            T.AreEqual(terrain.ActivePhysicsBuckets[i], i * 31)
+            T.AreEqual(terrain.PhysicsBuckets[i * 31].Bodies.Len, 1)
+            T.AreEqual(terrain.PhysicsBuckets[i * 31].Bodies[0], 255 - i)
+        }
+        T.AreEqual(terrain.PhysicsBuckets.Len, 8192)
+        // Clearing stale memberships must also work when only one old bucket
+        // remains, and then when all bodies have gone to storage or expired.
+        for i : 0; i < 255; i++ { terrain.PhysicsBodies[i].Alive = false }
+        terrain.RebuildPhysicsBuckets()
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 1)
+        T.AreEqual(terrain.ActivePhysicsBuckets[0], 0)
+        for i : 1; i < 8192; i++ { T.AreEqual(terrain.PhysicsBuckets[i].Bodies.Len, 0) }
+        terrain.PhysicsBodies[255].Alive = false
+        terrain.RebuildPhysicsBuckets()
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 0)
+        T.AreEqual(terrain.PhysicsBuckets[0].Bodies.Len, 0)
+        T.AreEqual(terrain.PhysicsBuckets.Len, 8192)
+    }
+
+    ActivePhysicsBucketsAreUniqueAcrossRegistrationRebuildAndReset()
+    {
+        QuaxelTerrain terrain()
+        QuaxelRigidBody body
+        body.Alive = true
+        body.Volume = -1
+        body.Position = vec3(8.0, 1.0, 8.0)
+        body.HalfExtents = vec3(0.25, 0.25, 0.25)
+        terrain.PhysicsBodies += body
+        terrain.RegisterBodyInChunks(0)
+        terrain.RegisterBodyInChunks(0)
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 1)
+        terrain.RebuildPhysicsBuckets()
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 1)
+        T.AreEqual(terrain.PhysicsBuckets[0].Bodies.Len, 1)
+        terrain.ClearPhysicsBroadphase()
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 0)
+        terrain.RebuildPhysicsBuckets()
+        T.AreEqual(terrain.ActivePhysicsBuckets.Len, 1)
+        T.AreEqual(terrain.ActivePhysicsBuckets[0], 0)
+        T.AreEqual(terrain.PhysicsBuckets[0].Bodies.Len, 1)
+    }
+}
+
+QuaxelTerrain
+{
+    -QuaxelPhysicsChunkBucket [] PhysicsBuckets
+    // Store slot + 1 so an unwritten signed grid cell means no bucket. The
+    // bucket array retains first-visit order for deterministic contact solving.
+    -int [-][-] PhysicsBucketIndex
+    // Exactly the buckets with registrations since the last rebuild. Historical
+    // empty buckets retain their IDs without costing a visit every awake step.
+    -int [] ActivePhysicsBuckets
+    -bool PhysicsBucketsOrdered = true
+    // Derived once during registration, before contacts or integration can
+    // change a pose. Never used after the solver or between simulation steps.
+    -vec3 [] PhysicsBounds
+
+    -int FindOrCreatePhysicsBucket(int cx, int cz)
+    {
+        int found = PhysicsBucketIndex[cx][cz]
+        if found > 0 { return found - 1 }
+        PhysicsBuckets++
+        int slot = (int)PhysicsBuckets.Len - 1
+        PhysicsBuckets[slot].ChunkX = cx
+        PhysicsBuckets[slot].ChunkZ = cz
+        PhysicsBucketIndex[cx][cz] = slot + 1
+        return slot
+    }
+
+    -RegisterBodyInChunks(int bodyIndex)
+    {
+        vec3 half = QuaxelQuatMath.WorldAabbHalfExtents(PhysicsBodies[bodyIndex].Orientation, PhysicsBodies[bodyIndex].HalfExtents)
+        while PhysicsBounds.Len <= bodyIndex { PhysicsBounds++ }
+        PhysicsBounds[bodyIndex] = half
+        int minX = 0
+        int minZ = 0
+        int maxX = 0
+        int maxZ = 0
+        ChunkCoordsOf(PhysicsBodies[bodyIndex].Position.X - half.X, PhysicsBodies[bodyIndex].Position.Z - half.Z, minX, minZ)
+        ChunkCoordsOf(PhysicsBodies[bodyIndex].Position.X + half.X, PhysicsBodies[bodyIndex].Position.Z + half.Z, maxX, maxZ)
+        int homeX = 0
+        int homeZ = 0
+        ChunkCoordsOf(PhysicsBodies[bodyIndex].Position.X, PhysicsBodies[bodyIndex].Position.Z, homeX, homeZ)
+        PhysicsBodies[bodyIndex].HomeChunkX = homeX
+        PhysicsBodies[bodyIndex].HomeChunkZ = homeZ
+        PhysicsBodies[bodyIndex].ChunkMinX = minX
+        PhysicsBodies[bodyIndex].ChunkMaxX = maxX
+        PhysicsBodies[bodyIndex].ChunkMinZ = minZ
+        PhysicsBodies[bodyIndex].ChunkMaxZ = maxZ
+        PhysicsBodies[bodyIndex].ChunkRevisionChecksum = PhysicsChunkChecksum(minX, maxX, minZ, maxZ)
+        for cz : minZ; cz <= maxZ; cz++ {
+            for cx : minX; cx <= maxX; cx++ {
+                int bucket = FindOrCreatePhysicsBucket(cx, cz)
+                if PhysicsBuckets[bucket].Bodies.Len == 0 {
+                    if ActivePhysicsBuckets.Len > 0 && ActivePhysicsBuckets[ActivePhysicsBuckets.Len - 1] > bucket { PhysicsBucketsOrdered = false }
+                    ActivePhysicsBuckets += bucket
+                }
+                PhysicsBuckets[bucket].Bodies += bodyIndex
+            }
+        }
+    }
+
+    -RebuildPhysicsBuckets()
+    {
+        // Spawn/restore registration also enters this list, so no populated
+        // bucket is missed when clearing the previous step's memberships.
+        for bucket : ActivePhysicsBuckets { PhysicsBuckets[bucket].Bodies.Clear() }
+        ActivePhysicsBuckets.Clear()
+        PhysicsBucketsOrdered = true
+        for i : 0; i < PhysicsBodies.Len; i++ {
+            if !PhysicsBodies[i].Alive { continue }
+            RegisterBodyInChunks((int)i)
+        }
+        OrderActivePhysicsBuckets()
+    }
+
+    // Numeric bucket IDs are their historical first-visit order. Heap sorting
+    // restores the old traversal exactly in O(active log active), in place.
+    -OrderActivePhysicsBuckets()
+    {
+        if PhysicsBucketsOrdered || ActivePhysicsBuckets.Len < 2 { return }
+        int count = (int)ActivePhysicsBuckets.Len
+        for root : count / 2 - 1; root >= 0; root-- { SiftActivePhysicsBucket(root, count) }
+        for end : count - 1; end > 0; end-- {
+            int largest = ActivePhysicsBuckets[0]
+            ActivePhysicsBuckets[0] = ActivePhysicsBuckets[end]
+            ActivePhysicsBuckets[end] = largest
+            SiftActivePhysicsBucket(0, end)
+        }
+        PhysicsBucketsOrdered = true
+    }
+
+    -SiftActivePhysicsBucket(int root, int count)
+    {
+        int held = ActivePhysicsBuckets[root]
+        int at = root
+        while at < count / 2 {
+            int child = at * 2 + 1
+            if child + 1 < count && ActivePhysicsBuckets[child + 1] > ActivePhysicsBuckets[child] { child++ }
+            if held >= ActivePhysicsBuckets[child] { break }
+            ActivePhysicsBuckets[at] = ActivePhysicsBuckets[child]
+            at = child
+        }
+        ActivePhysicsBuckets[at] = held
+    }
+
+    -ClearPhysicsBroadphase()
+    {
+        PhysicsBuckets.Clear()
+        PhysicsBucketIndex.Clear()
+        ActivePhysicsBuckets.Clear()
+        PhysicsBucketsOrdered = true
+        PhysicsBounds.Clear()
+    }
+}

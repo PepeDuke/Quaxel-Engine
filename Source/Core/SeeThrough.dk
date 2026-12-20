@@ -200,9 +200,17 @@ QuaxelWorld
     // How far the window around the i-th watched character is open, 0 to 1.
     float WindowOpen(int i) { return i >= 0 && i < Watched.Len ? Watched[i].Open | 0.0 }
 
+    // Explicit per-node dither fade (0 solid .. 1 fully faded out).
+    SetNodeFade(int id, float amount)
+    {
+        if !Exists(id) { return }
+        Nodes[id - 1].NodeFade = Math.Clamp(amount, 0.0, 1.0)
+    }
+
     // How a node placed by model draws, as QuaxelRenderer.TraceVolume takes it.
     int TraceFade(int id, mat4 model)
     {
+        if Nodes[id - 1].NodeFade > 0.0 { return (int)(Nodes[id - 1].NodeFade * 255.0) }
         if Nodes[id - 1].Cover == QuaxelCover.None { return 0 }
         if Nodes[id - 1].CoverFade > 0.0 { return (int)(Nodes[id - 1].CoverFade * QuaxelSeeThrough.WholeStrength * 255.0) | 512 }
         if !AnyWindowOpen() { return 0 }

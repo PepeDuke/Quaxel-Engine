@@ -1,37 +1,3 @@
-// A named call made when a clip reaches a frame, such as "footstep".
-// Frame counts across every clip of the animation.
-QuaxelFrameCall
-{
-    int Frame
-    string Name
-}
-
-// A frame call a node reached, handed to QuaxelGameInstance.AnimationCall.
-QuaxelAnimationCall
-{
-    int Node
-    string Name
-    string Clip
-    // The frame within the clip.
-    int Frame
-}
-
-// One step of a clip: the volume to show and how long to hold it.
-QuaxelVoxelFrame
-{
-    int Volume
-    float Seconds
-}
-
-// A named run of consecutive frames in its animation.
-QuaxelVoxelClip
-{
-    string Name
-    bool Looping
-    int FirstFrame
-    int FrameCount
-}
-
 // Named flipbook clips. Each frame is a whole volume, so playing a clip only
 // changes which volume a node shows and never rewrites voxel data.
 QuaxelVoxelAnimation
@@ -39,15 +5,14 @@ QuaxelVoxelAnimation
     -QuaxelVoxelClip [] Clips
     -QuaxelVoxelFrame [] Frames
     -QuaxelFrameCall [] Calls
+    // Clip IDs remain insertion-order indexes. Zero means absent in this index.
+    -string, int pair ClipIndex
 
     // Adds a call to the newest frame. A frame can carry several.
     bool AddCall(string callName)
     {
         if Frames.Len == 0 || Length(callName) == 0 { return false }
-        QuaxelFrameCall call
-        call.Frame = (int)Frames.Len - 1
-        call.Name = callName
-        Calls += call
+        AppendCall((int)Frames.Len - 1, callName)
         return true
     }
 
@@ -55,27 +20,22 @@ QuaxelVoxelAnimation
     bool AddCallAt(int clip, int frame, string callName)
     {
         if clip < 0 || clip >= Clips.Len || frame < 0 || frame >= Clips[clip].FrameCount || Length(callName) == 0 { return false }
-        QuaxelFrameCall call
-        call.Frame = Clips[clip].FirstFrame + frame
-        call.Name = callName
-        Calls += call
+        AppendCall(Clips[clip].FirstFrame + frame, callName)
         return true
     }
 
-    // Appends the calls on a clip's frame, made by a node, in the order added.
-    CollectCalls(int node, int clip, int frame, QuaxelAnimationCall []& reached)
+    // Both authoring entry points maintain the same per-frame event chain.
+    -AppendCall(int frame, string callName)
     {
-        if Calls.Len == 0 { return }
-        int index = Clips[clip].FirstFrame + frame
-        for call : Calls {
-            if call.Frame != index { continue }
-            QuaxelAnimationCall made
-            made.Node = node
-            made.Name = call.Name
-            made.Clip = Clips[clip].Name
-            made.Frame = frame
-            reached += made
-        }
+        QuaxelFrameCall call
+        call.Frame = frame
+        call.Name = callName
+        int index = (int)Calls.Len
+        Calls += call
+        int last = Frames[frame].LastCall
+        if last < 0 { Frames[frame].FirstCall = index }
+        else { Calls[last].Next = index }
+        Frames[frame].LastCall = index
     }
 
     int CallCount() { return (int)Calls.Len }
@@ -83,10 +43,7 @@ QuaxelVoxelAnimation
     // Returns the clip's index, or -1 if there is no clip with that name.
     int FindClip(string clipName)
     {
-        for i : 0; i < Clips.Len; i++ {
-            if Clips[i].Name == clipName { return i }
-        }
-        return -1
+        return ?ClipIndex[clipName] - 1
     }
 
     // Frames added next belong to this clip. Clip names are unique.
@@ -98,6 +55,7 @@ QuaxelVoxelAnimation
         clip.Looping = looping
         clip.FirstFrame = (int)Frames.Len
         Clips += clip
+        ClipIndex += clipName : (int)Clips.Len
         return true
     }
 
@@ -108,8 +66,11 @@ QuaxelVoxelAnimation
         QuaxelVoxelFrame frame
         frame.Volume = volume
         frame.Seconds = (float)milliseconds / 1000.0
+        int clip = (int)Clips.Len - 1
+        frame.StartSeconds = Clips[clip].Duration
         Frames += frame
-        Clips[(int)Clips.Len - 1].FrameCount++
+        Clips[clip].FrameCount++
+        Clips[clip].Duration += frame.Seconds
         return true
     }
 
@@ -124,225 +85,8 @@ QuaxelVoxelAnimation
 
     bool IsLooping(int clip) { return Clips[clip].Looping }
 
-    // Total playback duration of a clip in seconds.
-    float ClipDuration(int clip)
-    {
-        if clip < 0 || clip >= Clips.Len { return 0.0 }
-        QuaxelVoxelClip target = Clips[clip]
-        float total = 0.0
-        for i : 0; i < target.FrameCount; i++ { total += Frames[target.FirstFrame + i].Seconds }
-        return total
-    }
-
-    // Current playback position as a normalized fraction in [0, 1).
-    float NormalizedTime(QuaxelAnimator& animator)
-    {
-        if animator.Clip < 0 || animator.Clip >= Clips.Len { return 0.0 }
-        float total = ClipDuration(animator.Clip)
-        if total <= 0.0 { return 0.0 }
-        QuaxelVoxelClip target = Clips[animator.Clip]
-        float spent = 0.0
-        for i : 0; i < animator.Frame && i < target.FrameCount; i++ { spent += Frames[target.FirstFrame + i].Seconds }
-        spent += Math.Max(0.0, animator.Elapsed)
-        return Math.Clamp(spent / total, 0.0, 0.999999)
-    }
-
-    // Positions the animator at normalized phase in [0, 1) without triggering past calls.
-    SeekNormalized(QuaxelAnimator& animator, float phase)
-    {
-        if animator.Clip < 0 || animator.Clip >= Clips.Len { return }
-        QuaxelVoxelClip target = Clips[animator.Clip]
-        if target.FrameCount <= 0 { return }
-        float total = ClipDuration(animator.Clip)
-        if total <= 0.0 {
-            animator.Frame = 0
-            animator.Elapsed = 0.0
-            return
-        }
-        float normalized = phase
-        if target.Looping {
-            normalized = Math.Mod(normalized, 1.0)
-            if normalized < 0.0 { normalized += 1.0 }
-        } else {
-            normalized = Math.Clamp(normalized, 0.0, 0.999999)
-        }
-        float remaining = normalized * total
-        for i : 0; i < target.FrameCount; i++ {
-            float held = Frames[target.FirstFrame + i].Seconds
-            if remaining < held || i + 1 == target.FrameCount {
-                animator.Frame = i
-                animator.Elapsed = Math.Min(remaining, held)
-                return
-            }
-            remaining -= held
-        }
-    }
-
-    // A clip that plays once stops on its last frame.
-    Advance(QuaxelAnimator& animator, float deltaSeconds)
-    {
-        QuaxelAnimationCall [] ignored
-        AdvanceCalling(animator, deltaSeconds, 0, ignored)
-    }
-
-    // Advances as Advance does, adding the calls of every frame entered, the
-    // clip's first frame included, for the node.
-    AdvanceCalling(QuaxelAnimator& animator, float deltaSeconds, int node, QuaxelAnimationCall []& reached)
-    {
-        if !animator.Playing { return }
-        if !animator.Entered {
-            animator.Entered = true
-            CollectCalls(node, animator.Clip, animator.Frame, reached)
-        }
-        if animator.Speed <= 0.0 { return }
-        QuaxelVoxelClip clip = Clips[animator.Clip]
-        animator.Elapsed += deltaSeconds * animator.Speed
-        while animator.Elapsed >= Frames[clip.FirstFrame + animator.Frame].Seconds {
-            float held = Frames[clip.FirstFrame + animator.Frame].Seconds
-            if animator.Frame + 1 < clip.FrameCount {
-                animator.Frame++
-            } else {
-                if !clip.Looping {
-                    animator.Playing = false
-                    animator.Elapsed = 0.0
-                    return
-                }
-                animator.Frame = 0
-            }
-            animator.Elapsed -= held
-            CollectCalls(node, animator.Clip, animator.Frame, reached)
-        }
-    }
 }
 @{
     ClipCount: (int)Clips.Len
     TotalFrames: (int)Frames.Len
-}
-T{
-    ClipsAreFoundByNameAndMustBeUnique()
-    {
-        QuaxelVoxelAnimation animation()
-        T.IsTrue(animation.AddClip("idle", true))
-        T.IsTrue(animation.AddClip("walk", true))
-        T.IsFalse(animation.AddClip("idle", false))
-        T.AreEqual(animation.ClipCount, 2)
-        T.AreEqual(animation.FindClip("walk"), 1)
-        T.AreEqual(animation.FindClip("run"), -1)
-    }
-
-    FramesBelongToTheNewestClip()
-    {
-        QuaxelVoxelAnimation animation()
-        T.IsFalse(animation.AddFrame(5, 100))
-        animation.AddClip("a", true)
-        T.IsTrue(animation.AddFrame(5, 100))
-        animation.AddClip("b", true)
-        T.IsTrue(animation.AddFrame(6, 100))
-        T.IsTrue(animation.AddFrame(7, 100))
-        T.IsFalse(animation.AddFrame(8, 0))
-        T.AreEqual(animation.FrameCount(0), 1)
-        T.AreEqual(animation.FrameCount(1), 2)
-        T.AreEqual(animation.FrameVolume(1, 1), 7)
-    }
-
-    LoopingClipWrapsAndHonorsEachFrameDuration()
-    {
-        QuaxelVoxelAnimation animation()
-        animation.AddClip("walk", true)
-        animation.AddFrame(0, 250)
-        animation.AddFrame(1, 500)
-        QuaxelAnimator animator
-        animator.Playing = true
-        animation.Advance(animator, 0.125)
-        T.AreEqual(animator.Frame, 0)
-        animation.Advance(animator, 0.125)
-        T.AreEqual(animator.Frame, 1)
-        animation.Advance(animator, 0.25)
-        T.AreEqual(animator.Frame, 1)
-        animation.Advance(animator, 0.25)
-        T.AreEqual(animator.Frame, 0)
-        T.IsTrue(animator.Playing)
-    }
-
-    OneLongStepCanCrossSeveralFrames()
-    {
-        QuaxelVoxelAnimation animation()
-        animation.AddClip("walk", true)
-        animation.AddFrame(0, 250)
-        animation.AddFrame(1, 250)
-        animation.AddFrame(2, 250)
-        QuaxelAnimator animator
-        animator.Playing = true
-        animation.Advance(animator, 1.0)
-        T.AreEqual(animator.Frame, 1)
-        T.AreEqual(animator.Elapsed, 0.0)
-    }
-
-    OnceClipStopsOnItsLastFrame()
-    {
-        QuaxelVoxelAnimation animation()
-        animation.AddClip("attack", false)
-        animation.AddFrame(0, 250)
-        animation.AddFrame(1, 250)
-        QuaxelAnimator animator
-        animator.Playing = true
-        animation.Advance(animator, 2.0)
-        T.AreEqual(animator.Frame, 1)
-        T.IsFalse(animator.Playing)
-        animation.Advance(animator, 2.0)
-        T.AreEqual(animator.Frame, 1)
-    }
-
-    SpeedScalesTimeAndZeroHolds()
-    {
-        QuaxelVoxelAnimation animation()
-        animation.AddClip("walk", true)
-        animation.AddFrame(0, 250)
-        animation.AddFrame(1, 250)
-        QuaxelAnimator animator
-        animator.Playing = true
-        animator.Speed = 2.0
-        animation.Advance(animator, 0.125)
-        T.AreEqual(animator.Frame, 1)
-        animator.Speed = 0.0
-        animation.Advance(animator, 10.0)
-        T.AreEqual(animator.Frame, 1)
-    }
-
-    NormalizedTimeAndSeekPreservePhaseAcrossUnevenFrames()
-    {
-        QuaxelVoxelAnimation animation()
-        animation.AddClip("walk", true)
-        animation.AddFrame(0, 200)
-        animation.AddFrame(1, 300)
-        animation.AddFrame(2, 500)
-        T.IsTrue(Math.Abs(animation.ClipDuration(0) - 1.0) < 0.0001)
-        QuaxelAnimator animator
-        animator.Playing = true
-        animation.Advance(animator, 0.35)
-        T.AreEqual(animator.Frame, 1)
-        T.IsTrue(Math.Abs(animation.NormalizedTime(animator) - 0.35) < 0.001)
-        animation.SeekNormalized(animator, 0.75)
-        T.AreEqual(animator.Frame, 2)
-        T.IsTrue(Math.Abs(animator.Elapsed - 0.25) < 0.001)
-        // Wrapping a looping phase past 1.0 lands cleanly in the clip.
-        animation.SeekNormalized(animator, 1.1)
-        T.AreEqual(animator.Frame, 0)
-        T.IsTrue(Math.Abs(animator.Elapsed - 0.1) < 0.001)
-    }
-}
-
-// Plays clips of one animation on its node. Attach and control it through
-// QuaxelWorld. The engine advances it on every fixed step.
-QuaxelAnimator
-{
-    int Animation
-    int Clip
-    int Frame
-    float Elapsed // Seconds spent on the current frame.
-    float Speed = 1.0 // Zero or less holds the current frame.
-    bool Playing
-    // False until the current frame's calls have been made, so a clip's
-    // first frame makes its calls on the next advance.
-    bool Entered
 }

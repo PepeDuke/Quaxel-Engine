@@ -384,7 +384,7 @@ QuaxelVoxelModelParser
             return
         }
         int cursor = SkipSpaces(at + length, end)
-        if cursor == at + length || end - cursor != 6 {
+        if cursor == at + length || end - cursor < 6 {
             Fail("expected 'color <symbol> <RRGGBB>'")
             return
         }
@@ -397,7 +397,22 @@ QuaxelVoxelModelParser
             }
             rgb = rgb * 16 + digit
         }
-        Palette[index] = rgb + 1
+        cursor += 6
+        if cursor < end {
+            if !IsSpace((int)Line[cursor]) {
+                Fail("expected 'color <symbol> <RRGGBB>'")
+                return
+            }
+            cursor = SkipSpaces(cursor, end)
+            if cursor < end {
+                if !TakeWord(cursor, end, "glow") || cursor != end {
+                    Fail("expected 'color <symbol> <RRGGBB> [glow]'")
+                    return
+                }
+                rgb |= 0x04000000
+            }
+        }
+        Palette[index] = ((rgb & 0xffffff) + 1) | (rgb & 0x04000000)
     }
 
     -bool IsEmptyCell(int at, int width)
@@ -438,7 +453,8 @@ QuaxelVoxelModelParser
             Fail("row uses an undefined color symbol")
             return false
         }
-        if !world.SetVoxel(Target, x, Y, Z, color - 1) {
+        int rgb = ((color & 0x01ffffff) - 1) | (color & 0x04000000)
+        if !world.SetVoxel(Target, x, Y, Z, rgb) {
             Fail("the model is too large to store")
             return false
         }

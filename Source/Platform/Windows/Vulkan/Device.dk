@@ -209,13 +209,62 @@ QuaxelVulkan
     -long SubmitSerial
     -long CompletedSerial
     -long [2] SlotSerial
+    // Completed volume uploads keep their allocation and descriptor together.
+    // Bound both allocation count and actual Vulkan allocation bytes.
+    -VkStorage [16] VolumeStorageCache
+    -int VolumeStorageCount
+    -long VolumeStorageBytes
+    #long MaxVolumeStorageBytes = 33554432
+
+    -bool TakeVolumeStorage(long bytes, VkStorage& storage)
+    {
+        for i : VolumeStorageCount - 1; i >= 0; i-- {
+            if VolumeStorageCache[i].VolumeBytes != bytes { continue }
+            storage = VolumeStorageCache[i]
+            VolumeStorageBytes -= storage.AllocationBytes
+            VolumeStorageCount--
+            VolumeStorageCache[i] = VolumeStorageCache[VolumeStorageCount]
+            VkStorage empty
+            VolumeStorageCache[VolumeStorageCount] = empty
+            return true
+        }
+        return false
+    }
+
+    // Called only after the last submission that could read this storage is done.
+    -RecycleCompletedStorage(VkStorage& storage)
+    {
+        if storage.VolumeBytes > 0 && storage.AllocationBytes > 0 && VolumeStorageCount < VolumeStorageCache.Len && storage.AllocationBytes <= MaxVolumeStorageBytes - VolumeStorageBytes
+        {
+            VolumeStorageCache[VolumeStorageCount] = storage
+            VolumeStorageCount++
+            VolumeStorageBytes += storage.AllocationBytes
+            VkStorage empty
+            storage = empty
+        } else { ReleaseStorage(storage) }
+    }
+
+    -ReleaseVolumeStorageCache()
+    {
+        for i : 0; i < VolumeStorageCount; i++ {
+            VkStorage storage = VolumeStorageCache[i]
+            ReleaseStorage(storage)
+            VolumeStorageCache[i] = storage
+        }
+        VolumeStorageCount = 0
+        VolumeStorageBytes = 0
+    }
 
     -RetireStorage(VkStorage& storage)
     {
         if RetiredCount == Retired.Len && !WaitAllFrames() { return }
         // The frame being recorded will take the next serial.
         long serial = SubmitSerial + (FrameOpen ? 1 | 0)
-        if serial <= CompletedSerial || RetiredCount == Retired.Len {
+        if serial <= CompletedSerial {
+            RecycleCompletedStorage(storage)
+            return
+        }
+        if RetiredCount == Retired.Len {
             ReleaseStorage(storage)
             return
         }
@@ -233,7 +282,8 @@ QuaxelVulkan
         for i : 0; i < RetiredCount; i++ {
             if all || RetiredSerial[i] <= CompletedSerial {
                 VkStorage storage = Retired[i]
-                ReleaseStorage(storage)
+                if all { ReleaseStorage(storage) }
+                else { RecycleCompletedStorage(storage) }
             } else {
                 Retired[kept] = Retired[i]
                 RetiredSerial[kept] = RetiredSerial[i]
@@ -265,6 +315,7 @@ QuaxelVulkan
             TraceData.Clear()
             for slot : 0; slot < FramesInFlight; slot++ { TimingPending[slot] = false }
             ReleaseRetired(true)
+            ReleaseVolumeStorageCache()
             ReleaseMeshes()
             ReleaseTargets()
             ReleaseCompute()

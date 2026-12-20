@@ -4,6 +4,9 @@ VkStorage
     long Memory
     long Pool
     long Descriptor
+    long AllocationBytes
+    // Nonzero only for CPU-mappable volume payloads eligible for reuse.
+    long VolumeBytes
 }
 
 VkVolumeBuffers
@@ -125,6 +128,8 @@ QuaxelVulkan
     -int [4096] VolumeLow
     -int [4096] VolumeHigh
     -int [256] CasterRevisions
+    -int [256] CasterHandles
+    -int [256] PreviousCasterHandles
     -int [256] PreviousRevisions
     -int [4096] PreviousMatrices
     -long [256] PreviousBuffers
@@ -370,6 +375,7 @@ QuaxelVulkan
             alloc.memoryTypeIndex = FindMemoryType(requirements.memoryTypeBits, flags)
             if alloc.memoryTypeIndex < 0 || Vk.AllocateMemory(Device, &alloc, null, &storage.Memory) != 0 { return false }
         }
+        storage.AllocationBytes = requirements.vkSize
         if Vk.BindBufferMemory(Device, storage.Buffer, storage.Memory, 0) != 0 { return false }
         VkDescriptorPoolSize size
         VkDescriptorPoolCreateInfo pool
@@ -397,11 +403,17 @@ QuaxelVulkan
         if previous < 0 && Volumes.Count >= 4096 { return -1 }
         VkStorage storage
         long bytes = (long)words * 4
+        // Reuse only completed volume storage with the exact descriptor range.
         // Trace and shadow rays repeatedly read this grid. Prefer CPU-mappable VRAM.
-        if !CreatePreferredStorage(bytes, 0, 6, 1, storage) || Vk.MapMemory(Device, storage.Memory, 0, bytes, 0, &mapped) != 0 {
+        if !TakeVolumeStorage(bytes, storage) && !CreatePreferredStorage(bytes, 0, 6, 1, storage) {
             ReleaseStorage(storage)
             return -1
         }
+        if Vk.MapMemory(Device, storage.Memory, 0, bytes, 0, &mapped) != 0 {
+            ReleaseStorage(storage)
+            return -1
+        }
+        storage.VolumeBytes = bytes
         int replaced = previous < 0 ? (int)Volumes.Count | previous
         VolumeLow[replaced] = 0
         VolumeHigh[replaced] = 0
@@ -526,16 +538,18 @@ QuaxelVulkan
         params.Height = Extent.height
         params.StartX = (int)(left * (float)Extent.width)
         params.StartY = (int)(top * (float)Extent.height)
-        int endX = (int)(right * (float)Extent.width) + 1
-        int endY = (int)(bottom * (float)Extent.height) + 1
+        if params.StartX >= Extent.width || params.StartY >= Extent.height { return true }
+        // Edge groups wholly beyond the framebuffer return before reading or writing.
+        int endX = Math.Min(Extent.width, (int)(right * (float)Extent.width) + 1)
+        int endY = Math.Min(Extent.height, (int)(bottom * (float)Extent.height) + 1)
         params.Base = base
         params.Low = low
         params.High = high
         float [9] normals
         memcpy(&normals[0], axes, 36)
         for a : 0; a < 3; a++ { params.Axes[a] = PackNormal(normals[3 * a], normals[3 * a + 1], normals[3 * a + 2]) }
-        // A frame without windows has none to count.
-        params.Fade = (fade & 255) | ((fade >> 8) != 0 && SeeWindowCount > 0 ? ((SeeWindowCount << 8) | ((fade & 512) << 7)) | 0)
+        // A frame without windows has none to count. Bit 17 marks 3D HUD voxels.
+        params.Fade = (fade & 255) | ((fade & 0x300) != 0 && SeeWindowCount > 0 ? ((SeeWindowCount << 8) | ((fade & 512) << 7)) | 0) | (fade & 0x20000)
         if UiBound || EffectBound || LightBound {
             UiBound = false
             EffectBound = false
@@ -618,6 +632,7 @@ QuaxelVulkan
         Scene.Words[at+17] = actor ? 1 | 0
         Scene.Words[at+18] = VolumeLow[handle] // occupied bricks; shadow rays skip the rest
         Scene.Words[at+19] = VolumeHigh[handle]
+        CasterHandles[CasterCount] = handle
         CasterRevisions[CasterCount] = VolumeRevision[handle]
         CasterBuffers[CasterCount] = Volumes.Items[handle].Buffer
         CasterCount++
@@ -666,12 +681,14 @@ QuaxelVulkan
     -UpdateShadowWedges()
     {
         for c : 0; c < CasterCount; c++ {
-            bool changed = c >= PreviousCasters || PreviousBuffers[c] != CasterBuffers[c] || PreviousRevisions[c] != CasterRevisions[c]
+            // A completed buffer may be reused by another logical volume.
+            bool changed = c >= PreviousCasters || PreviousCasterHandles[c] != CasterHandles[c] || PreviousBuffers[c] != CasterBuffers[c] || PreviousRevisions[c] != CasterRevisions[c]
             int at = 528 + c * 20
             for k : 0; k < 16; k++ {
                 if PreviousMatrices[c * 16 + k] != Scene.Words[at + k] { changed = true }
             }
             memcpy(&PreviousMatrices[c * 16], &Scene.Words[at], 64)
+            PreviousCasterHandles[c] = CasterHandles[c]
             PreviousBuffers[c] = CasterBuffers[c]
             PreviousRevisions[c] = CasterRevisions[c]
             ChangedCasters[c] = changed

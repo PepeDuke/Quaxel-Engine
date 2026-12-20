@@ -519,6 +519,7 @@ QuaxelEngine
             item.Slot = -1
             item.Near = NearDepth(item.Clip)
             item.Fade = world.TraceFade(id, model)
+            if IsCameraChild(world, id, cameraNode) { item.Fade |= 0x20000 }
             TraceOrder += item
         }
         for slot : 0; slot < world.EffectSlotCount(); slot++ {
@@ -569,6 +570,18 @@ QuaxelEngine
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.FinishCommandBuffer)
         return QuaxelRenderer.EndFrame()
+    }
+
+    // Returns true when node is attached under the active camera (3D HUD).
+    -bool IsCameraChild(QuaxelWorld& world, int node, int camera)
+    {
+        if camera == 0 { return false }
+        int parent = world.ParentOf(node)
+        while parent != 0 {
+            if parent == camera { return true }
+            parent = world.ParentOf(parent)
+        }
+        return false
     }
 
     // Copies a volume to the GPU, in its steps: the GPU buffer, the copy, the bounds.

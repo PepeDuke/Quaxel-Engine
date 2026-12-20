@@ -1,0 +1,205 @@
+QuaxelTerrain
+{
+}
+T{
+    ClumpFallsBouncesSettlesToSleepAndWakesOnTerrainCarve()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)42
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+        T.AreEqual(terrain.PhysicsSolverIterations, 6)
+
+        int vol = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        T.IsTrue(vol >= 0)
+        for x : 0; x < 6; x++ | y : 0; y < 6; y++ | z : 0; z < 6; z++ {
+            world.SetVoxel(vol, x, y, z, 0x8a5a32)
+        }
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 start = vec3(0.0, groundY + 1.8, 0.0)
+        quat id
+        int idx = terrain.SpawnDebrisBody(world, vol, start, id, vox, 216, vec3(3.0 * vox, 3.0 * vox, 3.0 * vox), QuaxelDestructibleMaterial.Wood(), vec3(0.8, 0.5, 0.0), vec3(2.0, 0.5, -1.5))
+        T.IsTrue(idx >= 0)
+        T.IsFalse(terrain.PhysicsBodies[idx].Sleeping)
+
+        for step : 0; step < 180; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.PhysicsBodies[idx].Alive)
+        T.IsTrue(terrain.PhysicsBodies[idx].Sleeping)
+        vec3 settledPos = terrain.PhysicsBodies[idx].Position
+        T.IsTrue(settledPos.Y >= terrain.TerrainHeightAt(settledPos.X, settledPos.Z) - 0.05)
+
+        int col = terrain.ColumnAt(settledPos.X)
+        int row = terrain.ColumnAt(settledPos.Z)
+        int [] remY
+        int [] remC
+        for dx : -2; dx <= 2; dx++ {
+            for dz : -2; dz <= 2; dz++ {
+                terrain.CarveTerrainColumn(world, col + dx, row + dz, 5, 2, remY, remC)
+            }
+        }
+        terrain.StepPhysics(world, 1.0 / 60.0)
+        T.IsFalse(terrain.PhysicsBodies[idx].Sleeping)
+        for step : 0; step < 150; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.PhysicsBodies[idx].Position.Y < settledPos.Y - 0.2)
+        T.IsTrue(terrain.PhysicsBodies[idx].Sleeping)
+    }
+
+    DynamicBodiesCollideAndTransferMomentum()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)7
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        quat id
+
+        int vA = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        int vB = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        for x : 0; x < 6; x++ | y : 0; y < 6; y++ | z : 0; z < 6; z++ {
+            world.SetVoxel(vA, x, y, z, 0x996633)
+            world.SetVoxel(vB, x, y, z, 0x557799)
+        }
+        vec3 half = vec3(3.0 * vox, 3.0 * vox, 3.0 * vox)
+        QuaxelDestructibleMaterial stone = QuaxelDestructibleMaterial.Stone()
+        stone.Friction = 0.25
+        int a = terrain.SpawnDebrisBody(world, vA, vec3(-0.5, groundY + half.Y + 0.02, 0.0), id, vox, 216, half, stone, vec3(6.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        int b = terrain.SpawnDebrisBody(world, vB, vec3(0.0, groundY + half.Y + 0.02, 0.0), id, vox, 216, half, stone, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        T.IsTrue(a >= 0 && b >= 0)
+
+        for step : 0; step < 30; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+        }
+        T.IsTrue(terrain.PhysicsBodies[b].Position.X > 0.25)
+        T.IsTrue(terrain.PhysicsBodies[a].Position.X < terrain.PhysicsBodies[b].Position.X - half.X)
+    }
+
+    PoolEvictsSleepingBodyWhenAtCapacity()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)9
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        terrain.MaxPhysicsBodies = 2
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 half = vec3(2.0 * vox, 2.0 * vox, 2.0 * vox)
+        quat id
+
+        int v1 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        world.SetVoxel(v1, 1, 1, 1, 0xaaaaaa)
+        int b1 = terrain.SpawnDebrisBody(world, v1, vec3(0.0, groundY + half.Y, 0.0), id, vox, 8, half, QuaxelDestructibleMaterial.Wood(), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        int v2 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        world.SetVoxel(v2, 1, 1, 1, 0xbbbbbb)
+        int b2 = terrain.SpawnDebrisBody(world, v2, vec3(2.0, groundY + half.Y, 0.0), id, vox, 8, half, QuaxelDestructibleMaterial.Wood(), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        T.IsTrue(b1 >= 0 && b2 >= 0)
+        for step : 0; step < 60; step++ { terrain.StepPhysics(world, 1.0 / 60.0) }
+        T.AreEqual(terrain.SleepingBodyCount(), 2)
+
+        int volBefore = world.VolumeCount
+        int v3 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        T.IsTrue(v3 >= 0)
+        T.AreEqual(world.VolumeCount, volBefore)
+    }
+
+    GameplayBodySurvivesDebrisEvictionAndRespondsToPlayerPush()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)11
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        terrain.MaxPhysicsBodies = 2
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 half = vec3(3.0 * vox, 3.0 * vox, 3.0 * vox)
+        quat id
+
+        int vCrate = terrain.AcquireDebrisVolume(world, 6, 6, 6)
+        T.IsTrue(vCrate >= 0)
+        world.SetVoxel(vCrate, 2, 2, 2, 0x996633)
+        int crateSlot = terrain.SpawnGameplayBody(world, (uint32)70001, vCrate, vec3(1.0, groundY + half.Y, 0.0), id, vox, 216, half, QuaxelDestructibleMaterial.Wood(), (uint32)1)
+        T.IsTrue(crateSlot >= 0)
+        T.IsTrue(terrain.PhysicsBodies[crateSlot].Gameplay)
+
+        int vDebris = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        world.SetVoxel(vDebris, 1, 1, 1, 0x888888)
+        int d1 = terrain.SpawnDebrisBody(world, vDebris, vec3(3.0, groundY + 0.2, 0.0), id, vox, 8, vec3(0.12, 0.12, 0.12), QuaxelDestructibleMaterial.Wood(), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0))
+        T.IsTrue(d1 >= 0)
+
+        // Acquiring a 3rd debris volume must evict debris, NEVER the Gameplay = true crate.
+        int vDebris2 = terrain.AcquireDebrisVolume(world, 4, 4, 4)
+        T.IsTrue(vDebris2 >= 0)
+        T.IsTrue(terrain.FindGameplayBodySlot((uint32)70001) >= 0)
+
+        // Player walking east into the crate produces an east push impulse.
+        vec3 impulse
+        bool hit = terrain.ApplyPlayerPushToGameplayBody((uint32)70001, vec3(0.35, groundY, 0.0), vec3(4.0, 0.0, 0.0), 0.45, 1.0 / 60.0, impulse)
+        T.IsTrue(hit)
+        T.IsTrue(impulse.X > 0.0)
+    }
+
+    RubblePileSettlesToSleepWithoutTunneling()
+    {
+        QuaxelWorld world()
+        QuaxelTerrain terrain()
+        QuaxelTerrainConfig config
+        config.Seed = (uint)19
+        T.IsTrue(terrain.Configure(config))
+        T.IsTrue(terrain.Start(world, vec3(0.0, 0.0, 0.0)))
+
+        float vox = 0.0625
+        float groundY = terrain.TerrainHeightAt(0.0, 0.0)
+        vec3 half = vec3(2.5 * vox, 2.5 * vox, 2.5 * vox)
+        quat id
+        QuaxelDestructibleMaterial stone = QuaxelDestructibleMaterial.Stone()
+
+        for layer : 0; layer < 2; layer++ {
+            for gx : 0; gx < 4; gx++ {
+                for gz : 0; gz < 2; gz++ {
+                    int vol = terrain.AcquireDebrisVolume(world, 5, 5, 5)
+                    T.IsTrue(vol >= 0)
+                    for x : 0; x < 5; x++ | y : 0; y < 5; y++ | z : 0; z < 5; z++ {
+                        world.SetVoxel(vol, x, y, z, 0x807870)
+                    }
+                    vec3 pos = vec3(
+                        ((float)gx - 1.5) * (half.X * 2.15),
+                        groundY + half.Y + 0.05 + (float)layer * (half.Y * 2.2),
+                        ((float)gz - 0.5) * (half.Z * 2.15))
+                    vec3 vel = vec3(((float)gx - 1.5) * 0.4, 0.2, ((float)gz - 0.5) * 0.4)
+                    int slot = terrain.SpawnDebrisBody(world, vol, pos, id, vox, 125, half, stone, vel, vec3(0.5, 0.3, -0.4))
+                    T.IsTrue(slot >= 0)
+                }
+            }
+        }
+        T.AreEqual(terrain.ActiveBodyCount(), 16)
+
+        int maxContacts = 0
+        for step : 0; step < 300; step++ {
+            terrain.StepPhysics(world, 1.0 / 60.0)
+            if terrain.LastContactCount > maxContacts { maxContacts = terrain.LastContactCount }
+        }
+        T.IsTrue(maxContacts > 0)
+        T.AreEqual(terrain.SleepingBodyCount(), 16)
+        for i : 0; i < terrain.PhysicsBodies.Len; i++ {
+            if !terrain.PhysicsBodies[i].Alive { continue }
+            float gy = terrain.TerrainHeightAt(terrain.PhysicsBodies[i].Position.X, terrain.PhysicsBodies[i].Position.Z)
+            T.IsTrue(terrain.PhysicsBodies[i].Position.Y >= gy - 0.06)
+        }
+    }
+}

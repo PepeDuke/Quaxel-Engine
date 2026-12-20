@@ -1,0 +1,72 @@
+QuaxelWorld
+{
+}
+T{
+    RejectedAnimatorDoesNotChangeTheNodeOrItsVolume()
+    {
+        QuaxelWorld world
+        int volume = world.CreateVolume(1, 1, 1)
+        int animation = world.CreateAnimation()
+        world.AddAnimationClip(animation, "walk", true)
+        world.AddAnimationFrame(animation, volume, 250)
+        int node = world.CreateNode()
+        world.AttachAnimator(node, animation)
+        world.PlayClip(node, "walk")
+        world.AdvanceAnimations(0.125)
+        QuaxelAnimator valid = world.GetAnimator(node)
+        for index : 0; index < 8; index++ {
+            QuaxelAnimator invalid = valid
+            if index == 0 { invalid.Animation = -1 }
+            if index == 1 { invalid.Animation = 1 }
+            if index == 2 { invalid.Clip = -1 }
+            if index == 3 { invalid.Clip = 1 }
+            if index == 4 { invalid.Frame = -1 }
+            if index == 5 { invalid.Frame = 1 }
+            if index == 6 { invalid.Elapsed = -0.5 }
+            if index == 7 {
+                invalid.Speed = float.Max
+                invalid.Speed *= 2.0
+            }
+            T.IsFalse(world.ShowAnimator(node, invalid))
+            T.IsTrue(world.ShowsAnimator(node, valid))
+            T.AreEqual(world.VolumeOf(node), volume)
+        }
+        T.AreEqual(world.CurrentClipName(0), "")
+        valid.Clip = -1
+        T.AreEqual(world.ClipNameOf(valid), "")
+        valid.Clip = 1
+        T.AreEqual(world.ClipNameOf(valid), "")
+    }
+
+    PhaseAndSpeedRejectNonfiniteInputAndPreserveNegativeHolds()
+    {
+        QuaxelWorld world
+        int volume = world.CreateVolume(1, 1, 1)
+        int animation = world.CreateAnimation()
+        world.AddAnimationClip(animation, "walk", true)
+        world.AddAnimationFrame(animation, volume, 250)
+        world.AddAnimationClip(animation, "attack", false)
+        world.AddAnimationFrame(animation, volume, 500)
+        int node = world.CreateNode()
+        world.AttachAnimator(node, animation)
+        world.PlayClip(node, "walk")
+        QuaxelAnimator valid = world.GetAnimator(node)
+        QuaxelAnimator kept = valid
+        float infinite = float.Max
+        infinite *= 2.0
+        T.IsFalse(world.PlayClipAtPhase(node, "attack", infinite))
+        T.IsFalse(world.PlayOnAtPhase(kept, "attack", infinite - infinite))
+        T.IsFalse(world.SetAnimationSpeed(node, infinite))
+        T.IsTrue(world.ShowsAnimator(node, valid))
+        T.AreEqual(kept.Clip, valid.Clip)
+        T.AreEqual(kept.Entered, valid.Entered)
+        T.IsTrue(world.SetAnimationSpeed(node, -1.0))
+        kept.Speed = -1.0
+        T.IsTrue(world.ShowAnimator(node, kept))
+        world.AdvanceKept(kept, 1.0)
+        world.AdvanceAnimations(1.0)
+        T.IsTrue(world.ShowsAnimator(node, kept))
+        T.AreEqual(kept.Frame, 0)
+        T.AreEqual(kept.Elapsed, 0.0)
+    }
+}

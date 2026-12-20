@@ -49,10 +49,11 @@ QuaxelNoise
         return Fbm(seed, x, z, octaves) * 2.0 - 1.0
     }
 
-    // Division that rounds toward negative infinity, for positions left of zero.
+    // Division by a positive cell size, rounded toward negative infinity.
     int FloorDiv(int value, int divisor)
     {
-        return value >= 0 ? value / divisor | (value - divisor + 1) / divisor
+        // Keep the numerator representable even when value is int.Min.
+        return value >= 0 ? value / divisor | -1 - ((-1 - value) / divisor)
     }
 }
 T{
@@ -80,6 +81,25 @@ T{
         T.AreEqual(QuaxelNoise.FloorDiv(-1, 4), -1)
         T.AreEqual(QuaxelNoise.FloorDiv(-4, 4), -1)
         T.AreEqual(QuaxelNoise.FloorDiv(-5, 4), -2)
+    }
+
+    FloorDivKeepsIntegerLimitsInTheCorrectCell()
+    {
+        int [9] divisors = {1, 2, 3, 7, 16, 24, 64, 257, int.Max}
+        int [16] positions = {int.Min, int.Min + 1, int.Min + 2, int.Min + 63, -257, -129, -64, -2, -1, 0, 1, 7, 64, 255, int.Max - 1, int.Max}
+        for divisor : divisors {
+            for position : positions {
+                int cell = QuaxelNoise.FloorDiv(position, divisor)
+                // A position belongs to exactly one half-open integer cell.
+                long lower = (long)cell * (long)divisor
+                long upper = ((long)cell + 1) * (long)divisor
+                T.IsTrue(lower <= (long)position)
+                T.IsTrue((long)position < upper)
+            }
+        }
+        T.AreEqual(QuaxelNoise.FloorDiv(int.Min, 1), int.Min)
+        T.AreEqual(QuaxelNoise.FloorDiv(int.Min, 16), -134217728)
+        T.AreEqual(QuaxelNoise.FloorDiv(int.Min, int.Max), -2)
     }
 }
 

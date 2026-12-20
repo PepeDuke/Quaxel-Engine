@@ -98,6 +98,11 @@ The gameplay architecture uses an engine-owned main loop, a persistent game
 instance, and worlds composed of nodes and components.
 [World and ECS design](Docs/World.md)
 
+[Runtime system boundaries, scaling and validation](Docs/RuntimeSystems.md) describes
+the shared navigation, animation and physics services and their extension points.
+[Ravenford walking performance](Docs/RavenfordPerformance.md) records the measured
+Vulkan upload and lighting optimizations and their rendering checks.
+
 Games build their interface with Duck markup. The engine lays it out and draws
 it over the world. [User interface](Docs/Ui.md)
 

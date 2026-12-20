@@ -1,0 +1,133 @@
+// Playback uses metadata maintained by the animation authoring API.
+QuaxelVoxelAnimation
+{
+    bool HasFrame(int clip, int frame)
+    {
+        return clip >= 0 && clip < Clips.Len && frame >= 0 && frame < Clips[clip].FrameCount
+    }
+
+    // Visits only this frame's calls, preserving their authoring order.
+    CollectCalls(int node, int clip, int frame, QuaxelAnimationCall []& reached)
+    {
+        if !HasFrame(clip, frame) { return }
+        int index = Clips[clip].FirstFrame + frame
+        for at : Frames[index].FirstCall; at >= 0; at = Calls[at].Next {
+            QuaxelAnimationCall made
+            made.Node = node
+            made.Name = Calls[at].Name
+            made.Clip = Clips[clip].Name
+            made.Frame = frame
+            reached += made
+        }
+    }
+
+    // Total playback duration of a clip in seconds.
+    float ClipDuration(int clip)
+    {
+        if clip < 0 || clip >= Clips.Len { return 0.0 }
+        return Clips[clip].Duration
+    }
+
+    // Current playback position as a normalized fraction in [0, 1).
+    float NormalizedTime(QuaxelAnimator& animator)
+    {
+        if animator.Clip < 0 || animator.Clip >= Clips.Len { return 0.0 }
+        float total = ClipDuration(animator.Clip)
+        if total <= 0.0 { return 0.0 }
+        QuaxelVoxelClip target = Clips[animator.Clip]
+        if animator.Frame < 0 || animator.Frame >= target.FrameCount { return 0.0 }
+        float spent = Frames[target.FirstFrame + animator.Frame].StartSeconds
+        spent += Math.Max(0.0, animator.Elapsed)
+        return Math.Clamp(spent / total, 0.0, 0.999999)
+    }
+
+    // Positions the animator at normalized phase in [0, 1) without triggering past calls.
+    SeekNormalized(QuaxelAnimator& animator, float phase)
+    {
+        if animator.Clip < 0 || animator.Clip >= Clips.Len || !(phase >= -float.Max && phase <= float.Max) { return }
+        QuaxelVoxelClip target = Clips[animator.Clip]
+        if target.FrameCount <= 0 { return }
+        float total = ClipDuration(animator.Clip)
+        if total <= 0.0 {
+            animator.Frame = 0
+            animator.Elapsed = 0.0
+            return
+        }
+        float normalized = phase
+        if target.Looping {
+            normalized = Math.Mod(normalized, 1.0)
+            if normalized < 0.0 { normalized += 1.0 }
+        } else {
+            normalized = Math.Clamp(normalized, 0.0, 0.999999)
+        }
+        float remaining = normalized * total
+        for i : 0; i < target.FrameCount; i++ {
+            float held = Frames[target.FirstFrame + i].Seconds
+            if remaining < held || i + 1 == target.FrameCount {
+                animator.Frame = i
+                animator.Elapsed = Math.Min(remaining, held)
+                return
+            }
+            remaining -= held
+        }
+    }
+
+    // A clip that plays once stops on its last frame.
+    Advance(QuaxelAnimator& animator, float deltaSeconds)
+    {
+        QuaxelAnimationCall [] ignored
+        AdvanceTimeline(animator, deltaSeconds, 0, false, ignored)
+    }
+
+    // Advances as Advance does, adding the calls of every frame entered, the
+    // clip's first frame included, for the node.
+    AdvanceCalling(QuaxelAnimator& animator, float deltaSeconds, int node, QuaxelAnimationCall []& reached)
+    {
+        AdvanceTimeline(animator, deltaSeconds, node, true, reached)
+    }
+
+    // Silent and event-producing playback share all timing and transition rules.
+    -AdvanceTimeline(QuaxelAnimator& animator, float deltaSeconds, int node, bool collect, QuaxelAnimationCall []& reached)
+    {
+        if !animator.Playing { return }
+        if !HasFrame(animator.Clip, animator.Frame) {
+            animator.Playing = false
+            return
+        }
+        // Reject malformed time without corrupting an otherwise valid pose.
+        if !(deltaSeconds >= 0.0 && deltaSeconds <= float.Max) || !animator.ValidTime() { return }
+        float elapsed = animator.Elapsed
+        if animator.Speed > 0.0 {
+            elapsed += deltaSeconds * animator.Speed
+            if !(elapsed <= float.Max) { return }
+            float held = Frames[Clips[animator.Clip].FirstFrame + animator.Frame].Seconds
+            if elapsed >= held && elapsed - held (0.0)== elapsed { return }
+        }
+        if !animator.Entered {
+            animator.Entered = true
+            if collect { CollectCalls(node, animator.Clip, animator.Frame, reached) }
+        }
+        if animator.Speed <= 0.0 { return }
+        QuaxelVoxelClip clip = Clips[animator.Clip]
+        animator.Elapsed = elapsed
+        while animator.Elapsed >= Frames[clip.FirstFrame + animator.Frame].Seconds {
+            float held = Frames[clip.FirstFrame + animator.Frame].Seconds
+            float remaining = animator.Elapsed - held
+            // Even a finite delta can be too large for subtracting this frame
+            // to make progress. Never spin forever on malformed timing data.
+            if remaining (0.0)== animator.Elapsed { return }
+            if animator.Frame + 1 < clip.FrameCount {
+                animator.Frame++
+            } else {
+                if !clip.Looping {
+                    animator.Playing = false
+                    animator.Elapsed = 0.0
+                    return
+                }
+                animator.Frame = 0
+            }
+            animator.Elapsed = remaining
+            if collect { CollectCalls(node, animator.Clip, animator.Frame, reached) }
+        }
+    }
+}

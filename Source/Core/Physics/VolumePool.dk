@@ -1,0 +1,115 @@
+// Bounded reusable pool of QuaxelWorld volumes so dynamic voxel clumps never
+// leak GPU handles or approach Vulkan's 4096-volume limit.
+QuaxelVolumePool
+{
+    -int [] FreeVolumes
+    // A volume belongs to exactly one pool: 1 is leased, 2 is available.
+    // Keep ownership separate from the free stack to reject duplicate returns
+    // and foreign volumes without resetting someone else's live voxel data.
+    -int, int pair Leases
+    int Capacity = 160
+
+    // Borrows a volume configured to (width, height, depth), or -1 if pool is full.
+    int Acquire(QuaxelWorld& world, int width, int height, int depth)
+    {
+        if FreeVolumes.Len > 0 {
+            int vol = FreeVolumes[FreeVolumes.Len - 1]
+            if !world.ReconfigureVolume(vol, width, height, depth) { return -1 }
+            FreeVolumes--
+            Leases[vol] = 1
+            return vol
+        }
+        if Leases.Len >= Capacity { return -1 }
+        int created = world.CreateVolume(width, height, depth)
+        if created >= 0 { Leases += created : 1 }
+        return created
+    }
+
+    // Returns a volume slot to the pool for later reuse.
+    Release(QuaxelWorld& world, int volume)
+    {
+        if volume < 0 || ?Leases[volume] != 1 { return }
+        if !world.ResetVolume(volume) { return }
+        Leases[volume] = 2
+        FreeVolumes += volume
+    }
+
+    // Resets pool tracking when a brand-new QuaxelWorld is created.
+    ResetForNewWorld()
+    {
+        FreeVolumes.Clear()
+        Leases.Clear()
+    }
+}
+T{
+    FailedResizeKeepsTheAvailableVolume()
+    {
+        QuaxelWorld world()
+        QuaxelVolumePool pool()
+        pool.Capacity = 1
+        int volume = pool.Acquire(world, 4, 4, 4)
+        T.IsTrue(volume >= 0)
+        pool.Release(world, volume)
+        T.AreEqual(pool.Acquire(world, 0, 4, 4), -1)
+        T.AreEqual(pool.Acquire(world, 8, 2, 3), volume)
+        ivec3 cells = world.VolumeCells(volume)
+        T.AreEqual(cells.X, 8)
+        T.AreEqual(world.VolumeCount, 1)
+    }
+
+    DuplicateReturnCannotLeaseTheSameVolumeTwice()
+    {
+        QuaxelWorld world()
+        QuaxelVolumePool pool()
+        pool.Capacity = 2
+        int first = pool.Acquire(world, 2, 2, 2)
+        pool.Release(world, first)
+        pool.Release(world, first)
+        int reused = pool.Acquire(world, 2, 2, 2)
+        int second = pool.Acquire(world, 2, 2, 2)
+        T.AreEqual(reused, first)
+        T.IsTrue(second >= 0 && second != first)
+        T.AreEqual(pool.Acquire(world, 2, 2, 2), -1)
+        T.IsTrue(world.SetVoxel(reused, 0, 0, 0, 0x112233))
+        T.AreEqual(world.GetVoxel(second, 0, 0, 0), -1)
+    }
+
+    ForeignReturnsLeaveOtherVolumesIntact()
+    {
+        QuaxelWorld world()
+        QuaxelVolumePool pool()
+        int foreign = world.CreateVolume(2, 2, 2)
+        T.IsTrue(world.SetVoxel(foreign, 1, 1, 1, 0x556677))
+        pool.Release(world, foreign)
+        pool.Release(world, -1)
+        pool.Release(world, 9999)
+        T.AreEqual(world.GetVoxel(foreign, 1, 1, 1), 0x556677)
+        T.AreNotEqual(pool.Acquire(world, 2, 2, 2), foreign)
+    }
+
+    ResetForNewWorldForgetsOldLeases()
+    {
+        QuaxelWorld first()
+        QuaxelWorld second()
+        QuaxelVolumePool pool()
+        pool.Capacity = 1
+        int old = pool.Acquire(first, 2, 2, 2)
+        pool.Release(first, old)
+        pool.ResetForNewWorld()
+        int volume = pool.Acquire(second, 3, 3, 3)
+        T.AreEqual(volume, 0)
+        T.AreEqual(second.VolumeCount, 1)
+        T.AreEqual(pool.Acquire(second, 2, 2, 2), -1)
+    }
+
+    InvalidCreationDoesNotConsumeCapacity()
+    {
+        QuaxelWorld world()
+        QuaxelVolumePool pool()
+        pool.Capacity = 1
+        T.AreEqual(pool.Acquire(world, 4097, 2, 2), -1)
+        T.AreEqual(world.VolumeCount, 0)
+        T.AreEqual(pool.Acquire(world, 2, 2, 2), 0)
+    }
+}
+

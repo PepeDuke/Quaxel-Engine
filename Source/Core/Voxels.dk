@@ -144,7 +144,7 @@ QuaxelVoxelVolume
             }
         } else {
             if Words[cell] == 0 { OccupiedCounts[slot]++ }
-            Words[cell] = (rgb & 0xffffff) + 1
+            Words[cell] = ((rgb & 0xffffff) + 1) | (rgb & 0x04000000)
             Words[maskWord] |= bit
         }
         return true
@@ -180,7 +180,7 @@ QuaxelVoxelVolume
     // Grid size along axis 0 (X), 1 (Y) or 2 (Z), or 0 before Configure.
     int Cells(int axis) { return Words.Len < 3 ? 0 | Words[axis] }
 
-    // RGB in the low 24 bits, or -1 for an empty or outside cell.
+    // RGB in the low 24 bits (plus optional bit 26 emissive flag), or -1 for an empty or outside cell.
     int GetVoxel(int x, int y, int z)
     {
         if Words.Len == 0 || x < 0 || y < 0 || z < 0 || x >= Words[0] || y >= Words[1] || z >= Words[2] { return -1 }
@@ -188,7 +188,9 @@ QuaxelVoxelVolume
         int rows = (Words[1] + 7) / 8
         int offset = Words[3 + x / 8 + columns * (y / 8 + rows * (z / 8))]
         if offset == 0 { return -1 }
-        return Words[offset + MaskWords + (Spread(x) | (Spread(y) << 1) | (Spread(z) << 2))] - 1
+        int raw = Words[offset + MaskWords + (Spread(x) | (Spread(y) << 1) | (Spread(z) << 2))]
+        if raw == 0 { return -1 }
+        return ((raw & 0x01ffffff) - 1) | (raw & 0x04000000)
     }
 
     // Aligned Morton blocks of 1, 2, 4 or 8 voxels. Values: empty, mixed, solid.

@@ -111,7 +111,10 @@ QuaxelVoxelAnimation
     QuaxelVoxelAnimation Copy(int shift)
     {
         QuaxelVoxelAnimation made
-        for c : Clips { made.Clips += c }
+        for c : Clips {
+            made.Clips += c
+            made.ClipIndex += c.Name : (int)made.Clips.Len
+        }
         for f : Frames {
             QuaxelVoxelFrame moved = f
             moved.Volume = f.Volume + shift

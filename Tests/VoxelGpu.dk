@@ -71,6 +71,223 @@ QuaxelVulkan
     -float Green(uint color) { return (float)((color >> (uint)8) & (uint)255) }
 }
 T{
+    TraceDispatchClampsViewportEdgesAndKeepsOffsetPixels()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Voxel dispatch edges", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        QuaxelTestBrick brick = EmptyBrick()
+        for x : 0...7 | y : 0...7 { SetTestCell(brick, x, y, 7, 0x00ff00) }
+        int handle = UploadTestBrick(brick)
+        // This wall extends beyond the viewport, including the final pixel center.
+        float [16] matrix = {0.25, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
+        float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
+        T.IsTrue(BeginFrame(128, 128, null))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
+        T.AreEqual(TraceBatch[2], 128)
+        T.AreEqual(TraceBatch[3], 128)
+        T.AreEqual(TraceBatchCount, 1)
+        T.IsTrue(TraceVolume(handle, &matrix[0], 1.0, 0.0, 1.0, 1.0, &axes[0], 0))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 1.0, 1.0, 1.0, &axes[0], 0))
+        T.AreEqual(TraceBatchCount, 1)
+        long [4] at = {0, 127, 127 * 128, 127 + 127 * 128}
+        uint [4] pixels
+        T.IsTrue(ReadFrameWords(at, 4, pixels))
+        for i : 0; i < 4; i++ { T.AreEqual(pixels[i], (uint)0xff00ff00) }
+        // A nonzero start must still cover the last row/column without touching earlier pixels.
+        T.IsTrue(BeginFrame(128, 128, null))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.25, 0.125, 1.0, 1.0, &axes[0], 0))
+        at[0] = 31 + 16 * 128
+        at[1] = 32 + 15 * 128
+        at[2] = 32 + 16 * 128
+        at[3] = 127 + 127 * 128
+        T.IsTrue(ReadFrameWords(at, 4, pixels))
+        T.AreEqual(pixels[0], (uint)0xff182030)
+        T.AreEqual(pixels[1], (uint)0xff182030)
+        T.AreEqual(pixels[2], (uint)0xff00ff00)
+        T.AreEqual(pixels[3], (uint)0xff00ff00)
+        Stop()
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
+    TraceAoModesKeepCutAndNearPlaneOverrides()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Voxel AO modes", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        int [3] handles
+        for mode : 0; mode < handles.Len; mode++ {
+            // One solid brick, preceded by baked corners: every face has
+            // four fully occluded corners. Live and bright modes ignore them.
+            int [1556] words
+            words[0] = 8
+            words[1] = 8
+            words[2] = 8
+            words[3] = 1028
+            for i : 4; i < 1044; i++ { words[i] = -1 }
+            for i : 1044; i < words.Len; i++ { words[i] = ((mode << 24) | 0xffffff) + 1 }
+            void* mapped = null
+            handles[mode] = MapVolume(-1, (int)words.Len, mapped)
+            T.IsTrue(handles[mode] >= 0)
+            memcpy(mapped, &words[0], 6224)
+            UnmapVolume(handles[mode])
+        }
+        float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.75, 1.0}
+        float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
+        float [8] window = {0.0, 0.0, 2.0, 255.0, 0.25, 0.0, 0.0, 0.25}
+        long [4] at = {64 + 64 * 128, 16384 + 64 + 64 * 128, 0, 0}
+        for trial : 0; trial < 3; trial++ {
+            // An outside face uses its mode. Starting inside forces live AO;
+            // a see-through cut takes precedence over both mode and face.
+            matrix[14] = trial == 0 ? -0.75 | (trial == 1 ? 0.0 | -0.5)
+            SetSeeThroughWindows(&window[0], trial == 2 ? 1 | 0)
+            for mode : 0; mode < handles.Len; mode++ {
+                T.IsTrue(BeginFrame(128, 128, null))
+                T.IsTrue(TraceVolume(handles[mode], &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], trial == 2 ? 256 | 0))
+                uint [4] read
+                T.IsTrue(ReadFrameWords(at, 2, read))
+                int alpha = trial == 2 ? 153 | (trial == 1 || mode == 2 ? 102 | 255)
+                T.AreEqual(read[0] >> (uint)24, (uint)alpha)
+                T.AreEqual(read[0] & (uint)0xffffff, (uint)0xffffff)
+                T.AreEqual(read[1], trial == 1 ? (uint)0 | (uint)0x3e800000)
+            }
+        }
+        SetSeeThroughWindows(&window[0], 0)
+        Stop()
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
+    RecycledBuffersInvalidateShadowsForDifferentVolumeHandles()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Recycled caster identity", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        QuaxelTestBrick wall = EmptyBrick()
+        QuaxelTestBrick blocker = EmptyBrick()
+        QuaxelTestBrick empty = EmptyBrick()
+        for x : 0...7 | y : 0...7 {
+            SetTestCell(wall, x, y, 7, 0xffffff)
+            SetTestCell(blocker, x, y, 4, 0xffffff)
+        }
+        int receiver = UploadTestBrick(wall)
+        int caster = UploadTestBrick(blocker)
+        long originalBuffer = Volumes.Items[caster].Buffer
+        int originalRevision = VolumeRevision[caster]
+        float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
+        float [16] box = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 1.0}
+        float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
+        float [6] bounds = {0.0, 0.0, 0.0, 0.5, 0.5, 0.0625}
+        float [8] light = {0.0, 0.0, -0.125, 1.0, 0.0, 1.0, 0.0, 1.0}
+        float [16] dark
+        long [4] at = {RowAt(4.0) - 8, RowAt(4.0) + 8, 0, 0}
+        for trial : 0; trial < 2; trial++ {
+            if trial == 1 {
+                T.IsTrue(WaitAllFrames())
+                void* mapped = null
+                T.AreEqual(MapVolume(caster, 532, mapped), caster)
+                memcpy(mapped, &empty.Words[0], 2128)
+                UnmapVolume(caster)
+                int next = UploadTestBrick(empty)
+                T.IsTrue(next != caster)
+                T.AreEqual(Volumes.Items[next].Buffer, originalBuffer)
+                // Independent volumes may have equal revision counters. Make that
+                // collision explicit even if earlier tests reused these slot IDs.
+                VolumeRevision[next] = originalRevision
+                caster = next
+            }
+            T.IsTrue(BeginFrame(128, 128, null))
+            T.IsTrue(TraceVolume(receiver, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
+            T.IsTrue(AddBoundedShadowCaster(caster, &box[0], &bounds[0]))
+            T.IsTrue(AddPointLight(&light[0]))
+            T.IsTrue(LightVoxels(&matrix[0], &dark[0]))
+            T.IsTrue(ChangedCasters[0])
+            if trial == 1 { T.AreEqual(DirtyWedges[0], 3) }
+            uint [4] pixels
+            T.IsTrue(ReadFrameWords(at, 2, pixels))
+            for i : 0; i < 2; i++ {
+                if trial == 0 { T.AreEqual(Green(pixels[i]), 0.0) }
+                else { T.IsTrue(Green(pixels[i]) > 30.0) }
+            }
+        }
+        Stop()
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
+    ReplacedVolumeStorageWaitsForCompletionAndKeepsNewPixels()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Volume storage reuse", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        QuaxelTestBrick white = EmptyBrick()
+        QuaxelTestBrick green = EmptyBrick()
+        for x : 0...7 | y : 0...7 {
+            SetTestCell(white, x, y, 7, 0xffffff)
+            SetTestCell(green, x, y, 7, 0x00ff00)
+        }
+        int handle = UploadTestBrick(white)
+        T.IsTrue(handle >= 0)
+        long first = Volumes.Items[handle].Buffer
+        float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
+        float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
+        T.IsTrue(BeginFrame(128, 128, null))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
+        // These replacements cannot reuse a buffer referenced by the open frame.
+        void* mapped = null
+        T.AreEqual(MapVolume(handle, 532, mapped), handle)
+        memcpy(mapped, &green.Words[0], 2128)
+        UnmapVolume(handle)
+        long second = Volumes.Items[handle].Buffer
+        T.IsTrue(second != first)
+        T.AreEqual(MapVolume(handle, 532, mapped), handle)
+        memcpy(mapped, &green.Words[0], 2128)
+        UnmapVolume(handle)
+        long third = Volumes.Items[handle].Buffer
+        T.IsTrue(third != first && third != second)
+        T.AreEqual(VolumeStorageCount, 0)
+        long [4] at = {64 + 64 * 128, 0, 0, 0}
+        uint [4] pixels
+        T.IsTrue(ReadFrameWords(at, 1, pixels))
+        T.AreEqual(pixels[0], (uint)0xffffffff)
+        T.IsTrue(WaitAllFrames())
+        T.AreEqual(VolumeStorageCount, 2)
+        T.AreEqual(MapVolume(handle, 0, mapped), -1)
+        T.AreEqual(Volumes.Items[handle].Buffer, third)
+        T.AreEqual(VolumeStorageCount, 2)
+        T.AreEqual(MapVolume(handle, 532, mapped), handle)
+        T.IsTrue(Volumes.Items[handle].Buffer == first || Volumes.Items[handle].Buffer == second)
+        memcpy(mapped, &green.Words[0], 2128)
+        UnmapVolume(handle)
+        T.IsTrue(BeginFrame(128, 128, null))
+        T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
+        T.IsTrue(ReadFrameWords(at, 1, pixels))
+        T.AreEqual(pixels[0], (uint)0xff00ff00)
+        Stop()
+        T.AreEqual(VolumeStorageCount, 0)
+        T.AreEqual(VolumeStorageBytes, (long)0)
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
+    CompletedVolumeStorageCacheIsBoundedAndExactSize()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Bounded volume storage", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        int [19] handles
+        void* mapped = null
+        for i : 0; i < handles.Len; i++ {
+            handles[i] = MapVolume(-1, 532 + i, mapped)
+            T.IsTrue(handles[i] >= 0)
+            UnmapVolume(handles[i])
+        }
+        for i : 0; i < handles.Len; i++ {
+            // No old allocation has this descriptor size, so none may be reused.
+            T.AreEqual(MapVolume(handles[i], 600 + i, mapped), handles[i])
+            UnmapVolume(handles[i])
+            T.AreEqual(Volumes.Items[handles[i]].VolumeBytes, (long)(600 + i) * 4)
+        }
+        T.AreEqual(VolumeStorageCount, 16)
+        T.IsTrue(VolumeStorageBytes > 0 && VolumeStorageBytes <= MaxVolumeStorageBytes)
+        Stop()
+        T.AreEqual(VolumeStorageCount, 0)
+        T.AreEqual(VolumeStorageBytes, (long)0)
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
     UiBlendsRectanglesAndDrawsGlyphBits()
     {
         T.IsTrue(QuaxelPlatformBackend.OpenWindow("UI composite", 128, 128, false))
@@ -248,6 +465,54 @@ T{
             for i : 0; i < 2; i++ {
                 if trial == 0 || trial == 3 || trial == 6 || trial == 8 { T.AreEqual(Green(pixels[i]), 0.0) }
                 else { T.IsTrue(Green(pixels[i]) > 30.0) }
+            }
+        }
+        Stop()
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
+    SunCasterMasksKeepSparseBoundaryBitsAndPartialWorkgroups()
+    {
+        // Neither extent is divisible by the lighting workgroup size. The
+        // top-right gap also mixes background and receivers in one group.
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Sun caster masks", 127, 123, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        QuaxelTestBrick brick = EmptyBrick()
+        for x : 0...7 | y : 0...7 {
+            if x == 7 && y == 7 { continue }
+            SetTestCell(brick, x, y, 7, 0xffffff)
+            if y >= 4 { SetTestCell(brick, x, y, 5, 0xffffff) }
+        }
+        int handle = UploadTestBrick(brick)
+        T.IsTrue(handle >= 0)
+        float [16] matrix = {0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -0.5, 1.0}
+        float [16] identity = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0}
+        float [16] distant = identity
+        distant[12] = -1000.0
+        float [6] farBounds = {1000.0, 0.0, 0.0, 0.5, 0.5, 0.5}
+        float [6] bounds = {0.0, 0.0, 0.0, 0.5, 0.5, 0.5}
+        float [9] axes = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}
+        float [16] lighting = {0.0, 0.70710678, -0.70710678, 0.0, 1.0, 1.0, 1.0, 0.0, 0.2, 0.2, 0.2, 0.0, 0.2, 0.2, 0.2, 0.0}
+        int [6] skipped = {0, 1, 31, 32, 63, 255}
+        // Exercise both cached chunk masks and the exact global fallback.
+        for mode : 0; mode < 2; mode++ {
+            uint [4] reference
+            for trial : 0; trial < skipped.Len; trial++ {
+                T.IsTrue(BeginFrame(127, 123, null))
+                T.IsTrue(TraceVolume(handle, &matrix[0], 0.0, 0.0, 1.0, 1.0, &axes[0], 0))
+                for i : 0; i < skipped[trial]; i++ {
+                    T.IsTrue(AddBoundedShadowCaster(handle, &distant[0], &farBounds[0]))
+                }
+                if mode == 0 { T.IsTrue(AddBoundedShadowCaster(handle, &identity[0], &bounds[0])) }
+                else { T.IsTrue(AddShadowCaster(handle, &identity[0])) }
+                T.IsTrue(LightVoxels(&matrix[0], &lighting[0]))
+                long [4] at = {RowAt(0.5), RowAt(3.5), RowAt(6.5), RowAt(0.5) + Extent.width - 1 - Extent.width / 2}
+                uint [4] pixels
+                T.IsTrue(ReadFrameWords(at, 4, pixels))
+                if trial == 0 { reference = pixels }
+                else { for i : 0; i < 4; i++ { T.AreEqual(pixels[i], reference[i]) } }
+                T.IsTrue(Green(pixels[0]) > Green(pixels[1]) + 60.0)
+                T.IsTrue(Green(pixels[2]) > Green(pixels[1]) + 60.0)
             }
         }
         Stop()

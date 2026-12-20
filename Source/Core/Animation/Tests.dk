@@ -1,0 +1,314 @@
+QuaxelVoxelAnimation
+{
+}
+T{
+    IndexedClipNamesKeepInsertionIdsAcrossOneThousandClips()
+    {
+        QuaxelVoxelAnimation animation
+        string [10] digits = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+        for i : 0; i < 1000; i++ {
+            string label = digits[i / 100] + digits[(i / 10) % 10] + digits[i % 10]
+            T.IsTrue(animation.AddClip(label, true))
+            T.IsTrue(animation.AddFrame(i, 125))
+        }
+        for i : 999; i >= 0; i-- {
+            string label = digits[i / 100] + digits[(i / 10) % 10] + digits[i % 10]
+            T.AreEqual(animation.FindClip(label), i)
+            T.AreEqual(animation.ClipName(i), label)
+            T.IsFalse(animation.AddClip(label, false))
+        }
+        T.AreEqual(animation.ClipCount, 1000)
+        T.AreEqual(animation.FindClip("absent"), -1)
+        T.IsTrue(animation.AddClip("", false))
+        T.AreEqual(animation.FindClip(""), 1000)
+        T.IsTrue(animation.AddClip("歩く", true))
+        T.AreEqual(animation.FindClip("歩く"), 1001)
+        T.IsFalse(animation.AddClip("歩く", false))
+        T.IsTrue(animation.AddClip("Walk", true))
+        T.IsTrue(animation.AddClip("walk", false))
+        T.AreEqual(animation.FindClip("Walk"), 1002)
+        T.AreEqual(animation.FindClip("walk"), 1003)
+        T.AreEqual(animation.FindClip("WALK"), -1)
+    }
+
+    CallsKeepInsertionOrderAcrossInterleavedFramesAndClips()
+    {
+        QuaxelVoxelAnimation animation
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 100)
+        animation.AddFrame(1, 200)
+        animation.AddClip("attack", false)
+        animation.AddFrame(2, 300)
+        animation.AddCallAt(0, 1, "foot")
+        animation.AddCallAt(1, 0, "strike")
+        animation.AddCallAt(0, 0, "start")
+        animation.AddCallAt(0, 1, "dust")
+        animation.AddCall("finish")
+        QuaxelAnimationCall [] calls
+        animation.CollectCalls(7, 0, 1, calls)
+        T.AreEqual(calls.Len, 2)
+        T.AreEqual(calls[0].Name, "foot")
+        T.AreEqual(calls[1].Name, "dust")
+        T.AreEqual(calls[0].Node, 7)
+        T.AreEqual(calls[0].Clip, "walk")
+        T.AreEqual(calls[0].Frame, 1)
+        calls.Clear()
+        animation.CollectCalls(8, 1, 0, calls)
+        T.AreEqual(calls.Len, 2)
+        T.AreEqual(calls[0].Name, "strike")
+        T.AreEqual(calls[1].Name, "finish")
+    }
+
+    DurationAndPhaseTrackFramesAppendedAfterPlayback()
+    {
+        QuaxelVoxelAnimation animation
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 125)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animation.Advance(animator, 0.0625)
+        T.AreEqual(animation.NormalizedTime(animator), 0.5)
+        animation.AddFrame(1, 375)
+        T.AreEqual(animation.ClipDuration(0), 0.5)
+        T.AreEqual(animation.NormalizedTime(animator), 0.125)
+        animation.Advance(animator, 0.1875)
+        T.AreEqual(animator.Frame, 1)
+        T.AreEqual(animation.NormalizedTime(animator), 0.5)
+        animation.AddClip("attack", false)
+        animation.AddFrame(2, 250)
+        T.AreEqual(animation.ClipDuration(0), 0.5)
+        T.AreEqual(animation.ClipDuration(1), 0.25)
+    }
+
+    SilentAndCallingAdvanceShareEveryTimingRule()
+    {
+        for loop : 0; loop < 2; loop++ {
+            QuaxelVoxelAnimation animation
+            animation.AddClip("motion", loop == 1)
+            animation.AddFrame(0, 125)
+            animation.AddCall("first")
+            animation.AddFrame(1, 375)
+            animation.AddCall("second")
+            animation.AddFrame(2, 250)
+            animation.AddCall("third")
+            for speed : 0; speed < 4; speed++ {
+                QuaxelAnimator silent
+                silent.Playing = true
+                silent.Speed = (float)speed * 0.5
+                QuaxelAnimator calling = silent
+                QuaxelAnimationCall [] calls
+                for step : 0; step < 100; step++ {
+                    float dt = (float)(step % 5) * 0.0625
+                    animation.Advance(silent, dt)
+                    calls.Clear()
+                    animation.AdvanceCalling(calling, dt, 3, calls)
+                    T.AreEqual(silent.Frame, calling.Frame)
+                    T.IsTrue(silent.Elapsed (0.0)== calling.Elapsed)
+                    T.AreEqual(silent.Playing, calling.Playing)
+                    T.AreEqual(silent.Entered, calling.Entered)
+                }
+            }
+        }
+    }
+
+    InvalidAnimatorAndCollectionRequestsDoNotIndexStorage()
+    {
+        QuaxelVoxelAnimation animation
+        animation.AddClip("empty", true)
+        QuaxelAnimator animator
+        animator.Playing = true
+        QuaxelAnimationCall [] calls
+        animation.AdvanceCalling(animator, 1.0, 1, calls)
+        T.IsFalse(animator.Playing)
+        animation.AddFrame(0, 100)
+        for invalid : -1; invalid <= 1; invalid += 2 {
+            animator.Playing = true
+            animator.Clip = invalid
+            animation.Advance(animator, 1.0)
+            T.IsFalse(animator.Playing)
+            animator.Playing = true
+            animator.Clip = 0
+            animator.Frame = invalid
+            animation.Advance(animator, 1.0)
+            T.IsFalse(animator.Playing)
+            animation.CollectCalls(1, invalid, 0, calls)
+            animation.CollectCalls(1, 0, invalid, calls)
+        }
+        T.AreEqual(calls.Len, 0)
+    }
+
+    InvalidTimeIsIgnoredBeforeInitialCalls()
+    {
+        QuaxelVoxelAnimation animation
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 100)
+        animation.AddCall("step")
+        QuaxelAnimator animator
+        animator.Playing = true
+        QuaxelAnimationCall [] calls
+        animation.AdvanceCalling(animator, -1.0, 1, calls)
+        animation.AdvanceCalling(animator, 1.0e30, 1, calls)
+        float infinite = float.Max
+        infinite *= 2.0
+        animation.AdvanceCalling(animator, infinite, 1, calls)
+        animation.AdvanceCalling(animator, infinite - infinite, 1, calls)
+        T.IsFalse(animator.Entered)
+        T.AreEqual(animator.Elapsed, 0.0)
+        T.AreEqual(calls.Len, 0)
+        animation.AdvanceCalling(animator, 0.0, 1, calls)
+        T.IsTrue(animator.Entered)
+        T.AreEqual(calls.Len, 1)
+    }
+
+    AppendingCallsAfterPlaybackKeepsExistingFrameChains()
+    {
+        QuaxelVoxelAnimation animation
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 125)
+        animation.AddCall("first")
+        animation.AddFrame(1, 125)
+        QuaxelAnimator animator
+        animator.Playing = true
+        QuaxelAnimationCall [] calls
+        animation.AdvanceCalling(animator, 0.125, 1, calls)
+        T.AreEqual(calls.Len, 1)
+        animation.AddCallAt(0, 0, "late")
+        animation.AddCall("second")
+        calls.Clear()
+        animation.AdvanceCalling(animator, 0.25, 1, calls)
+        T.AreEqual(calls.Len, 3)
+        T.AreEqual(calls[0].Name, "first")
+        T.AreEqual(calls[1].Name, "late")
+        T.AreEqual(calls[2].Name, "second")
+    }
+
+    HundredsOfOtherFrameCallsStayOutOfTheReachedFrame()
+    {
+        QuaxelVoxelAnimation animation
+        animation.AddClip("crowd", true)
+        for frame : 0; frame < 1000; frame++ {
+            animation.AddFrame(frame, 125)
+            if frame != 500 { animation.AddCall("other") }
+        }
+        QuaxelAnimationCall [] calls
+        animation.CollectCalls(1, 0, 500, calls)
+        T.AreEqual(calls.Len, 0)
+        animation.AddCallAt(0, 500, "target")
+        animation.CollectCalls(1, 0, 500, calls)
+        T.AreEqual(calls.Len, 1)
+        T.AreEqual(calls[0].Name, "target")
+        T.AreEqual(animation.ClipDuration(0), 125.0)
+    }
+
+    ClipsAreFoundByNameAndMustBeUnique()
+    {
+        QuaxelVoxelAnimation animation()
+        T.IsTrue(animation.AddClip("idle", true))
+        T.IsTrue(animation.AddClip("walk", true))
+        T.IsFalse(animation.AddClip("idle", false))
+        T.AreEqual(animation.ClipCount, 2)
+        T.AreEqual(animation.FindClip("walk"), 1)
+        T.AreEqual(animation.FindClip("run"), -1)
+    }
+
+    FramesBelongToTheNewestClip()
+    {
+        QuaxelVoxelAnimation animation()
+        T.IsFalse(animation.AddFrame(5, 100))
+        animation.AddClip("a", true)
+        T.IsTrue(animation.AddFrame(5, 100))
+        animation.AddClip("b", true)
+        T.IsTrue(animation.AddFrame(6, 100))
+        T.IsTrue(animation.AddFrame(7, 100))
+        T.IsFalse(animation.AddFrame(8, 0))
+        T.AreEqual(animation.FrameCount(0), 1)
+        T.AreEqual(animation.FrameCount(1), 2)
+        T.AreEqual(animation.FrameVolume(1, 1), 7)
+    }
+
+    LoopingClipWrapsAndHonorsEachFrameDuration()
+    {
+        QuaxelVoxelAnimation animation()
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 250)
+        animation.AddFrame(1, 500)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animation.Advance(animator, 0.125)
+        T.AreEqual(animator.Frame, 0)
+        animation.Advance(animator, 0.125)
+        T.AreEqual(animator.Frame, 1)
+        animation.Advance(animator, 0.25)
+        T.AreEqual(animator.Frame, 1)
+        animation.Advance(animator, 0.25)
+        T.AreEqual(animator.Frame, 0)
+        T.IsTrue(animator.Playing)
+    }
+
+    OneLongStepCanCrossSeveralFrames()
+    {
+        QuaxelVoxelAnimation animation()
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 250)
+        animation.AddFrame(1, 250)
+        animation.AddFrame(2, 250)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animation.Advance(animator, 1.0)
+        T.AreEqual(animator.Frame, 1)
+        T.AreEqual(animator.Elapsed, 0.0)
+    }
+
+    OnceClipStopsOnItsLastFrame()
+    {
+        QuaxelVoxelAnimation animation()
+        animation.AddClip("attack", false)
+        animation.AddFrame(0, 250)
+        animation.AddFrame(1, 250)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animation.Advance(animator, 2.0)
+        T.AreEqual(animator.Frame, 1)
+        T.IsFalse(animator.Playing)
+        animation.Advance(animator, 2.0)
+        T.AreEqual(animator.Frame, 1)
+    }
+
+    SpeedScalesTimeAndZeroHolds()
+    {
+        QuaxelVoxelAnimation animation()
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 250)
+        animation.AddFrame(1, 250)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animator.Speed = 2.0
+        animation.Advance(animator, 0.125)
+        T.AreEqual(animator.Frame, 1)
+        animator.Speed = 0.0
+        animation.Advance(animator, 10.0)
+        T.AreEqual(animator.Frame, 1)
+    }
+
+    NormalizedTimeAndSeekPreservePhaseAcrossUnevenFrames()
+    {
+        QuaxelVoxelAnimation animation()
+        animation.AddClip("walk", true)
+        animation.AddFrame(0, 200)
+        animation.AddFrame(1, 300)
+        animation.AddFrame(2, 500)
+        T.IsTrue(Math.Abs(animation.ClipDuration(0) - 1.0) < 0.0001)
+        QuaxelAnimator animator
+        animator.Playing = true
+        animation.Advance(animator, 0.35)
+        T.AreEqual(animator.Frame, 1)
+        T.IsTrue(Math.Abs(animation.NormalizedTime(animator) - 0.35) < 0.001)
+        animation.SeekNormalized(animator, 0.75)
+        T.AreEqual(animator.Frame, 2)
+        T.IsTrue(Math.Abs(animator.Elapsed - 0.25) < 0.001)
+        // Wrapping a looping phase past 1.0 lands cleanly in the clip.
+        animation.SeekNormalized(animator, 1.1)
+        T.AreEqual(animator.Frame, 0)
+        T.IsTrue(Math.Abs(animator.Elapsed - 0.1) < 0.001)
+    }
+}

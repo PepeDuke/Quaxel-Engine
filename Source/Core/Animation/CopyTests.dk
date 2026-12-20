@@ -1,0 +1,51 @@
+QuaxelVoxelAnimation
+{
+}
+T{
+    CopiesPreserveTimingAndCallsWithoutSharingAuthoringState()
+    {
+        QuaxelVoxelAnimation original
+        original.AddClip("walk", true)
+        original.AddFrame(10, 125)
+        original.AddFrame(11, 375)
+        original.AddClip("attack", false)
+        original.AddFrame(12, 250)
+        original.AddCallAt(0, 1, "foot")
+        original.AddCallAt(1, 0, "strike")
+        original.AddCallAt(0, 1, "dust")
+        original.AddCallAt(0, 0, "start")
+        copied : original.Copy(100)
+        T.AreEqual(copied.FindClip("walk"), 0)
+        T.AreEqual(copied.FindClip("attack"), 1)
+        T.AreEqual(copied.FindClip("absent"), -1)
+        T.IsFalse(copied.AddClip("walk", false))
+        uint64 seed = (uint64)14695981039346656037
+        T.AreEqual(original.Fingerprint(seed, 10), copied.Fingerprint(seed, 110))
+        T.AreEqual(copied.ClipDuration(0), 0.5)
+        T.AreEqual(copied.ClipDuration(1), 0.25)
+        T.AreEqual(copied.FrameVolume(0, 1), 111)
+        QuaxelAnimator animator
+        animator.Playing = true
+        copied.SeekNormalized(animator, 0.5)
+        T.AreEqual(animator.Frame, 1)
+        T.AreEqual(copied.NormalizedTime(animator), 0.5)
+        original.AddCallAt(0, 1, "original")
+        copied.AddCallAt(0, 1, "copy")
+        QuaxelAnimationCall [] calls
+        copied.CollectCalls(1, 0, 1, calls)
+        T.AreEqual(calls.Len, 3)
+        T.AreEqual(calls[0].Name, "foot")
+        T.AreEqual(calls[1].Name, "dust")
+        T.AreEqual(calls[2].Name, "copy")
+        calls.Clear()
+        original.CollectCalls(1, 0, 1, calls)
+        T.AreEqual(calls.Len, 3)
+        T.AreEqual(calls[2].Name, "original")
+        copied.AddFrame(113, 250)
+        T.AreEqual(copied.ClipDuration(1), 0.5)
+        T.AreEqual(original.ClipDuration(1), 0.25)
+        copied.AddClip("copy-only", true)
+        T.AreEqual(copied.FindClip("copy-only"), 2)
+        T.AreEqual(original.FindClip("copy-only"), -1)
+    }
+}

@@ -1,0 +1,62 @@
+// A named call made when a clip reaches a frame, such as "footstep".
+// Frame counts across every clip of the animation.
+QuaxelFrameCall
+{
+    int Frame
+    string Name
+    // Next call on the same frame, in authoring order; -1 ends the chain.
+    int Next = -1
+}
+
+// A frame call a node reached, handed to QuaxelGameInstance.AnimationCall.
+QuaxelAnimationCall
+{
+    int Node
+    string Name
+    string Clip
+    // The frame within the clip.
+    int Frame
+}
+
+// One step of a clip: the volume to show and how long to hold it.
+QuaxelVoxelFrame
+{
+    int Volume
+    float Seconds
+    // Derived when the frame is appended; excluded from model fingerprints.
+    float StartSeconds
+    int FirstCall = -1
+    int LastCall = -1
+}
+
+// A named run of consecutive frames in its animation.
+QuaxelVoxelClip
+{
+    string Name
+    bool Looping
+    int FirstFrame
+    int FrameCount
+    // Sum of authored frame durations, maintained by AddFrame.
+    float Duration
+}
+
+// Plays clips of one animation on its node. Attach and control it through
+// QuaxelWorld. The engine advances it on every fixed step.
+QuaxelAnimator
+{
+    int Animation
+    int Clip
+    int Frame
+    float Elapsed // Seconds spent on the current frame.
+    float Speed = 1.0 // Zero or less holds the current frame.
+    bool Playing
+    // False until the current frame's calls have been made, so a clip's
+    // first frame makes its calls on the next advance.
+    bool Entered
+
+    // Negative speed is a valid hold; elapsed time must still describe a frame.
+    bool ValidTime()
+    {
+        return Elapsed >= 0.0 && Elapsed <= float.Max && Speed >= -float.Max && Speed <= float.Max
+    }
+}
