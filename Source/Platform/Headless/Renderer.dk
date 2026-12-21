@@ -43,6 +43,7 @@ QuaxelPlatformBackend
     }
     bool AddShadowCaster(int handle, void* boxFromWorld) { return false }
     bool LightVoxels(void* worldFromClip, void* lighting) { return false }
+    bool AddGroundMark(void* data) { return false }
 
     bool EnsureEffectPages(int pages) { return false }
     bool ResetEffect(int slot) { return false }

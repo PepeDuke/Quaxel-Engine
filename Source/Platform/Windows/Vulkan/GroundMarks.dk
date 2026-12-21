@@ -1,0 +1,116 @@
+// Push constants for Shaders/GroundMark.comp.
+VkGroundMarkParams
+{
+    float [16] Matrix
+    int Width
+    int Height
+    int Count
+    int Bgra
+}
+
+// One 64-byte ground mark record matching GroundMark in Shaders/GroundMark.comp.
+VkGroundMarkRecord
+{
+    uint [16] Words
+}
+
+QuaxelVulkan
+#{
+    #int MaxGroundMarks = 64
+    -long GroundMarkLayout
+    -long GroundMarkPipeline
+    -VkStorage GroundMarkStorage
+    -VkGroundMarkRecord [64] GroundMarkQueue
+    -int GroundMarkCount
+    -float [16] GroundMarkWorldFromClip
+    -int GroundMarkBgra
+    -bool GroundMarkHasView
+
+    -bool CreateGroundMarkPipeline()
+    {
+        VkStorage storage
+        if !CreateStorage((long)MaxGroundMarks * 64, 2, 1, storage) { return false }
+        GroundMarkStorage = storage
+        long [2] sets = {StorageLayout, StorageLayout}
+        VkPushConstantRange params
+        params.stageFlags = 32
+        params.vkSize = 80
+        VkPipelineLayoutCreateInfo layout
+        layout.setLayoutCount = 2
+        layout.pSetLayouts = &sets[0]
+        layout.pushConstantRangeCount = 1
+        layout.pPushConstantRanges = &params
+        if Vk.CreatePipelineLayout(Device, &layout, null, &GroundMarkLayout) != 0 { return false }
+        long shader = GroundMarkShaders.Compute(Device)
+        if shader == 0 { return false }
+        VkComputePipelineCreateInfo info
+        info.vkStage.vkStage = 32
+        info.vkStage.vkModule = shader
+        info.vkStage.pName = "main"
+        info.vkLayout = GroundMarkLayout
+        int result = Vk.CreateComputePipelines(Device, 0, 1, &info, null, &GroundMarkPipeline)
+        Vk.DestroyShaderModule(Device, shader, null)
+        return result == 0
+    }
+
+    -ReleaseGroundMarks()
+    {
+        VkStorage storage = GroundMarkStorage
+        ReleaseStorage(storage)
+        GroundMarkStorage = storage
+        Vk.DestroyPipeline(Device, GroundMarkPipeline, null)
+        Vk.DestroyPipelineLayout(Device, GroundMarkLayout, null)
+        GroundMarkPipeline = 0
+        GroundMarkLayout = 0
+        GroundMarkCount = 0
+        GroundMarkHasView = false
+    }
+
+    // Records the current frame's inverse view-projection and BGRA flag from LightVoxels.
+    -NoteGroundMarkView(void* worldFromClip, int bgra)
+    {
+        memcpy(&GroundMarkWorldFromClip[0], worldFromClip, 64)
+        GroundMarkBgra = bgra
+        GroundMarkHasView = true
+    }
+
+    bool AddGroundMark(void* data)
+    {
+        if GroundMarkPipeline == 0 { return false }
+        if GroundMarkCount >= MaxGroundMarks { return true }
+        memcpy(&GroundMarkQueue[GroundMarkCount].Words[0], data, 64)
+        GroundMarkCount++
+        return true
+    }
+
+    -FlushGroundMarks()
+    {
+        if GroundMarkCount <= 0 || GroundMarkPipeline == 0 || !GroundMarkHasView {
+            GroundMarkCount = 0
+            GroundMarkHasView = false
+            return
+        }
+        int count = GroundMarkCount
+        GroundMarkCount = 0
+        GroundMarkHasView = false
+        Vk.CmdUpdateBuffer(Command, GroundMarkStorage.Buffer, 0, (long)count * 64, &GroundMarkQueue[0].Words[0])
+        // transfer write -> compute read
+        MemoryBarrier(0x1000, 0x1000, 0x800, 0x20)
+        VkGroundMarkParams params
+        memcpy(&params.Matrix[0], &GroundMarkWorldFromClip[0], 64)
+        params.Width = Extent.width
+        params.Height = Extent.height
+        params.Count = count
+        params.Bgra = GroundMarkBgra
+        UiBound = false
+        EffectBound = false
+        LightBound = false
+        long [2] sets = {Output.Descriptor, GroundMarkStorage.Descriptor}
+        Vk.CmdBindDescriptorSets(Command, 1, GroundMarkLayout, 0, 2, &sets[0], 0, null)
+        Vk.CmdBindPipeline(Command, 1, GroundMarkPipeline)
+        Vk.CmdPushConstants(Command, GroundMarkLayout, 32, 0, 80, &params)
+        Vk.CmdDispatch(Command, (Extent.width + 7) / 8, (Extent.height + 7) / 8, 1)
+        // compute write -> UI compute read/write
+        MemoryBarrier(0x800, 0x40, 0x800, 0x60)
+    }
+}

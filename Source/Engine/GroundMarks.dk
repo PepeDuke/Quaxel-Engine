@@ -1,0 +1,85 @@
+// Data-driven in-world depth-tested floor telegraph / ground mark descriptors.
+// Marks project onto visible upward-facing floor surfaces using the voxel
+// G-buffer depth and normal, so objects in the scene (pillars, walls, bosses,
+// players) naturally occlude them.
+
+QuaxelGroundMarkShape : int
+#@{
+    Circle: 0,
+    Ring: 1,
+    Fan: 2,
+    Lane: 3
+}
+
+QuaxelGroundMarkFlags
+#{
+    #int Pull = 1
+    #int Outward = 2
+    #int Arrows = 4
+    #int RectLane = 8
+    #int NextHit = 16
+}
+
+QuaxelGroundMark
+{
+    QuaxelGroundMarkShape Shape = QuaxelGroundMarkShape.Circle
+    int Flags = 0
+    vec3 Origin
+    // For Fan: unit aim direction (XZ). For Lane: world-space end point.
+    vec3 End
+    float Radius = 1.0
+    float InnerRadius = 0.0
+    float HalfAngle = 0.0
+    float Charge = 0.0
+    float HeightTolerance = 1.25
+    // Display-encoded 0xAARRGGBB colors.
+    uint FillColor = 0x30198CE6
+    uint EdgeColor = 0xC547CFFF
+    uint GlintColor = 0xFFF9FFFF
+}
+
+// 64-byte GPU wire layout matching GroundMark in Shaders/GroundMark.comp.
+QuaxelGroundMarkPacket
+{
+    float OriginX
+    float OriginY
+    float OriginZ
+    float Radius
+    float EndX
+    float EndY
+    float EndZ
+    float InnerRadius
+    float Charge
+    float HalfAngle
+    float HeightTolerance
+    uint Meta
+    uint FillColor
+    uint EdgeColor
+    uint GlintColor
+    uint Pad
+}
+
+QuaxelGroundMarks
+#{
+    bool Submit(QuaxelGroundMark mark)
+    {
+        QuaxelGroundMarkPacket packet
+        packet.OriginX = mark.Origin.X
+        packet.OriginY = mark.Origin.Y
+        packet.OriginZ = mark.Origin.Z
+        packet.Radius = mark.Radius
+        packet.EndX = mark.End.X
+        packet.EndY = mark.End.Y
+        packet.EndZ = mark.End.Z
+        packet.InnerRadius = mark.InnerRadius
+        packet.Charge = mark.Charge
+        packet.HalfAngle = mark.HalfAngle
+        packet.HeightTolerance = mark.HeightTolerance
+        packet.Meta = ((uint)mark.Shape & (uint)255) | (((uint)mark.Flags & (uint)255) << 8)
+        packet.FillColor = mark.FillColor
+        packet.EdgeColor = mark.EdgeColor
+        packet.GlintColor = mark.GlintColor
+        packet.Pad = (uint)0
+        return QuaxelRenderer.AddGroundMark(&packet)
+    }
+}

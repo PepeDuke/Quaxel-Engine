@@ -53,6 +53,7 @@ QuaxelPlatformBackend
     }
     bool AddShadowCaster(int handle, void* boxFromWorld) { return QuaxelVulkan.AddShadowCaster(handle, boxFromWorld) }
     bool LightVoxels(void* worldFromClip, void* lighting) { return QuaxelVulkan.LightVoxels(worldFromClip, lighting) }
+    bool AddGroundMark(void* data) { return QuaxelVulkan.AddGroundMark(data) }
 
     bool EnsureEffectPages(int pages) { return QuaxelVulkan.EnsureEffectPages(pages) }
     bool ResetEffect(int slot) { return QuaxelVulkan.ResetEffect(slot) }

@@ -3215,8 +3215,9 @@ QuaxelTerrain
         float colMinZ = (float)wRow * Cell
         float colMaxZ = colMinZ + Cell
         // Edited volumes include replicated damage and undrawn server breaks.
+        // Allow walking over chopped stumps and smashed prop bases up to ~0.69 units.
         bool edited = Placements[placement].ShownVolume >= 0 || Placements[placement].Broken >= 0
-        float minY = groundY + (edited ? 3.0 * Cell | FlatProp)
+        float minY = groundY + (edited ? 5.5 * Cell | FlatProp)
         float maxY = groundY + maxHeight
         int vx0 = cells.X
         int vx1 = -1
@@ -3244,6 +3245,8 @@ QuaxelTerrain
         vz0 = Math.Max(0, vz0 - 1)
         vz1 = Math.Min(cells.Z - 1, vz1 + 1)
         if vx0 > vx1 || vy0 > vy1 || vz0 > vz1 { return false }
+        int solidCount = 0
+        int needSolid = edited ? 3 | 1
         for vz : vz0; vz <= vz1; vz++ {
             for vy : vy0; vy <= vy1; vy++ {
                 for vx : vx0; vx <= vx1; vx++ {
@@ -3255,7 +3258,8 @@ QuaxelTerrain
                     vec3 uvw = vec3(((float)vx + 0.5) / (float)cells.X - 0.5, ((float)vy + 0.5) / (float)cells.Y - 0.5, ((float)vz + 0.5) / (float)cells.Z - 0.5)
                     vec3 cellW = vec3(volModel * vec4(uvw, 1.0))
                     if cellW.X >= colMinX && cellW.X <= colMaxX && cellW.Z >= colMinZ && cellW.Z <= colMaxZ && cellW.Y >= minY && cellW.Y <= maxY {
-                        return true
+                        solidCount++
+                        if solidCount >= needSolid { return true }
                     }
                 }
             }

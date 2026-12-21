@@ -84,6 +84,7 @@ QuaxelVulkan
         if !FrameOpen { return Device != 0 }
         FrameOpen = false
         FlushEffects()
+        FlushGroundMarks()
         FlushUi()
         FlushTraceBatch()
         GpuMark(8)

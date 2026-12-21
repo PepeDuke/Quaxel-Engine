@@ -174,7 +174,7 @@ QuaxelVulkan
         info.vkLayout = ComputeLayout
         int result = Vk.CreateComputePipelines(Device, 0, 1, &info, null, &ComputePipeline)
         Vk.DestroyShaderModule(Device, shader, null)
-        return result == 0 && CreateUiPipeline() && CreateEffectPipelines() && CreateLightPipeline()
+        return result == 0 && CreateUiPipeline() && CreateEffectPipelines() && CreateLightPipeline() && CreateGroundMarkPipeline()
     }
 
     -bool CreateLightPipeline()
@@ -291,6 +291,7 @@ QuaxelVulkan
     -ReleaseCompute()
     {
         ReleaseLightProfile()
+        ReleaseGroundMarks()
         ReleaseEffects()
         VkStorage scene = SceneStorage
         ReleaseStorage(scene)
@@ -782,6 +783,7 @@ QuaxelVulkan
         params.Height = Extent.height
         params.Srgb = Format == 50 || Format == 43 ? 1 | 0
         params.Bgra = Format == 50 || Format == 44 ? 1 | 0
+        NoteGroundMarkView(worldFromClip, params.Bgra)
         params.Lights = LightCount
         params.Casters = CasterCount
         UiBound = false

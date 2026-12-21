@@ -2,6 +2,12 @@ QuaxelTerrainModuleRules
 {
     // A once-only landmark the player should cross on the way to another.
     int OnWayTo = -1
+    // Minimum number of intermediate clearings between this stop and OnWayTo
+    // (0 allows adjacent; 2 requires at least 2 zones between them).
+    int MinGap
+    // When true, this stop must be a true cut-vertex bottleneck (removing it
+    // disconnects OnWayTo from spawn, with no bypass loop around it).
+    bool Funnel
 }
 
 QuaxelTerrainLayout
@@ -51,6 +57,7 @@ QuaxelTerrain
             }
             int junction = -1
             int destination = -1
+            int minSteps = Math.Max(1, stop.MinGap + 1)
             for i : order {
                 if i == SpawnSite || Layout.Sites[i].Module != 0 || !Fits(i, via, stop) { continue }
                 int depth = Layout.Sites[i].Depth
@@ -61,21 +68,25 @@ QuaxelTerrain
                 int beyond = 0
                 for d : without { if d < 0 { beyond++ } }
                 for j : order {
-                    if j == SpawnSite || j == i || Layout.Sites[j].Module != 0 || viaDepth[j] <= 0 { continue }
+                    if j == SpawnSite || j == i || Layout.Sites[j].Module != 0 || viaDepth[j] < minSteps { continue }
+                    if stop.Funnel && without[j] >= 0 { continue }
                     if depth + viaDepth[j] != Layout.Sites[j].Depth || !Fits(j, target, end) { continue }
                     float dx = Layout.Sites[i].X - Layout.Sites[j].X
                     float dz = Layout.Sites[i].Z - Layout.Sites[j].Z
                     if Math.Hypot(dx, dz) < Math.Max(stop.MinRadius, Layout.Sites[i].Radius) + Math.Max(end.MinRadius, Layout.Sites[j].Radius) { continue }
-                    int score = (without[j] < 0 ? 10000 | 0) + beyond * 8 + (ports >= 3 ? 100 | 0)
-                    if j == preferred { score += 100000 }
-                    score -= (depth - stop.MinDepth) * 30 + Math.Abs(viaDepth[j] - 3) * 6
+                    int score = (without[j] < 0 ? 10000 | 0) + beyond * 8 + (stop.MaxPorts > 2 && ports >= 3 ? 100 | 0)
+                    if j == preferred { score += 10 }
+                    score -= (depth - stop.MinDepth) * 30 + Math.Abs(viaDepth[j] - Math.Max(3, minSteps)) * 8
                     if score <= best { continue }
                     best = score
                     junction = i
                     destination = j
                 }
             }
-            if junction < 0 { continue }
+            if junction < 0 {
+                if stop.Funnel || stop.MinGap > 0 { wanted[via] = 0 }
+                continue
+            }
             Layout.Sites[junction].Module = via
             Layout.Sites[junction].Radius = Math.Max(Layout.Sites[junction].Radius, stop.MinRadius)
             Layout.Sites[destination].Module = target

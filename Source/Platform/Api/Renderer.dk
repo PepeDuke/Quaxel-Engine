@@ -70,6 +70,9 @@ QuaxelRenderer
     }
     bool AddShadowCaster(int handle, void* boxFromWorld) { return QuaxelPlatformBackend.AddShadowCaster(handle, boxFromWorld) }
     bool LightVoxels(void* worldFromClip, void* lighting) { return QuaxelPlatformBackend.LightVoxels(worldFromClip, lighting) }
+    // Queues one 64-byte in-world depth-tested ground mark (4 x vec4) for the
+    // current frame. Rendered onto floor surfaces after lighting and before UI.
+    bool AddGroundMark(void* data) { return QuaxelPlatformBackend.AddGroundMark(data) }
 
     // GPU effects. Each effect owns a slot in a persistent page buffer of eight
     // slots. Create pages before opening the frame; the rest is recorded into

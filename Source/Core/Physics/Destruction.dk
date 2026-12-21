@@ -1285,7 +1285,32 @@ QuaxelTerrain
         }
 
         QuaxelVolumeBounds remaining = TightOf(world, activeVol)
-        if !remaining.Occupied {
+        bool empty = !remaining.Occupied
+        // Collapse tiny stray crumbs left on a shattered prop so it cleanly
+        // clears its footprint instead of lingering as a few pixels.
+        if !empty && placement >= 0 && Placements[placement].Prop {
+            int left = 0
+            for rz : remaining.Low.Z; rz < remaining.High.Z && left <= 12; rz++ {
+                for ry : remaining.Low.Y; ry < remaining.High.Y && left <= 12; ry++ {
+                    for rx : remaining.Low.X; rx < remaining.High.X && left <= 12; rx++ {
+                        if VoxelOf(world, activeVol, rx, ry, rz) >= 0 { left++ }
+                    }
+                }
+            }
+            if left <= 12 {
+                for rz : remaining.Low.Z; rz < remaining.High.Z; rz++ {
+                    for ry : remaining.Low.Y; ry < remaining.High.Y; ry++ {
+                        for rx : remaining.Low.X; rx < remaining.High.X; rx++ {
+                            if VoxelOf(world, activeVol, rx, ry, rz) >= 0 {
+                                SetVoxelOf(world, activeVol, rx, ry, rz, -1)
+                            }
+                        }
+                    }
+                }
+                empty = true
+            }
+        }
+        if empty {
             outBecameEmpty = true
             if node != 0 {
                 world.StopEffectsOnNode(node)

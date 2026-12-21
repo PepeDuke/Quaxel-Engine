@@ -87,6 +87,7 @@ QuaxelVulkan
         FrameOpen = false
         if ComputeFrame {
             FlushEffects()
+            FlushGroundMarks()
             FlushUi()
             GpuMark(8)
             CopyVoxelFrame()
