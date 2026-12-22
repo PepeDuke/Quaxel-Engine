@@ -1826,9 +1826,13 @@ not byte buffers.)
 * A bit-level `BitWriter`/`BitReader` with quantization and varints (plain
   Duck library code in Quaxel, no language change).
 * A fast non-crypto hash (xxHash-style) in Duck for state and chunk hashes.
-* Server-side WebTransport (HTTP/3) for web clients: no Duck work is needed
-  if a separate **gateway** process (for example built on quiche or msquic)
-  terminates WebTransport and forwards datagrams to the game server over UDP.
+* Server-side WebTransport (HTTP/3) for web clients: **done** (2026-12-22). The
+  game server takes browsers itself through `QuaxelWebGateway`
+  (`Source/Net/Server/WebGateway.dk`) with `--web-port`, `--web-cert`,
+  `--web-key` and one `--web-origin` per page allowed to connect. A browser's
+  packets then go the same way as UDP ones, encrypted a second time by our own
+  channel with the pinned server key, and limits count its real IP. A packet too
+  big for one datagram goes as two (`Source/Core/WebFraming.dk`).
 
 ---
 
@@ -1965,9 +1969,8 @@ Sections above describe what is done; this is what isn't.
   needs a new client build; there's no list of keys or servers.
 - **The pepper can't be rotated** without every player logging in again
   under a re-hash scheme that doesn't exist yet.
-- **The Terms of Service address** is a placeholder
-  (`HellfeatherAccountKeys.TermsUrl`); there is no page yet, and acceptance
-  isn't stored with a version or date beyond the account's creation time.
+- **The Terms of Service address** is `HellfeatherAccountKeys.TermsUrl`, a page
+  in `Hellfeather/Web`. Acceptance isn't stored with a version or date beyond the account's creation time.
 - **Typing follows a US keyboard layout** (virtual-key codes, not the
   system's text input), so other layouts type the wrong symbols. Pasting
   isn't supported.
@@ -2097,9 +2100,53 @@ without the `.env` file too.
   written in turn to two copies; a crash during a write keeps the last good
   copy. A registration that can't be saved is undone.
 
+### A key for every connection (2026-12-22)
+
+- The server makes a new X25519 key for each connection and forgets its
+  secret half at once. The session's keys come from that one and the pinned
+  one together (`QuaxelSessionCipher`), so the pinned key, if it is ever
+  stolen, opens nothing that was recorded before.
+- `ConnectAccept` carries the one-time public key and a 16-byte proof made
+  with the pinned key. A client that finds it wrong stays unconnected and
+  sends nothing. The client ignores a second `ConnectAccept`, which would
+  have started its replay protection over. Protocol 4: older games must update.
+- Tests: `QuaxelSessionCipher` in `Quaxel.dkp`, and
+  `EveryConnectionHasItsOwnKeyAndASwappedOneIsRefused` in `Quaxel.Loopback.dkp`.
+
+### Finding out who has an account (2026-12-22)
+
+- One address is told "email taken" 5 times a day and "user name taken" 20
+  times in 15 minutes. Then every registration from it gets `TooManyAttempts`,
+  whether the email is taken or not.
+- A name without an account locks after 5 wrong passwords like a real one
+  (`QuaxelAccountGhost`), so `Locked` says nothing either.
+- Emails aren't confirmed yet, so anyone can register one that isn't theirs.
+
+### The login window, for itch.io (2026-12-22)
+
+itch.io serves every game from one address, so another game there can read
+what is typed into ours. With `--shared-storage` the game has no form:
+
+1. It makes a random 32-byte code, tells the server over its own connection
+   (`QuaxelAccountCodec.Await`) and opens `https://hellfeather.net/login/`
+   (`Hellfeather/Web/login`) in a window.
+2. The page takes the code by `postMessage`, only from the page that opened it
+   and only from itch.io's game addresses. It sends the code and the form over
+   WebTransport to `/login` on the game server's web port (`LoginWindow.dk`),
+   which lets in only pages from `--login-origin`.
+3. The server checks the form like any other, by the window's own address, and
+   logs in the connection that waits with the code. Codes last 15 minutes and
+   work once. Neither page gets a token, and there is no kept login.
+
+What stays possible: a hostile game on itch.io can use the login while she
+plays, or open a window that only looks like ours. It never sees her password
+in the real one. The page may keep its opener, so nginx sends it
+`Cross-Origin-Opener-Policy: unsafe-none`; every other page has `same-origin`.
+Tests: `Tests/web_udp.py --only itch window`, live, and `QuaxelLoginWaiters`.
+
 ### Stay logged in (2026-12-21)
 
-- The login and register forms have a **Stay logged in** box. Ticked, an Ok
+- The login form has a **Stay logged in** box. Ticked, an Ok
   answer carries a random 32-byte token (`QuaxelAccountToken`), which the
   game keeps in `Saves/login.bin` with a hash of the server's address, port
   and key, so it only ever goes back to that server. On the next connect

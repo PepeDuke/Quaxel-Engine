@@ -68,6 +68,35 @@ QuaxelNet
         return outAddr.IsValid()
     }
 
+    // Whether this build connects to an https:// address (a browser) and not
+    // to an IP address and port. The browser looks names up itself.
+    bool ConnectsByUrl() { return QuaxelNetBackend.ConnectsByUrl() }
+
+    // For a development server: accept only the certificate with this SHA-256,
+    // whoever signed it. Browsers only; "" goes back to the usual check.
+    PinCertificate(string hash) { QuaxelNetBackend.PinCertificate(hash) }
+
+    // Looks a host name up in the background, one at a time: begin, then poll
+    // LookupStatus each frame (1 found, 0 still looking, -1 failed).
+    bool BeginLookup(string host) { return Length(host) > 0 && QuaxelNetBackend.BeginLookup(host) }
+
+    int LookupStatus() { return QuaxelNetBackend.LookupStatus() }
+
+    // The address the lookup found, with `port`.
+    bool LookupAddress(uint16 port, QuaxelNetAddress& outAddr)
+    {
+        outAddr.Family = (uint8)0
+        outAddr.Port = (uint16)0
+        uint8 family = (uint8)0
+        uint16 foundPort = (uint16)0
+        if !QuaxelNetBackend.LookupAddress(port, family, outAddr.Bytes, foundPort) { return false }
+        outAddr.Family = family
+        outAddr.Port = foundPort
+        return outAddr.IsValid()
+    }
+
+    EndLookup() { QuaxelNetBackend.EndLookup() }
+
     bool IsOpen()
     {
         return QuaxelNetBackend.IsOpen()
@@ -135,6 +164,7 @@ QuaxelNet
 
     Close()
     {
+        QuaxelNetBackend.EndLookup()
         QuaxelNetBackend.Close()
     }
 }

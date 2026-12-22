@@ -1,0 +1,332 @@
+// Players in a browser: WebTransport sessions next to the UDP socket. A page
+// can't send UDP, so the server also listens for HTTP/3 with a certificate,
+// and passes each session's datagrams on as if they had come from the player's
+// address. Everything after that is the same for both: the pinned handshake,
+// the encryption, the limits for each address and the accounts.
+
+QuaxelWebLink
+{
+    // 0 when the place is free.
+    int Session
+    // Counts who had this place, so a late reply never reaches the next one.
+    int Turn
+    QuaxelNetEndpoint From
+    double OpenedAt
+    QuaxelWebSplitter Splitter
+    QuaxelWebJoiner Joiner
+}
+
+QuaxelWebAddress
+#{
+    // A browser's address as the limits see it. False when it isn't one.
+    bool Read(string address, QuaxelNetEndpoint& outFrom)
+    {
+        UdpEndpoint at = Net.UdpAddress(address, 0)
+        if at.Family != 4 && at.Family != 6 { return false }
+        outFrom.Family = (uint8)at.Family
+        for i : 0; i < 16; i++ { outFrom.Address[i] = (uint8)at.Address[i] }
+        outFrom.Port = (uint16)0
+        return true
+    }
+}
+
+QuaxelWebGateway
+{
+    // The login page's sessions, on the same port (LoginWindow.dk).
+    QuaxelLoginWindow Logins
+    int MaxSessions = 256
+    // Sessions from one address, 0 for no limit.
+    int MaxPerAddress = 8
+    // A session without a connected player is closed after this many seconds.
+    double StrangerSeconds = 10.0
+    string Path = "/play"
+
+    int Accepted
+    int RefusedOrigin
+    int RefusedFull
+    int RefusedAddress
+    int BadFrames
+    int FailedSends
+
+    -HttpServer* Server :: null
+    -string CertificatePath = ""
+    -string KeyPath = ""
+    -string CertificateText = ""
+    -double CheckedAt
+    -string [] Origins
+    -QuaxelWebLink [] Links
+    -int Cursor
+
+    // Keeps the WebTransport runtime linked; sessions are used by their number.
+    -WebTransportSession* Touch(int session) { return Net.AcceptWebTransport(session) }
+
+    ~QuaxelWebGateway() { Stop() }
+
+    // Pages allowed to connect, as a browser names them: "https://example.com".
+    AllowOrigin(string origin) { Origins += origin }
+
+    bool IsRunning() { return Server != null }
+
+    // Listens with a PEM certificate and key. False leaves `why` saying why.
+    bool Start(string address, int port, string certificate, string key, string& why)
+    {
+        Stop()
+        if Origins.Len == 0 {
+            why = "no page is allowed to connect"
+            return false
+        }
+        server :: Http.ServeHttps((name)address, port, (name)certificate, (name)key)
+        if !server.IsListening() || !server.ServesHttp3() {
+            why = (string)server.Error()
+            if Length(why) == 0 { why = "the UDP port is taken" }
+            return false
+        }
+        // Nothing but the request for a session is ever sent here.
+        server.MaxBody((long)1024)
+        CertificatePath = certificate
+        KeyPath = key
+        CertificateText = ReadAll(certificate)
+        this.Server :: server
+        return true
+    }
+
+    int Port() { return Server ? Server.Port() | 0 }
+
+    // For a client that pins a development certificate.
+    string CertificateHash() { return Server ? (string)Server.CertificateHash() | "" }
+
+    Stop()
+    {
+        for i : 0; i < (int)Links.Len; i++ { CloseAt(i) }
+        Links.Clear()
+        Logins.Stop()
+        Server = null
+    }
+
+    int Count()
+    {
+        int open = 0
+        for link : Links {
+            if link.Session != 0 { open++ }
+        }
+        return open
+    }
+
+    // Once a tick: lets new players in, and closes sessions that ended or that
+    // no connected player uses.
+    Pump(QuaxelNetServer& peers, double nowSeconds)
+    {
+        if !Server { return }
+        for n : 0; n < 32 && Server.Waiting(); n++ {
+            request :: Server.Next()
+            if !request { break }
+            bool login = (string)request.Path() == Logins.Path
+            if !request.IsWebTransport() || (!login && (string)request.Path() != Path) {
+                request.Reply(404, "", "text/plain")
+                continue
+            }
+            QuaxelNetEndpoint from
+            string origin = (string)request.Header("origin")
+            string address = (string)request.Address()
+            int refusal = login ? Logins.Judge(origin, address, from) | Judge(origin, address, from)
+            if refusal != 0 {
+                request.Reply(refusal, "", "text/plain")
+                continue
+            }
+            int session = DuckWebNative.Accept(request.Session())
+            if session == 0 { continue }
+            if login { Logins.Add(session, from, nowSeconds) }
+            else { Add(session, from, nowSeconds) }
+        }
+        Logins.Pump(nowSeconds)
+        for i : 0; i < (int)Links.Len; i++ {
+            if Links[i].Session == 0 { continue }
+            bool ended = DuckWebNative.Status(Links[i].Session) < 0
+            bool stranger = nowSeconds - Links[i].OpenedAt > StrangerSeconds && peers.FindPeerByEndpoint(Links[i].From) < 0
+            if ended || stranger { CloseAt(i) }
+        }
+    }
+
+    // The next packet from any player, or 0 when none is waiting. Goes round
+    // the players, so one who floods can't keep the others waiting.
+    int Receive(QuaxelNetEndpoint& from, uint8 [1200]& packet, double nowSeconds)
+    {
+        int count = (int)Links.Len
+        uint8 [1500] frame
+        for tried : 0; tried < count; tried++ {
+            if Cursor >= count { Cursor = 0 }
+            int i = Cursor
+            Cursor++
+            if Links[i].Session == 0 { continue }
+            // Parts and bad frames give no packet: read on, a few at a time.
+            for n : 0; n < 8; n++ {
+                int got = DuckWebNative.Transfer(Links[i].Session, (byte*)&frame[0], 1500, 0)
+                if got == -3 {
+                    BadFrames++
+                    continue
+                }
+                if got < 0 { break }
+                int length = Links[i].Joiner.Take(frame, got, nowSeconds, packet)
+                if length > 0 {
+                    from = Links[i].From
+                    return length
+                }
+                if length < 0 { BadFrames++ }
+            }
+        }
+        return 0
+    }
+
+    // Sends a packet to a player who came by this gateway.
+    bool Send(QuaxelNetEndpoint to, uint8 [1200]& packet, int length)
+    {
+        int i = Find(to)
+        if i < 0 { return false }
+        uint8 [1500] first
+        uint8 [1500] second
+        int firstLength = 0
+        int secondLength = 0
+        int session = Links[i].Session
+        int frames = Links[i].Splitter.Split(packet, length, DuckWebNative.Limit(session), first, firstLength, second, secondLength)
+        bool sent = frames > 0 && DuckWebNative.Transfer(session, (byte*)&first[0], firstLength, 1) == firstLength
+        if sent && frames == 2 { sent = DuckWebNative.Transfer(session, (byte*)&second[0], secondLength, 1) == secondLength }
+        if !sent { FailedSends++ }
+        return sent
+    }
+
+    // Loads the certificate again after a renewal; call it now and then. New
+    // sessions use the new one, and nobody playing is disconnected. True when
+    // it changed.
+    bool RefreshCertificate(double nowSeconds)
+    {
+        if !Server || nowSeconds - CheckedAt < 60.0 { return false }
+        CheckedAt = nowSeconds
+        string text = ReadAll(CertificatePath)
+        if Length(text) == 0 || text == CertificateText { return false }
+        // Between the two files being replaced they don't match: tried again.
+        if !Server.Certificate((name)CertificatePath, (name)KeyPath) { return false }
+        CertificateText = text
+        return true
+    }
+
+    // 0 lets a session in, else the HTTP status that refuses it.
+    int Judge(string origin, string address, QuaxelNetEndpoint& outFrom)
+    {
+        bool allowed = false
+        for known : Origins {
+            if known == origin { allowed = true }
+        }
+        if !allowed {
+            RefusedOrigin++
+            return 403
+        }
+        if !QuaxelWebAddress.Read(address, outFrom) { return 400 }
+        int same = 0
+        int open = 0
+        for link : Links {
+            if link.Session == 0 { continue }
+            open++
+            if link.From.SameAddress(outFrom) { same++ }
+        }
+        if open >= MaxSessions {
+            RefusedFull++
+            return 503
+        }
+        if MaxPerAddress > 0 && same >= MaxPerAddress {
+            RefusedAddress++
+            return 429
+        }
+        return 0
+    }
+
+    // Gives a session its place. `Link` is the place and its turn, never 0.
+    Add(int session, QuaxelNetEndpoint from, double nowSeconds)
+    {
+        int place = -1
+        for i : 0; i < (int)Links.Len && place < 0; i++ {
+            if Links[i].Session == 0 { place = i }
+        }
+        if place < 0 {
+            QuaxelWebLink empty
+            place = (int)(Links += empty)
+        }
+        int turn = Links[place].Turn + 1
+        QuaxelWebLink fresh
+        fresh.Session = session
+        fresh.Turn = turn
+        fresh.From = from
+        fresh.From.Link = (uint32)turn * (uint32)1024 + (uint32)place + (uint32)1
+        fresh.OpenedAt = nowSeconds
+        Links[place] = fresh
+        Accepted++
+    }
+
+    int Find(QuaxelNetEndpoint to)
+    {
+        if to.Link == (uint32)0 { return -1 }
+        int place = (int)((to.Link - (uint32)1) % (uint32)1024)
+        if place >= (int)Links.Len || Links[place].Session == 0 || Links[place].From.Link != to.Link { return -1 }
+        return place
+    }
+
+    -CloseAt(int i)
+    {
+        if Links[i].Session != 0 { DuckWebNative.Close(Links[i].Session) }
+        Links[i].Session = 0
+    }
+
+    -string ReadAll(string path)
+    {
+        file source
+        if !source.Open(path) { return "" }
+        return source.ReadText()
+    }
+}
+T{
+    // Only the game's own page gets in, and an address only so often.
+    JudgesOriginAndAddress()
+    {
+        QuaxelWebGateway gate()
+        gate.AllowOrigin("https://play.example")
+        gate.MaxPerAddress = 2
+        gate.MaxSessions = 3
+        QuaxelNetEndpoint from
+        T.AreEqual(gate.Judge("https://evil.example", "192.0.2.1", from), 403)
+        T.AreEqual(gate.Judge("", "192.0.2.1", from), 403)
+        T.AreEqual(gate.Judge("https://play.example.evil.example", "192.0.2.1", from), 403)
+        T.AreEqual(gate.Judge("https://play.example", "nonsense", from), 400)
+        T.AreEqual(gate.Judge("https://play.example", "192.0.2.1", from), 0)
+        T.AreEqual((int)from.Address[0], 192)
+        gate.Add(-1, from, 0.0)
+        gate.Add(-2, from, 0.0)
+        T.AreEqual(gate.Judge("https://play.example", "192.0.2.1", from), 429)
+        T.AreEqual(gate.Judge("https://play.example", "192.0.2.2", from), 0)
+        gate.Add(-3, from, 0.0)
+        T.AreEqual(gate.Judge("https://play.example", "192.0.2.3", from), 503)
+        T.AreEqual(gate.Count(), 3)
+    }
+
+    // Two browsers behind one address are two players, but one address.
+    LinksTellPlayersApart()
+    {
+        QuaxelWebGateway gate()
+        gate.AllowOrigin("https://play.example")
+        QuaxelNetEndpoint from
+        T.AreEqual(gate.Judge("https://play.example", "192.0.2.1", from), 0)
+        gate.Add(-1, from, 0.0)
+        gate.Add(-2, from, 0.0)
+        QuaxelNetEndpoint a = from
+        QuaxelNetEndpoint b = from
+        a.Link = (uint32)1025
+        b.Link = (uint32)1026
+        T.AreEqual(gate.Find(a), 0)
+        T.AreEqual(gate.Find(b), 1)
+        T.IsFalse(a.Equals(b))
+        T.IsTrue(a.SameAddress(b))
+        T.IsFalse(a.Equals(from))
+        // Gone, and her place taken: her old link reaches nobody.
+        gate.Stop()
+        T.AreEqual(gate.Find(a), -1)
+        T.AreEqual(gate.Find(from), -1)
+    }
+}

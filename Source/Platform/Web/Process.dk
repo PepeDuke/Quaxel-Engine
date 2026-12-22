@@ -4,6 +4,8 @@ QuaxelProcessNative
 #{
     Exit(int code) {}
     int RunCommand(string command) { return -1 }
+    extern "C" int OpenPage(string url) = "qx_open_page"
+    extern "C" int OpenWindow(string url, string message) = "qx_open_popup"
     string ExecutablePath() { return "" }
     string Quote(string argument) { return Length(argument) > 0 ? argument | "\"\"" }
 }

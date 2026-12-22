@@ -7,6 +7,7 @@ QuaxelNetBackend
     -void* SocketHandle
     -void* ChannelHandle
     -void* BatchHandle
+    -void* LookupHandle
     -bool Opened
 
     -string ByteDecimal(uint8 value)
@@ -42,6 +43,9 @@ QuaxelNetBackend
     }
 
     bool SupportsNetworking() { return true }
+
+    bool ConnectsByUrl() { return false }
+    PinCertificate(string hash) {}
 
     bool Open(uint8 family, uint8 [16]& address, uint16 port)
     {
@@ -91,6 +95,40 @@ QuaxelNetBackend
         for i : 0; i < 16; i++ { outBytes[i] = (uint8)ep.Address[i] }
         outPort = (uint16)ep.Port
         return true
+    }
+
+    // Looks a host name up in the background. One lookup runs at a time; a new
+    // one replaces it.
+    bool BeginLookup(string host)
+    {
+        EndLookup()
+        LookupHandle = DuckNetNative.Lookup(host)
+        return LookupHandle != null
+    }
+
+    // 1 found, 0 still looking, -1 failed or none begun.
+    int LookupStatus() { return LookupHandle == null ? -1 | DuckNetNative.LookupStatus(LookupHandle) }
+
+    // The first IPv4 address found: the socket is bound to IPv4.
+    bool LookupAddress(uint16 port, uint8& outFamily, uint8 [16]& outBytes, uint16& outPort)
+    {
+        if LookupHandle == null { return false }
+        for i : 0; i < 32; i++ {
+            UdpEndpoint ep()
+            if DuckNetNative.LookupAddress(LookupHandle, i, (int)port, &ep) == 0 { return false }
+            if ep.Family != 4 { continue }
+            outFamily = (uint8)4
+            for b : 0; b < 16; b++ { outBytes[b] = (uint8)ep.Address[b] }
+            outPort = port
+            return true
+        }
+        return false
+    }
+
+    EndLookup()
+    {
+        if LookupHandle != null { DuckNetNative.LookupRelease(LookupHandle) }
+        LookupHandle = null
     }
 
     bool IsOpen() { return Opened && SocketHandle != null }

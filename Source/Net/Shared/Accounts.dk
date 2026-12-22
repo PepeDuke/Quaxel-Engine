@@ -47,7 +47,9 @@ QuaxelAccountResultCode : uint8
     UnknownServer,
     // A kept login (QuaxelAccountToken) the server no longer knows: it ran
     // out, was used already, or she logged out. Her password is needed again.
-    SessionExpired
+    SessionExpired,
+    // The login window's code: no game waits with it any more.
+    WindowExpired
 }
 
 // One field's bytes. Never longer than QuaxelAccountRules.MaxField.
@@ -144,6 +146,9 @@ QuaxelAccountRules
     #int MaxUserName = 20
     #int MinPassword = 8
     #int MaxPassword = 64
+    // Written as IsListed reads them: lower case, with 0 as o, 1 as i, 3 as e,
+    // 4 as a and 5 as s.
+    #string CommonWords = " abc password passwort passwords passw pass passpass mypassword heslo heslo heslicko qwerty qwertz qwertyuiop qwertzuiop qwertyui qwertzui qweqwe qweasd qweasdzxc qazwsx qazwsxedc iqaz iqazzwsx iqaz2wsx iq2wee4r iq2weear asdf asdfgh asdfghjk asdfghjkl asdasd asdasdasd zxcvbn zxcvbnm yxcvbnm abcd abcde abcdef abcdefgh abci abci2e abcabc letmein welcome welcomeback admin administrator adminadmin root rootroot master default guest changeme secret topsecret login iloveyou loveyou ilove lovely sunshine princess dragon monkey football baseball basketball hockey soccer superman batman spiderman starwars pokemon naruto minecraft fortnite roblox computer internet samsung google facebook trustnoi whatever freedom shadow michael jennifer jessica daniel charlie jordan ashley nicole andrew thomas martin tomas lucie michal veronika matrix killer hunter pepper ginger summer winter spring autumn cheese cookie chocolate flower butterfly hello hellohello helloworld test testtest testing tester user username gamer gaming player hellfeather hell feather blink fuckyou fuckoff "
 
     int Lower(int c) { return c >= 65 && c <= 90 ? c + 32 | c }
 
@@ -172,6 +177,53 @@ QuaxelAccountRules
             if c < 32 || c > 126 { return false }
         }
         return true
+    }
+
+    // Whether a password is one of those tried first by anyone guessing: a well
+    // known word or key row, with or without digits and symbols after it, one
+    // character over and over, or a plain run such as 12345678 or 87654321.
+    bool IsCommonPassword(QuaxelAccountField& f)
+    {
+        bool same = true
+        bool up = true
+        bool down = true
+        for i : 1; i < f.Length; i++ {
+            int step = (int)f.Bytes[i] - (int)f.Bytes[i - 1]
+            if step != 0 { same = false }
+            // 9 to 0 goes on, as on the keyboard.
+            if step != 1 && step != -9 { up = false }
+            if step != -1 && step != 9 { down = false }
+        }
+        if same || up || down { return true }
+        // The word without what follows it, with the usual letter swaps undone.
+        int end = f.Length
+        while end > 0 && !IsLetter((int)f.Bytes[end - 1]) { end-- }
+        if IsListed(f, f.Length) { return true }
+        return end >= 3 && f.Length - end <= 6 && IsListed(f, end)
+    }
+
+    -bool IsListed(QuaxelAccountField& f, int length)
+    {
+        string word = " "
+        for i : 0; i < length; i++ {
+            int c = Lower((int)f.Bytes[i])
+            if c == 32 { return false }
+            if c == 64 || c == 52 { c = 97 }
+            else if c == 48 { c = 111 }
+            else if c == 51 { c = 101 }
+            else if c == 36 || c == 53 { c = 115 }
+            else if c == 33 || c == 49 { c = 105 }
+            word = word + CharText(c)
+        }
+        word = word + " "
+        string list = QuaxelAccountRules.CommonWords
+        long size = Length(word)
+        for at : (long)0; at + size <= Length(list); at++ {
+            long k = (long)0
+            while k < size && CodeUnitAt(list, at + k) == CodeUnitAt(word, k) { k++ }
+            if k == size { return true }
+        }
+        return false
     }
 
     // An email: local@domain, at most 100 characters. The local part is 1 to
@@ -227,7 +279,7 @@ QuaxelAccountRules
     {
         if !ValidEmail(email) { return QuaxelAccountResultCode.BadEmail }
         if !ValidUserName(userName) { return QuaxelAccountResultCode.BadUserName }
-        if !ValidPassword(password) || password.SameAs(userName) { return QuaxelAccountResultCode.BadPassword }
+        if !ValidPassword(password) || password.SameAs(userName) || IsCommonPassword(password) { return QuaxelAccountResultCode.BadPassword }
         if password.Length != confirm.Length { return QuaxelAccountResultCode.PasswordsDiffer }
         for i : 0; i < password.Length; i++ {
             if password.Bytes[i] != confirm.Bytes[i] { return QuaxelAccountResultCode.PasswordsDiffer }
@@ -242,7 +294,7 @@ QuaxelAccountRules
         if code == QuaxelAccountResultCode.Ok { return "Welcome" }
         if code == QuaxelAccountResultCode.BadEmail { return "That email address isn't valid (at most 100 characters)" }
         if code == QuaxelAccountResultCode.BadUserName { return "User names are 3 to 20 letters, digits or _, starting with a letter" }
-        if code == QuaxelAccountResultCode.BadPassword { return "Passwords are 8 to 64 characters, not your user name" }
+        if code == QuaxelAccountResultCode.BadPassword { return "Passwords are 8 to 64 characters, not your user name or a common one" }
         if code == QuaxelAccountResultCode.PasswordsDiffer { return "The passwords don't match" }
         if code == QuaxelAccountResultCode.TermsNotAccepted { return "Please accept the Terms of Service" }
         if code == QuaxelAccountResultCode.UserNameTaken { return "That user name is taken" }
@@ -255,6 +307,7 @@ QuaxelAccountRules
         if code == QuaxelAccountResultCode.NotEncrypted { return "The connection isn't secure" }
         if code == QuaxelAccountResultCode.Malformed { return "The request was malformed" }
         if code == QuaxelAccountResultCode.UnknownServer { return "This server can't be verified, so your password wasn't sent" }
+        if code == QuaxelAccountResultCode.WindowExpired { return "The game isn't waiting for this login any more. Close this window and try again from the game" }
         if code == QuaxelAccountResultCode.SessionExpired { return "Your saved login ran out. Please log in again" }
         return "The server couldn't do that. Try again later"
     }
@@ -278,6 +331,9 @@ QuaxelAccountCodec
     #uint8 Resume = 3
     // Logging out: the server forgets the token, so it can't be used again.
     #uint8 Forget = 4
+    // The game waits to be logged in from the login window, which will show
+    // this code (LoginWindow.dk).
+    #uint8 Await = 5
 
     -bool PutField(uint8 [256]& buf, int& at, QuaxelAccountField& f, int max)
     {
@@ -396,10 +452,10 @@ QuaxelAccountCodec
         return GetRemember(buf, length, at, remember)
     }
 
-    // Resume and Forget: the kind, and the token's 32 bytes.
+    // Resume, Forget and Await: the kind, and the token's 32 bytes.
     int EncodeToken(uint8 kind, QuaxelAccountToken& token, uint8 [256]& outBuf)
     {
-        if kind != QuaxelAccountCodec.Resume && kind != QuaxelAccountCodec.Forget { return 0 }
+        if kind < QuaxelAccountCodec.Resume || kind > QuaxelAccountCodec.Await { return 0 }
         outBuf[0] = kind
         int at = 1
         if !PutToken(outBuf, at, token) { return 0 }
@@ -410,7 +466,7 @@ QuaxelAccountCodec
     {
         token.Wipe()
         if length != 33 || buf[0] != kind { return false }
-        if kind != QuaxelAccountCodec.Resume && kind != QuaxelAccountCodec.Forget { return false }
+        if kind < QuaxelAccountCodec.Resume || kind > QuaxelAccountCodec.Await { return false }
         int at = 1
         return GetToken(buf, length, at, token) && at == length
     }
@@ -481,6 +537,21 @@ T{
         longMail = longMail + ".com"
         f.Set(longMail)
         T.IsFalse(QuaxelAccountRules.ValidEmail(f))
+    }
+
+    CommonPasswordsAreRefused()
+    {
+        QuaxelAccountField f
+        string [] common = {"password", "Password1", "P@ssw0rd!", "passw0rd2024", "12345678", "1234567890", "87654321", "aaaaaaaa", "11111111", "qwertyuiop", "Qwerty123", "1q2w3e4r", "1qaz2wsx", "abc12345", "iloveyou", "hellfeather", "Hellfeather1", "asdfghjkl"}
+        for bad : common {
+            f.Set(bad)
+            T.IsTrue(QuaxelAccountRules.IsCommonPassword(f))
+        }
+        string [] fine = {"feathers and ash", "secret feathers", "password for ravens", "' OR 1=1; -- \"x\"", "tr0ub4dor&3xq", "k9$Lw2!pQz", "12345678x9", "ravenclawmoth7"}
+        for good : fine {
+            f.Set(good)
+            T.IsFalse(QuaxelAccountRules.IsCommonPassword(f))
+        }
     }
 
     RegistrationChecksEveryField()
@@ -564,6 +635,9 @@ T{
     // it still decodes, and a token goes there and back whole or not at all.
     KeptLoginsGoThereAndBack()
     {
+        // The login page knows these two by number (Hellfeather/Web/login/login.js).
+        T.AreEqual((int)QuaxelAccountResultCode.Ok, 0)
+        T.AreEqual((int)QuaxelAccountResultCode.WindowExpired, 18)
         QuaxelAccountField user
         QuaxelAccountField pass
         user.Set("Raven")

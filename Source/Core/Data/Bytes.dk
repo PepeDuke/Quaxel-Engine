@@ -233,6 +233,32 @@ QuaxelProcess
         return QuaxelProcessNative.RunCommand(command)
     }
 
+    // Opens a web page in the player's browser. Only https addresses of plain
+    // characters pass, so nothing can ride along into the system's shell.
+    bool OpenPage(string url) { return IsPlainPage(url, "https://") && QuaxelProcessNative.OpenPage(url) != 0 }
+
+    // In a browser: opens a page in a window of its own and, when that page
+    // asks, hands it a message nobody else can read. False when the browser
+    // blocked it, and outside a browser. A page on this computer may be http.
+    bool OpenWindow(string url, string message)
+    {
+        if !IsPlainPage(url, "https://") && !IsPlainPage(url, "http://127.0.0.1:") { return false }
+        return QuaxelProcessNative.OpenWindow(url, message) != 0
+    }
+
+    -bool IsPlainPage(string url, string start)
+    {
+        if Length(url) <= Length(start) { return false }
+        for i : (long)0; i < Length(url); i++ {
+            int c = (int)CodeUnitAt(url, i)
+            if i < Length(start) && c != (int)CodeUnitAt(start, i) { return false }
+            bool letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            // Digits and : / . - _
+            if !letter && !(c >= 48 && c <= 57) && c != 58 && c != 47 && c != 46 && c != 45 && c != 95 { return false }
+        }
+        return true
+    }
+
     // The full path of the running program, or "" where there is none.
     string ExecutablePath() { return QuaxelProcessNative.ExecutablePath() }
 

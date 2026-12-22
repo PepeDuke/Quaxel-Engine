@@ -22,7 +22,7 @@ runtime_methods = ["FS"]
 
 [modules.quaxel_platform]
 sources = ["Source/Platform/Api/**/*.dk"]
-depends = ["quaxel_platform_backend"]
+depends = ["quaxel_platform_backend", "quaxel_core"]
 
 [modules.quaxel_engine]
 sources = ["Source/Engine/**/*.dk", "Source/Platform/Web/AudioThread.dk"]
@@ -30,6 +30,7 @@ depends = ["quaxel_core", "quaxel_platform", "quaxel_net_shared"]
 
 [modules.quaxel_platform_backend]
 sources = ["Source/Platform/Web/Backend/*.dk"]
+depends = ["quaxel_core"]
 libraries = ["Source/Platform/Web/Browser.c"]
 
 [modules.quaxel_core]

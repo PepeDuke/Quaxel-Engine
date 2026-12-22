@@ -13,38 +13,42 @@ struct Params {
     pad: i32,
 }
 
+struct Page_1 {
+    words: array<atomic<i32>>,
+}
+
 @group(0) @binding(0)
-var<storage, read_write> unnamed: Page;
+var<storage, read_write> unnamed: Page_1;
 @group(0) @binding(1)
 var<uniform> pc: Params;
 var<private> gl_WorkGroupID_1: vec3<u32>;
 var<private> gl_LocalInvocationID_1: vec3<u32>;
 
-fn mortonCellvi3_(p: ptr<function, vec3<i32>>) -> i32 {
+fn mortonCell_u0028_vi3_u003b(p: ptr<function, vec3<i32>>) -> i32 {
     var bits: vec3<i32>;
 
     let _e90 = (*p);
     let _e93 = (*p);
     let _e100 = (*p);
-    bits = (((_e90 & vec3(1i)) | ((_e93 & vec3(2i)) << bitcast<vec3<u32>>(vec3(2i)))) | ((_e100 & vec3(4i)) << bitcast<vec3<u32>>(vec3(4i))));
+    bits = (((_e90 & vec3(1i)) | ((_e93 & vec3(2i)) << vec3<u32>(vec3(2i)))) | ((_e100 & vec3(4i)) << vec3<u32>(vec3(4i))));
     let _e108 = bits[0u];
     let _e110 = bits[1u];
     let _e115 = bits[2u];
-    return ((_e108 | (_e110 << bitcast<u32>(1i))) | (_e115 << bitcast<u32>(2i)));
+    return ((_e108 | (_e110 << u32(1i))) | (_e115 << u32(2i)));
 }
 
-fn brickOfvi3_(c: ptr<function, vec3<i32>>) -> i32 {
+fn brickOf_u0028_vi3_u003b(c: ptr<function, vec3<i32>>) -> i32 {
     var b: vec3<i32>;
 
     let _e90 = (*c);
-    b = (_e90 >> bitcast<vec3<u32>>(vec3(3i)));
+    b = (_e90 >> vec3<u32>(vec3(3i)));
     let _e95 = b[0u];
     let _e97 = b[1u];
     let _e99 = b[2u];
     return (_e95 + (8i * (_e97 + (8i * _e99))));
 }
 
-fn inGridvi3_(c_1: ptr<function, vec3<i32>>) -> bool {
+fn inGrid_u0028_vi3_u003b(c_1: ptr<function, vec3<i32>>) -> bool {
     var phi_240_: bool;
 
     let _e89 = (*c_1);
@@ -58,30 +62,30 @@ fn inGridvi3_(c_1: ptr<function, vec3<i32>>) -> bool {
     return _e96;
 }
 
-fn putVoxelvi3i1_(c_2: ptr<function, vec3<i32>>, rgb: ptr<function, i32>) {
+fn putVoxel_u0028_vi3_u003b_i1_u003b(c_2: ptr<function, vec3<i32>>, rgb: ptr<function, i32>) {
     var param: vec3<i32>;
     var param_1: vec3<i32>;
     var param_2: vec3<i32>;
 
     let _e93 = (*c_2);
     param = _e93;
-    let _e94 = inGridvi3_((&param));
+    let _e94 = inGrid_u0028_vi3_u003b((&param));
     if !(_e94) {
         return;
     }
     let _e97 = pc.base;
     let _e99 = (*c_2);
     param_1 = _e99;
-    let _e100 = brickOfvi3_((&param_1));
+    let _e100 = brickOf_u0028_vi3_u003b((&param_1));
     let _e104 = (*c_2);
     param_2 = (_e104 & vec3(7i));
-    let _e107 = mortonCellvi3_((&param_2));
-    let _e109 = (*rgb);
-    unnamed.words[((((_e97 + 515i) + (_e100 * 528i)) + 16i) + _e107)] = ((_e109 & 16777215i) + 1i);
+    let _e107 = mortonCell_u0028_vi3_u003b((&param_2));
+    let _e111 = (*rgb);
+    let _e114 = atomicMax((&unnamed.words[((((_e97 + 515i) + (_e100 * 528i)) + 16i) + _e107)]), ((_e111 & 16777215i) + 1i));
     return;
 }
 
-fn packRgbvf3_(v: ptr<function, vec3<f32>>) -> i32 {
+fn packRgb_u0028_vf3_u003b(v: ptr<function, vec3<f32>>) -> i32 {
     var c_3: vec3<i32>;
 
     let _e90 = (*v);
@@ -89,123 +93,123 @@ fn packRgbvf3_(v: ptr<function, vec3<f32>>) -> i32 {
     let _e96 = c_3[0u];
     let _e100 = c_3[1u];
     let _e105 = c_3[2u];
-    return (((_e96 << bitcast<u32>(16i)) | (_e100 << bitcast<u32>(8i))) | _e105);
+    return (((_e96 << u32(16i)) | (_e100 << u32(8i))) | _e105);
 }
 
-fn rgbOfi1_(c_4: ptr<function, i32>) -> vec3<f32> {
+fn rgbOf_u0028_i1_u003b(c_4: ptr<function, i32>) -> vec3<f32> {
     let _e89 = (*c_4);
     let _e94 = (*c_4);
     let _e99 = (*c_4);
-    return vec3<f32>(f32(((_e89 >> bitcast<u32>(16i)) & 255i)), f32(((_e94 >> bitcast<u32>(8i)) & 255i)), f32((_e99 & 255i)));
+    return vec3<f32>(f32(((_e89 >> u32(16i)) & 255i)), f32(((_e94 >> u32(8i)) & 255i)), f32((_e99 & 255i)));
 }
 
-fn scaleRgbi1f1_(c_5: ptr<function, i32>, f: ptr<function, f32>) -> i32 {
+fn scaleRgb_u0028_i1_u003b_f1_u003b(c_5: ptr<function, i32>, f: ptr<function, f32>) -> i32 {
     var param_3: i32;
     var param_4: vec3<f32>;
 
     let _e92 = (*c_5);
     param_3 = _e92;
-    let _e93 = rgbOfi1_((&param_3));
+    let _e93 = rgbOf_u0028_i1_u003b((&param_3));
     let _e94 = (*f);
     param_4 = (_e93 * _e94);
-    let _e96 = packRgbvf3_((&param_4));
+    let _e96 = packRgb_u0028_vf3_u003b((&param_4));
     return _e96;
 }
 
-fn pfi1_(i: ptr<function, i32>) -> f32 {
+fn pf_u0028_i1_u003b(i: ptr<function, i32>) -> f32 {
     let _e90 = pc.base;
     let _e92 = (*i);
-    let _e96 = unnamed.words[((_e90 + 295680i) + _e92)];
+    let _e96 = atomicLoad((&unnamed.words[((_e90 + 295680i) + _e92)]));
     return bitcast<f32>(_e96);
 }
 
-fn originCell() -> vec3<f32> {
+fn originCell_u0028_() -> vec3<f32> {
     var param_5: i32;
 
     param_5 = 7i;
-    let _e89 = pfi1_((&param_5));
+    let _e89 = pf_u0028_i1_u003b((&param_5));
     return vec3<f32>(32f, (64f * _e89), 32f);
 }
 
-fn toCellvf3_(local: ptr<function, vec3<f32>>) -> vec3<i32> {
+fn toCell_u0028_vf3_u003b(local: ptr<function, vec3<f32>>) -> vec3<i32> {
     var param_6: i32;
 
     let _e90 = (*local);
     param_6 = 6i;
-    let _e91 = pfi1_((&param_6));
-    let _e94 = originCell();
+    let _e91 = pf_u0028_i1_u003b((&param_6));
+    let _e94 = originCell_u0028_();
     return vec3<i32>(floor(((_e90 / vec3(_e91)) + _e94)));
 }
 
-fn cellIndexvi3_(c_6: ptr<function, vec3<i32>>) -> i32 {
+fn cellIndex_u0028_vi3_u003b(c_6: ptr<function, vec3<i32>>) -> i32 {
     let _e90 = (*c_6)[0u];
     let _e92 = (*c_6)[1u];
     let _e94 = (*c_6)[2u];
     return (_e90 + (64i * (_e92 + (64i * _e94))));
 }
 
-fn solidCellvi3_(c_7: ptr<function, vec3<i32>>) -> bool {
+fn solidCell_u0028_vi3_u003b(c_7: ptr<function, vec3<i32>>) -> bool {
     var param_7: vec3<i32>;
     var i_1: i32;
     var param_8: vec3<i32>;
 
     let _e92 = (*c_7);
     param_7 = _e92;
-    let _e93 = inGridvi3_((&param_7));
+    let _e93 = inGrid_u0028_vi3_u003b((&param_7));
     if !(_e93) {
         return false;
     }
     let _e95 = (*c_7);
     param_8 = _e95;
-    let _e96 = cellIndexvi3_((&param_8));
+    let _e96 = cellIndex_u0028_vi3_u003b((&param_8));
     i_1 = _e96;
     let _e98 = pc.base;
     let _e100 = i_1;
-    let _e106 = unnamed.words[((_e98 + 271104i) + (_e100 >> bitcast<u32>(5i)))];
+    let _e106 = atomicLoad((&unnamed.words[((_e98 + 271104i) + (_e100 >> u32(5i)))]));
     let _e107 = i_1;
-    return (((_e106 >> bitcast<u32>((_e107 & 31i))) & 1i) != 0i);
+    return (((_e106 >> u32((_e107 & 31i))) & 1i) != 0i);
 }
 
-fn solidAtvf3_(local_1: ptr<function, vec3<f32>>) -> bool {
+fn solidAt_u0028_vf3_u003b(local_1: ptr<function, vec3<f32>>) -> bool {
     var param_9: vec3<f32>;
     var param_10: vec3<i32>;
 
     let _e91 = (*local_1);
     param_9 = _e91;
-    let _e92 = toCellvf3_((&param_9));
+    let _e92 = toCell_u0028_vf3_u003b((&param_9));
     param_10 = _e92;
-    let _e93 = solidCellvi3_((&param_10));
+    let _e93 = solidCell_u0028_vi3_u003b((&param_10));
     return _e93;
 }
 
-fn hashu1_(x: ptr<function, u32>) -> u32 {
+fn hash_u0028_u1_u003b(x: ptr<function, u32>) -> u32 {
     let _e89 = (*x);
     let _e92 = (*x);
-    (*x) = (_e92 ^ (_e89 >> bitcast<u32>(16i)));
+    (*x) = (_e92 ^ (_e89 >> u32(16i)));
     let _e94 = (*x);
     (*x) = (_e94 * 2146121005u);
     let _e96 = (*x);
     let _e99 = (*x);
-    (*x) = (_e99 ^ (_e96 >> bitcast<u32>(15i)));
+    (*x) = (_e99 ^ (_e96 >> u32(15i)));
     let _e101 = (*x);
     (*x) = (_e101 * 2221713035u);
     let _e103 = (*x);
     let _e106 = (*x);
-    (*x) = (_e106 ^ (_e103 >> bitcast<u32>(16i)));
+    (*x) = (_e106 ^ (_e103 >> u32(16i)));
     let _e108 = (*x);
     return _e108;
 }
 
-fn unitu1_(x_1: ptr<function, u32>) -> f32 {
+fn unit_u0028_u1_u003b(x_1: ptr<function, u32>) -> f32 {
     var param_11: u32;
 
     let _e90 = (*x_1);
     param_11 = _e90;
-    let _e91 = hashu1_((&param_11));
+    let _e91 = hash_u0028_u1_u003b((&param_11));
     return (f32((_e91 & 16777215u)) / 16777216f);
 }
 
-fn cellHashi1i1i1u1_(x_2: ptr<function, i32>, y: ptr<function, i32>, z: ptr<function, i32>, seed: ptr<function, u32>) -> u32 {
+fn cellHash_u0028_i1_u003b_i1_u003b_i1_u003b_u1_u003b(x_2: ptr<function, i32>, y: ptr<function, i32>, z: ptr<function, i32>, seed: ptr<function, u32>) -> u32 {
     var param_12: u32;
 
     let _e93 = (*seed);
@@ -213,18 +217,18 @@ fn cellHashi1i1i1u1_(x_2: ptr<function, i32>, y: ptr<function, i32>, z: ptr<func
     let _e99 = (*y);
     let _e104 = (*z);
     param_12 = (((_e93 ^ (bitcast<u32>((_e94 + 1024i)) * 73856093u)) ^ (bitcast<u32>((_e99 + 1024i)) * 19349663u)) ^ (bitcast<u32>((_e104 + 1024i)) * 83492791u));
-    let _e109 = hashu1_((&param_12));
+    let _e109 = hash_u0028_u1_u003b((&param_12));
     return _e109;
 }
 
-fn rfi1i1_(at: ptr<function, i32>, f_1: ptr<function, i32>) -> f32 {
+fn rf_u0028_i1_u003b_i1_u003b(at: ptr<function, i32>, f_1: ptr<function, i32>) -> f32 {
     let _e90 = (*at);
     let _e91 = (*f_1);
-    let _e95 = unnamed.words[(_e90 + _e91)];
+    let _e95 = atomicLoad((&unnamed.words[(_e90 + _e91)]));
     return bitcast<f32>(_e95);
 }
 
-fn rvi1i1_(at_1: ptr<function, i32>, f_2: ptr<function, i32>) -> vec3<f32> {
+fn rv_u0028_i1_u003b_i1_u003b(at_1: ptr<function, i32>, f_2: ptr<function, i32>) -> vec3<f32> {
     var param_13: i32;
     var param_14: i32;
     var param_15: i32;
@@ -236,45 +240,45 @@ fn rvi1i1_(at_1: ptr<function, i32>, f_2: ptr<function, i32>) -> vec3<f32> {
     param_13 = _e96;
     let _e97 = (*f_2);
     param_14 = _e97;
-    let _e98 = rfi1i1_((&param_13), (&param_14));
+    let _e98 = rf_u0028_i1_u003b_i1_u003b((&param_13), (&param_14));
     let _e99 = (*f_2);
     let _e101 = (*at_1);
     param_15 = _e101;
     param_16 = (_e99 + 1i);
-    let _e102 = rfi1i1_((&param_15), (&param_16));
+    let _e102 = rf_u0028_i1_u003b_i1_u003b((&param_15), (&param_16));
     let _e103 = (*f_2);
     let _e105 = (*at_1);
     param_17 = _e105;
     param_18 = (_e103 + 2i);
-    let _e106 = rfi1i1_((&param_17), (&param_18));
+    let _e106 = rf_u0028_i1_u003b_i1_u003b((&param_17), (&param_18));
     return vec3<f32>(_e98, _e102, _e106);
 }
 
-fn mixRgbi1i1f1_(a: ptr<function, i32>, b_1: ptr<function, i32>, t: ptr<function, f32>) -> i32 {
+fn mixRgb_u0028_i1_u003b_i1_u003b_f1_u003b(a: ptr<function, i32>, b_1: ptr<function, i32>, t: ptr<function, f32>) -> i32 {
     var param_19: i32;
     var param_20: i32;
     var param_21: vec3<f32>;
 
     let _e94 = (*a);
     param_19 = _e94;
-    let _e95 = rgbOfi1_((&param_19));
+    let _e95 = rgbOf_u0028_i1_u003b((&param_19));
     let _e96 = (*b_1);
     param_20 = _e96;
-    let _e97 = rgbOfi1_((&param_20));
+    let _e97 = rgbOf_u0028_i1_u003b((&param_20));
     let _e98 = (*t);
     param_21 = mix(_e95, _e97, vec3(clamp(_e98, 0f, 1f)));
-    let _e102 = packRgbvf3_((&param_21));
+    let _e102 = packRgb_u0028_vf3_u003b((&param_21));
     return _e102;
 }
 
-fn pii1_(i_2: ptr<function, i32>) -> i32 {
+fn pi_u0028_i1_u003b(i_2: ptr<function, i32>) -> i32 {
     let _e90 = pc.base;
     let _e92 = (*i_2);
-    let _e96 = unnamed.words[((_e90 + 295680i) + _e92)];
+    let _e96 = atomicLoad((&unnamed.words[((_e90 + 295680i) + _e92)]));
     return _e96;
 }
 
-fn staini1_(at_2: ptr<function, i32>) {
+fn stain_u0028_i1_u003b(at_2: ptr<function, i32>) {
     var seconds: f32;
     var param_22: i32;
     var age: f32;
@@ -338,23 +342,23 @@ fn staini1_(at_2: ptr<function, i32>) {
     var param_61: i32;
 
     param_22 = 35i;
-    let _e150 = pfi1_((&param_22));
+    let _e150 = pf_u0028_i1_u003b((&param_22));
     seconds = max(0.01f, _e150);
     let _e152 = (*at_2);
     param_23 = _e152;
     param_24 = 6i;
-    let _e153 = rfi1i1_((&param_23), (&param_24));
+    let _e153 = rf_u0028_i1_u003b_i1_u003b((&param_23), (&param_24));
     age = _e153;
     param_25 = 36i;
-    let _e154 = pii1_((&param_25));
+    let _e154 = pi_u0028_i1_u003b((&param_25));
     param_26 = 37i;
-    let _e155 = pii1_((&param_26));
+    let _e155 = pi_u0028_i1_u003b((&param_26));
     let _e156 = age;
     let _e157 = seconds;
     param_27 = _e154;
     param_28 = _e155;
     param_29 = (_e156 / (_e157 * 0.5f));
-    let _e160 = mixRgbi1i1f1_((&param_27), (&param_28), (&param_29));
+    let _e160 = mixRgb_u0028_i1_u003b_i1_u003b_f1_u003b((&param_27), (&param_28), (&param_29));
     rgb_1 = _e160;
     let _e161 = seconds;
     fadeFrom = (_e161 * 0.6f);
@@ -372,23 +376,23 @@ fn staini1_(at_2: ptr<function, i32>) {
     let _e174 = local_2;
     gone = _e174;
     let _e175 = (*at_2);
-    let _e179 = unnamed.words[(_e175 + 8i)];
+    let _e179 = atomicLoad((&unnamed.words[(_e175 + 8i)]));
     seed_1 = bitcast<u32>(_e179);
     param_30 = 6i;
-    let _e181 = pfi1_((&param_30));
+    let _e181 = pf_u0028_i1_u003b((&param_30));
     vs = _e181;
     let _e182 = (*at_2);
     param_31 = _e182;
     param_32 = 0i;
-    let _e183 = rvi1i1_((&param_31), (&param_32));
+    let _e183 = rv_u0028_i1_u003b_i1_u003b((&param_31), (&param_32));
     surface = _e183;
     let _e184 = (*at_2);
     param_33 = _e184;
     param_34 = 10i;
-    let _e185 = rvi1i1_((&param_33), (&param_34));
+    let _e185 = rv_u0028_i1_u003b_i1_u003b((&param_33), (&param_34));
     normal = _e185;
     let _e186 = (*at_2);
-    let _e190 = unnamed.words[(_e186 + 15i)];
+    let _e190 = atomicLoad((&unnamed.words[(_e186 + 15i)]));
     along = normalize(unpack4x8snorm(bitcast<u32>(_e190)).xyz);
     let _e195 = normal;
     let _e196 = along;
@@ -396,12 +400,12 @@ fn staini1_(at_2: ptr<function, i32>) {
     let _e198 = (*at_2);
     param_35 = _e198;
     param_36 = 13i;
-    let _e199 = rfi1i1_((&param_35), (&param_36));
+    let _e199 = rf_u0028_i1_u003b_i1_u003b((&param_35), (&param_36));
     radius = _e199;
     let _e200 = (*at_2);
     param_37 = _e200;
     param_38 = 14i;
-    let _e201 = rfi1i1_((&param_37), (&param_38));
+    let _e201 = rf_u0028_i1_u003b_i1_u003b((&param_37), (&param_38));
     stretch = _e201;
     let _e202 = radius;
     let _e203 = stretch;
@@ -431,9 +435,9 @@ fn staini1_(at_2: ptr<function, i32>) {
                     param_41 = 0i;
                     let _e229 = seed_1;
                     param_42 = _e229;
-                    let _e230 = cellHashi1i1i1u1_((&param_39), (&param_40), (&param_41), (&param_42));
+                    let _e230 = cellHash_u0028_i1_u003b_i1_u003b_i1_u003b_u1_u003b((&param_39), (&param_40), (&param_41), (&param_42));
                     param_43 = _e230;
-                    let _e231 = unitu1_((&param_43));
+                    let _e231 = unit_u0028_u1_u003b((&param_43));
                     edge = (_e226 * (0.65f + (0.5f * _e231)));
                     let _e235 = fa;
                     let _e236 = fa;
@@ -451,9 +455,9 @@ fn staini1_(at_2: ptr<function, i32>) {
                     param_46 = 2i;
                     let _e249 = seed_1;
                     param_47 = _e249;
-                    let _e250 = cellHashi1i1i1u1_((&param_44), (&param_45), (&param_46), (&param_47));
+                    let _e250 = cellHash_u0028_i1_u003b_i1_u003b_i1_u003b_u1_u003b((&param_44), (&param_45), (&param_46), (&param_47));
                     param_48 = _e250;
-                    let _e251 = unitu1_((&param_48));
+                    let _e251 = unit_u0028_u1_u003b((&param_48));
                     let _e252 = gone;
                     if (_e251 < _e252) {
                         continue;
@@ -470,7 +474,7 @@ fn staini1_(at_2: ptr<function, i32>) {
                     local_3 = (((_e254 + (_e255 * (_e256 * 0.5f))) + (_e260 * (f32(_e261) * _e263))) + (_e267 * (f32(_e268) * _e270)));
                     let _e274 = local_3;
                     param_49 = _e274;
-                    let _e275 = solidAtvf3_((&param_49));
+                    let _e275 = solidAt_u0028_vf3_u003b((&param_49));
                     if _e275 {
                         let _e276 = normal;
                         let _e277 = vs;
@@ -479,7 +483,7 @@ fn staini1_(at_2: ptr<function, i32>) {
                     }
                     let _e281 = local_3;
                     param_50 = _e281;
-                    let _e282 = solidAtvf3_((&param_50));
+                    let _e282 = solidAt_u0028_vf3_u003b((&param_50));
                     if _e282 {
                         continue;
                     }
@@ -487,13 +491,13 @@ fn staini1_(at_2: ptr<function, i32>) {
                     let _e284 = normal;
                     let _e285 = vs;
                     param_51 = (_e283 - (_e284 * (_e285 * 1.5f)));
-                    let _e289 = solidAtvf3_((&param_51));
+                    let _e289 = solidAt_u0028_vf3_u003b((&param_51));
                     if !(_e289) {
                         continue;
                     }
                     let _e291 = local_3;
                     param_52 = _e291;
-                    let _e292 = toCellvf3_((&param_52));
+                    let _e292 = toCell_u0028_vf3_u003b((&param_52));
                     let _e293 = a_1;
                     param_53 = _e293;
                     let _e294 = b_2;
@@ -501,16 +505,16 @@ fn staini1_(at_2: ptr<function, i32>) {
                     param_55 = 1i;
                     let _e295 = seed_1;
                     param_56 = _e295;
-                    let _e296 = cellHashi1i1i1u1_((&param_53), (&param_54), (&param_55), (&param_56));
+                    let _e296 = cellHash_u0028_i1_u003b_i1_u003b_i1_u003b_u1_u003b((&param_53), (&param_54), (&param_55), (&param_56));
                     param_57 = _e296;
-                    let _e297 = unitu1_((&param_57));
+                    let _e297 = unit_u0028_u1_u003b((&param_57));
                     let _e300 = rgb_1;
                     param_58 = _e300;
                     param_59 = (0.8f + (0.35f * _e297));
-                    let _e301 = scaleRgbi1f1_((&param_58), (&param_59));
+                    let _e301 = scaleRgb_u0028_i1_u003b_f1_u003b((&param_58), (&param_59));
                     param_60 = _e292;
                     param_61 = _e301;
-                    putVoxelvi3i1_((&param_60), (&param_61));
+                    putVoxel_u0028_vi3_u003b_i1_u003b((&param_60), (&param_61));
                     continue;
                 } else {
                     break;
@@ -532,7 +536,7 @@ fn staini1_(at_2: ptr<function, i32>) {
     return;
 }
 
-fn rampf1_(t_1: ptr<function, f32>) -> i32 {
+fn ramp_u0028_f1_u003b(t_1: ptr<function, f32>) -> i32 {
     var middle: f32;
     var param_62: i32;
     var param_63: i32;
@@ -547,38 +551,38 @@ fn rampf1_(t_1: ptr<function, f32>) -> i32 {
     var param_72: f32;
 
     param_62 = 28i;
-    let _e101 = pfi1_((&param_62));
+    let _e101 = pf_u0028_i1_u003b((&param_62));
     middle = clamp(_e101, 0.01f, 0.99f);
     let _e103 = (*t_1);
     let _e104 = middle;
     if (_e103 < _e104) {
         param_63 = 25i;
-        let _e106 = pii1_((&param_63));
+        let _e106 = pi_u0028_i1_u003b((&param_63));
         param_64 = 26i;
-        let _e107 = pii1_((&param_64));
+        let _e107 = pi_u0028_i1_u003b((&param_64));
         let _e108 = (*t_1);
         let _e109 = middle;
         param_65 = _e106;
         param_66 = _e107;
         param_67 = (_e108 / _e109);
-        let _e111 = mixRgbi1i1f1_((&param_65), (&param_66), (&param_67));
+        let _e111 = mixRgb_u0028_i1_u003b_i1_u003b_f1_u003b((&param_65), (&param_66), (&param_67));
         return _e111;
     }
     param_68 = 26i;
-    let _e112 = pii1_((&param_68));
+    let _e112 = pi_u0028_i1_u003b((&param_68));
     param_69 = 27i;
-    let _e113 = pii1_((&param_69));
+    let _e113 = pi_u0028_i1_u003b((&param_69));
     let _e114 = (*t_1);
     let _e115 = middle;
     let _e117 = middle;
     param_70 = _e112;
     param_71 = _e113;
     param_72 = ((_e114 - _e115) / (1f - _e117));
-    let _e120 = mixRgbi1i1f1_((&param_70), (&param_71), (&param_72));
+    let _e120 = mixRgb_u0028_i1_u003b_i1_u003b_f1_u003b((&param_70), (&param_71), (&param_72));
     return _e120;
 }
 
-fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
+fn flying_u0028_i1_u003b_i1_u003b(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
     var pos: vec3<f32>;
     var param_73: i32;
     var param_74: i32;
@@ -638,7 +642,7 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
     var rest: f32;
     var span: i32;
     var dz: i32;
-    var distance: f32;
+    var distance_: f32;
     var h: u32;
     var param_103: i32;
     var param_104: i32;
@@ -660,54 +664,54 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
     var param_114: f32;
     var param_115: vec3<i32>;
     var param_116: i32;
-    var phi_679_: bool;
-    var phi_850_: bool;
+    var phi_680_: bool;
+    var phi_851_: bool;
 
     let _e171 = (*at_3);
     param_73 = _e171;
     param_74 = 0i;
-    let _e172 = rvi1i1_((&param_73), (&param_74));
+    let _e172 = rv_u0028_i1_u003b_i1_u003b((&param_73), (&param_74));
     pos = _e172;
     let _e173 = pos;
     param_75 = _e173;
-    let _e174 = toCellvf3_((&param_75));
+    let _e174 = toCell_u0028_vf3_u003b((&param_75));
     c_8 = _e174;
     let _e175 = c_8;
     param_76 = _e175;
-    let _e176 = inGridvi3_((&param_76));
+    let _e176 = inGrid_u0028_vi3_u003b((&param_76));
     if !(_e176) {
         return;
     }
     let _e178 = (*at_3);
     param_77 = _e178;
     param_78 = 6i;
-    let _e179 = rfi1i1_((&param_77), (&param_78));
+    let _e179 = rf_u0028_i1_u003b_i1_u003b((&param_77), (&param_78));
     let _e180 = (*at_3);
     param_79 = _e180;
     param_80 = 7i;
-    let _e181 = rfi1i1_((&param_79), (&param_80));
+    let _e181 = rf_u0028_i1_u003b_i1_u003b((&param_79), (&param_80));
     t_2 = clamp((_e179 / _e181), 0f, 1f);
     let _e184 = t_2;
     param_81 = _e184;
-    let _e185 = rampf1_((&param_81));
+    let _e185 = ramp_u0028_f1_u003b((&param_81));
     rgb_2 = _e185;
     param_82 = 21i;
-    let _e186 = pfi1_((&param_82));
+    let _e186 = pf_u0028_i1_u003b((&param_82));
     param_83 = 22i;
-    let _e187 = pfi1_((&param_83));
+    let _e187 = pf_u0028_i1_u003b((&param_83));
     let _e188 = t_2;
     radius_1 = mix(_e186, _e187, _e188);
     param_84 = 23i;
-    let _e190 = pfi1_((&param_84));
+    let _e190 = pf_u0028_i1_u003b((&param_84));
     param_85 = 24i;
-    let _e191 = pfi1_((&param_85));
+    let _e191 = pf_u0028_i1_u003b((&param_85));
     let _e192 = t_2;
     density = mix(_e190, _e191, _e192);
     let _e194 = (*at_3);
-    let _e198 = unnamed.words[(_e194 + 8i)];
+    let _e198 = atomicLoad((&unnamed.words[(_e194 + 8i)]));
     particleSeed = bitcast<u32>(_e198);
     param_86 = 30i;
-    let _e200 = pii1_((&param_86));
+    let _e200 = pi_u0028_i1_u003b((&param_86));
     if (_e200 != 0i) {
         let _e203 = pc.tick;
         local_4 = bitcast<u32>(_e203);
@@ -720,23 +724,23 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
     let _e207 = flicker;
     seed_2 = (_e206 ^ (_e207 * 2246822519u));
     param_87 = 29i;
-    let _e210 = pfi1_((&param_87));
+    let _e210 = pf_u0028_i1_u003b((&param_87));
     shade = _e210;
     let _e211 = particleSeed;
     param_88 = _e211;
-    let _e212 = unitu1_((&param_88));
+    let _e212 = unit_u0028_u1_u003b((&param_88));
     let _e214 = shade;
     base = (1f + ((_e212 - 0.5f) * _e214));
     trail = 0i;
     param_89 = 31i;
-    let _e217 = pfi1_((&param_89));
+    let _e217 = pf_u0028_i1_u003b((&param_89));
     streak = _e217;
     let _e218 = streak;
     if (_e218 > 0f) {
         let _e220 = (*at_3);
         param_90 = _e220;
         param_91 = 3i;
-        let _e221 = rvi1i1_((&param_90), (&param_91));
+        let _e221 = rv_u0028_i1_u003b_i1_u003b((&param_90), (&param_91));
         vel = _e221;
         let _e222 = vel;
         speed = length(_e222);
@@ -747,7 +751,7 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
         if (_e229 > 0i) {
             let _e231 = vel;
             param_92 = 6i;
-            let _e232 = pfi1_((&param_92));
+            let _e232 = pf_u0028_i1_u003b((&param_92));
             let _e234 = speed;
             local_5 = (_e231 * (-(_e232) / _e234));
         } else {
@@ -765,7 +769,7 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
                 let _e244 = back;
                 let _e245 = s;
                 param_93 = (_e243 + (_e244 * f32(_e245)));
-                let _e249 = toCellvf3_((&param_93));
+                let _e249 = toCell_u0028_vf3_u003b((&param_93));
                 trailCells[(_e241 - 1i)] = _e249;
                 continue;
             } else {
@@ -781,30 +785,30 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
     if (_e253 < 0.5f) {
         let _e255 = (*lane);
         let _e256 = (_e255 == 0i);
-        phi_679_ = _e256;
+        phi_680_ = _e256;
         if _e256 {
             param_94 = 0i;
             param_95 = 0i;
             param_96 = 0i;
             let _e257 = seed_2;
             param_97 = _e257;
-            let _e258 = cellHashi1i1i1u1_((&param_94), (&param_95), (&param_96), (&param_97));
+            let _e258 = cellHash_u0028_i1_u003b_i1_u003b_i1_u003b_u1_u003b((&param_94), (&param_95), (&param_96), (&param_97));
             param_98 = _e258;
-            let _e259 = unitu1_((&param_98));
+            let _e259 = unit_u0028_u1_u003b((&param_98));
             let _e260 = density;
-            phi_679_ = (_e259 < _e260);
+            phi_680_ = (_e259 < _e260);
         }
-        let _e263 = phi_679_;
+        let _e263 = phi_680_;
         if _e263 {
             let _e264 = rgb_2;
             param_99 = _e264;
             let _e265 = base;
             param_100 = _e265;
-            let _e266 = scaleRgbi1f1_((&param_99), (&param_100));
+            let _e266 = scaleRgb_u0028_i1_u003b_f1_u003b((&param_99), (&param_100));
             let _e267 = c_8;
             param_101 = _e267;
             param_102 = _e266;
-            putVoxelvi3i1_((&param_101), (&param_102));
+            putVoxel_u0028_vi3_u003b_i1_u003b((&param_101), (&param_102));
         }
     } else {
         let _e268 = radius_1;
@@ -854,8 +858,8 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
                         let _e329 = dy;
                         let _e332 = dz;
                         let _e333 = dz;
-                        distance = f32((((_e325 * _e326) + (_e328 * _e329)) + (_e332 * _e333)));
-                        let _e337 = distance;
+                        distance_ = f32((((_e325 * _e326) + (_e328 * _e329)) + (_e332 * _e333)));
+                        let _e337 = distance_;
                         let _e338 = limit;
                         if (_e337 > _e338) {
                             continue;
@@ -868,21 +872,21 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
                         param_105 = _e342;
                         let _e343 = seed_2;
                         param_106 = _e343;
-                        let _e344 = cellHashi1i1i1u1_((&param_103), (&param_104), (&param_105), (&param_106));
+                        let _e344 = cellHash_u0028_i1_u003b_i1_u003b_i1_u003b_u1_u003b((&param_103), (&param_104), (&param_105), (&param_106));
                         h = _e344;
                         let _e345 = h;
                         param_107 = _e345;
-                        let _e346 = unitu1_((&param_107));
+                        let _e346 = unit_u0028_u1_u003b((&param_107));
                         let _e347 = density;
                         if (_e346 >= _e347) {
                             continue;
                         }
-                        let _e349 = distance;
+                        let _e349 = distance_;
                         let _e350 = limit;
                         rim = (1f - (0.25f * sqrt((_e349 / _e350))));
                         let _e355 = h;
                         param_108 = (_e355 ^ 1540483477u);
-                        let _e357 = unitu1_((&param_108));
+                        let _e357 = unit_u0028_u1_u003b((&param_108));
                         let _e360 = shade;
                         jitter = (1f + (((_e357 - 0.5f) * 2f) * _e360));
                         let _e363 = c_8;
@@ -897,14 +901,14 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
                             let _e370 = trail;
                             if (_e369 < _e370) {
                                 let _e372 = onTrail;
-                                phi_850_ = _e372;
+                                phi_851_ = _e372;
                                 if !(_e372) {
                                     let _e374 = s_1;
                                     let _e376 = trailCells[_e374];
                                     let _e377 = cell;
-                                    phi_850_ = all((_e376 == _e377));
+                                    phi_851_ = all((_e376 == _e377));
                                 }
-                                let _e381 = phi_850_;
+                                let _e381 = phi_851_;
                                 onTrail = _e381;
                                 continue;
                             } else {
@@ -923,11 +927,11 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
                             let _e391 = rgb_2;
                             param_109 = _e391;
                             param_110 = ((_e386 * _e387) * _e389);
-                            let _e392 = scaleRgbi1f1_((&param_109), (&param_110));
+                            let _e392 = scaleRgb_u0028_i1_u003b_f1_u003b((&param_109), (&param_110));
                             let _e393 = cell;
                             param_111 = _e393;
                             param_112 = _e392;
-                            putVoxelvi3i1_((&param_111), (&param_112));
+                            putVoxel_u0028_vi3_u003b_i1_u003b((&param_111), (&param_112));
                         }
                         continue;
                     } else {
@@ -961,11 +965,11 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
                 let _e411 = rgb_2;
                 param_113 = _e411;
                 param_114 = (_e405 * (1f - (0.12f * f32(_e406))));
-                let _e412 = scaleRgbi1f1_((&param_113), (&param_114));
+                let _e412 = scaleRgb_u0028_i1_u003b_f1_u003b((&param_113), (&param_114));
                 let _e414 = trailCells[(_e403 - 1i)];
                 param_115 = _e414;
                 param_116 = _e412;
-                putVoxelvi3i1_((&param_115), (&param_116));
+                putVoxel_u0028_vi3_u003b_i1_u003b((&param_115), (&param_116));
                 continue;
             } else {
                 break;
@@ -979,7 +983,7 @@ fn flyingi1i1_(at_3: ptr<function, i32>, lane: ptr<function, i32>) {
     return;
 }
 
-fn particleAti1_(i_3: ptr<function, i32>) -> i32 {
+fn particleAt_u0028_i1_u003b(i_3: ptr<function, i32>) -> i32 {
     let _e90 = pc.base;
     let _e92 = (*i_3);
     return ((_e90 + 279296i) + (_e92 * 16i));
@@ -1002,16 +1006,16 @@ fn main_1() {
     lane_1 = bitcast<i32>(_e101);
     let _e103 = i_4;
     param_117 = 39i;
-    let _e104 = pii1_((&param_117));
+    let _e104 = pi_u0028_i1_u003b((&param_117));
     if (_e103 >= min(_e104, 1024i)) {
         return;
     }
     let _e107 = i_4;
     param_118 = _e107;
-    let _e108 = particleAti1_((&param_118));
+    let _e108 = particleAt_u0028_i1_u003b((&param_118));
     at_4 = _e108;
     let _e109 = at_4;
-    let _e113 = unnamed.words[(_e109 + 9i)];
+    let _e113 = atomicLoad((&unnamed.words[(_e109 + 9i)]));
     state = _e113;
     let _e114 = state;
     if (_e114 == 1i) {
@@ -1019,14 +1023,14 @@ fn main_1() {
         param_119 = _e116;
         let _e117 = lane_1;
         param_120 = _e117;
-        flyingi1i1_((&param_119), (&param_120));
+        flying_u0028_i1_u003b_i1_u003b((&param_119), (&param_120));
     } else {
         let _e118 = state;
         let _e120 = lane_1;
         if ((_e118 == 2i) && (_e120 == 0i)) {
             let _e123 = at_4;
             param_121 = _e123;
-            staini1_((&param_121));
+            stain_u0028_i1_u003b((&param_121));
         }
     }
     return;

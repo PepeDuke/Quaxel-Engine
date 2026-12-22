@@ -52,6 +52,15 @@ EM_JS(int, qx_write_clipboard, (const char16_t *text), {
     navigator.clipboard.writeText(UTF16ToString(Number(text))).catch(() => {});
     return 1;
 });
+// Opens a web page in a new tab, which gets no hold on this one.
+EM_JS(int, qx_open_page, (const char16_t *url), {
+    window.open(UTF16ToString(Number(url)), '_blank', 'noopener,noreferrer');
+    return 1;
+});
+// Opens a page in its own window, keeping a hold on it to hand it a message.
+EM_JS(int, qx_open_popup, (const char16_t *url, const char16_t *message), {
+    return Quaxel.openWindow(UTF16ToString(Number(url)), UTF16ToString(Number(message))) ? 1 : 0;
+});
 // Typed characters and editing keys, queued by browser.js in the order they came.
 EM_JS(int, qx_take_text, (void), {
     const queue = Quaxel.textQueue;
@@ -116,6 +125,9 @@ EM_JS(void, qx_windows, (const float *data,int count), {
 EM_JS(int, qx_point, (const float *data), {
     Quaxel.graphics.points.push(HEAPF32.slice(Number(data)/4,Number(data)/4+8));
     return 1;
+});
+EM_JS(int, qx_ground_mark, (const uint32_t *data), {
+    return Quaxel.graphics.groundMark(HEAPU32.subarray(Number(data)/4,Number(data)/4+16));
 });
 EM_JS(int, qx_light, (const float *matrix,const float *lighting), {
     return Quaxel.graphics.light(HEAPF32.subarray(Number(matrix)/4,Number(matrix)/4+16),

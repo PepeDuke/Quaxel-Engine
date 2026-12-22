@@ -23,7 +23,7 @@ for name in ("Bake", "Sim", "Clear", "Stamp", "Bricks"):
     source = source.replace("layout(push_constant)", "layout(set=0,binding=1,std140)")
     source = source.replace("set=1,binding=0", "set=0,binding=2")
     sources["Effect" + name] = ("comp", source)
-voxel = (out.parent / "voxel.frag").read_text()
+voxel = expand(out.parent / "voxel.frag")
 for name, defines in [("Voxel", ""), ("VoxelShadow", "#define QUAXEL_DEPTH_ONLY\n")]:
     sources[name] = ("frag", voxel.replace("#version 450", "#version 450\n" + defines))
 for name, (stage, source) in sources.items():

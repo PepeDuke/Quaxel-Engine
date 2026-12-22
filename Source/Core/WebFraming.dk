@@ -1,0 +1,180 @@
+// How a game packet travels in WebTransport datagrams. A datagram holds less
+// than the 1200 bytes a packet may have, by an amount that depends on the
+// path, so a packet that doesn't fit goes as two parts and is put together
+// again. Losing either part loses the packet, as with any other datagram.
+//
+// The first byte says what follows: 0 a whole packet, 1 and 2 the first and
+// second part of one, after a byte that numbers the packet.
+
+QuaxelWebFraming
+#{
+    #int MaxPacket = 1200
+    // Room for a frame, more than any needs.
+    #int FrameRoom = 1500
+    // A part of the largest packet, without its two bytes.
+    #int MaxPart = 600
+    #int Slots = 16
+    // A part whose other half hasn't come after this many seconds is dropped.
+    #double PartSeconds = 1.0
+}
+
+// Turns packets into frames. One for each connection.
+QuaxelWebSplitter
+{
+    -uint8 NextId
+
+    // Frames a packet for datagrams of at most `limit` bytes (0: not known,
+    // so whole). Gives the number of frames, or 0 when it can't be sent.
+    int Split(uint8 [1200]& packet, int length, int limit, uint8 [1500]& first, int& firstLength, uint8 [1500]& second, int& secondLength)
+    {
+        firstLength = 0
+        secondLength = 0
+        if length <= 0 || length > QuaxelWebFraming.MaxPacket { return 0 }
+        if limit <= 0 || length + 1 <= limit {
+            first[0] = (uint8)0
+            for i : 0; i < length; i++ { first[1 + i] = packet[i] }
+            firstLength = length + 1
+            return 1
+        }
+        int half = (length + 1) / 2
+        if half + 2 > limit { return 0 }
+        first[0] = (uint8)1
+        first[1] = NextId
+        for i : 0; i < half; i++ { first[2 + i] = packet[i] }
+        firstLength = half + 2
+        second[0] = (uint8)2
+        second[1] = NextId
+        for i : half; i < length; i++ { second[2 + i - half] = packet[i] }
+        secondLength = length - half + 2
+        NextId = (uint8)(((int)NextId + 1) & 255)
+        return 2
+    }
+}
+
+// Turns frames back into packets. One for each connection.
+QuaxelWebJoiner
+{
+    // Which part waits in each slot: 0 none, 1 or 2.
+    -uint8 [16] Part
+    -uint8 [16] Id
+    -int [16] Lengths
+    -double [16] Since
+    -uint8 [9600] Bytes
+
+    // Takes one frame. Gives the length of the packet it completes, written to
+    // `packet`, 0 when it waits for the other part, or -1 for a bad frame.
+    int Take(uint8 [1500]& frame, int length, double nowSeconds, uint8 [1200]& packet)
+    {
+        if length < 2 || length > 1500 { return -1 }
+        int kind = (int)frame[0]
+        if kind == 0 {
+            int whole = length - 1
+            if whole > QuaxelWebFraming.MaxPacket { return -1 }
+            for i : 0; i < whole; i++ { packet[i] = frame[1 + i] }
+            return whole
+        }
+        int size = length - 2
+        if kind > 2 || size <= 0 || size > QuaxelWebFraming.MaxPart { return -1 }
+        int slot = (int)frame[1] & 15
+        int base = slot * QuaxelWebFraming.MaxPart
+        bool other = Part[slot] != (uint8)0 && Id[slot] == frame[1] && (int)Part[slot] != kind && nowSeconds - Since[slot] <= QuaxelWebFraming.PartSeconds
+        if !other {
+            // A newer packet's part takes the slot of one that never completed.
+            Part[slot] = (uint8)kind
+            Id[slot] = frame[1]
+            Lengths[slot] = size
+            Since[slot] = nowSeconds
+            for i : 0; i < size; i++ { Bytes[base + i] = frame[2 + i] }
+            return 0
+        }
+        Part[slot] = (uint8)0
+        int held = Lengths[slot]
+        int heldAt = kind == 2 ? 0 | size
+        int cameAt = kind == 2 ? held | 0
+        for i : 0; i < held; i++ { packet[heldAt + i] = Bytes[base + i] }
+        for i : 0; i < size; i++ { packet[cameAt + i] = frame[2 + i] }
+        return held + size
+    }
+}
+T{
+    // Every packet size over a narrow path comes back as it was, in either order.
+    EverySizeComesBackWhole()
+    {
+        QuaxelWebSplitter splitter()
+        QuaxelWebJoiner joiner()
+        uint8 [1200] packet
+        uint8 [1200] back
+        uint8 [1500] a
+        uint8 [1500] b
+        int aLen = 0
+        int bLen = 0
+        for i : 0; i < 1200; i++ { packet[i] = (uint8)((i * 7 + 3) & 255) }
+        int wrong = 0
+        for n : 1; n <= 1200; n++ {
+            int parts = splitter.Split(packet, n, 1100, a, aLen, b, bLen)
+            if parts != (n + 1 <= 1100 ? 1 | 2) || aLen > 1100 || bLen > 1100 { wrong++ }
+            int got = 0
+            if parts == 2 && n % 2 == 0 {
+                if joiner.Take(b, bLen, 1.0, back) != 0 { wrong++ }
+                got = joiner.Take(a, aLen, 1.0, back)
+            } else {
+                got = joiner.Take(a, aLen, 1.0, back)
+                if parts == 2 {
+                    if got != 0 { wrong++ }
+                    got = joiner.Take(b, bLen, 1.0, back)
+                }
+            }
+            if got != n { wrong++ }
+            for i : 0; i < got; i++ {
+                if back[i] != packet[i] { wrong++ }
+            }
+        }
+        T.AreEqual(wrong, 0)
+    }
+
+    // A lost, repeated or late half never makes a packet out of two different ones.
+    LostHalvesMakeNoPacket()
+    {
+        QuaxelWebSplitter splitter()
+        QuaxelWebJoiner joiner()
+        uint8 [1200] packet
+        uint8 [1200] back
+        uint8 [1500] a
+        uint8 [1500] b
+        int aLen = 0
+        int bLen = 0
+        // The same half twice.
+        T.AreEqual(splitter.Split(packet, 1200, 1100, a, aLen, b, bLen), 2)
+        T.AreEqual(joiner.Take(a, aLen, 0.0, back), 0)
+        T.AreEqual(joiner.Take(a, aLen, 0.0, back), 0)
+        // The other half, too late.
+        T.AreEqual(joiner.Take(b, bLen, 5.0, back), 0)
+        // Sixteen packets on, the slot is the same and the number isn't.
+        for i : 0; i < 15; i++ { splitter.Split(packet, 1200, 1100, a, aLen, b, bLen) }
+        T.AreEqual(splitter.Split(packet, 1200, 1100, a, aLen, b, bLen), 2)
+        T.AreEqual(joiner.Take(a, aLen, 5.0, back), 0)
+        T.AreEqual(joiner.Take(b, bLen, 5.0, back), 1200)
+    }
+
+    BadFramesAreRefused()
+    {
+        QuaxelWebJoiner joiner()
+        uint8 [1500] frame
+        uint8 [1200] back
+        T.AreEqual(joiner.Take(frame, 0, 0.0, back), -1)
+        T.AreEqual(joiner.Take(frame, 1, 0.0, back), -1)
+        T.AreEqual(joiner.Take(frame, 1202, 0.0, back), -1)
+        frame[0] = (uint8)1
+        T.AreEqual(joiner.Take(frame, 2, 0.0, back), -1)
+        T.AreEqual(joiner.Take(frame, 603, 0.0, back), -1)
+        frame[0] = (uint8)3
+        T.AreEqual(joiner.Take(frame, 100, 0.0, back), -1)
+        QuaxelWebSplitter splitter()
+        uint8 [1500] a
+        uint8 [1500] b
+        int aLen = 0
+        int bLen = 0
+        T.AreEqual(splitter.Split(back, 1200, 400, a, aLen, b, bLen), 0)
+        T.AreEqual(splitter.Split(back, 0, 1100, a, aLen, b, bLen), 0)
+    }
+}

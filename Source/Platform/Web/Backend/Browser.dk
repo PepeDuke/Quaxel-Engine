@@ -17,6 +17,7 @@ QuaxelBrowser
     extern "C" void Windows(void* data, int count) = "qx_windows"
     extern "C" int Caster(int handle, void* matrix, void* bounds) = "qx_caster"
     extern "C" int Point(void* data) = "qx_point"
+    extern "C" int GroundMark(void* data) = "qx_ground_mark"
     extern "C" int Light(void* matrix, void* lighting) = "qx_light"
     extern "C" int Ui(int x, int y, int width, int height, uint color, uint first, uint last, int cell) = "qx_ui"
     extern "C" int Mesh(void* v, int n, void* i, int count) = "qx_mesh"
@@ -59,15 +60,36 @@ QuaxelPlatformBackend
     ClearRedrawHandler() {}
     bool ConsumeWindowStall() { return QuaxelBrowser.Input(263) != 0 }
     bool IsKeyDown(int key) { return QuaxelBrowser.Input(key) != 0 }
-    bool IsMouseButtonDown() { return QuaxelBrowser.Input(256) != 0 }
-    bool IsRightMouseButtonDown() { return QuaxelBrowser.Input(257) != 0 }
-    int TakeWheelNotches() { return QuaxelBrowser.Input(260) }
-    int PeekWheelNotches() { return 0 }
-    SetSyntheticMouse(bool active, int x, int y, bool leftDown, bool rightDown, int wheel) {}
+    // The mouse of a shot script, instead of the player's.
+    -bool Synthetic
+    -int SyntheticX
+    -int SyntheticY
+    -bool SyntheticLeft
+    -bool SyntheticRight
+    -int SyntheticWheel
+    bool IsMouseButtonDown() { return Synthetic ? SyntheticLeft | QuaxelBrowser.Input(256) != 0 }
+    bool IsRightMouseButtonDown() { return Synthetic ? SyntheticRight | QuaxelBrowser.Input(257) != 0 }
+    int TakeWheelNotches()
+    {
+        if !Synthetic { return QuaxelBrowser.Input(260) }
+        int notches = SyntheticWheel
+        SyntheticWheel = 0
+        return notches
+    }
+    int PeekWheelNotches() { return Synthetic ? SyntheticWheel | 0 }
+    SetSyntheticMouse(bool active, int x, int y, bool leftDown, bool rightDown, int wheel)
+    {
+        Synthetic = active
+        SyntheticX = x
+        SyntheticY = y
+        SyntheticLeft = leftDown
+        SyntheticRight = rightDown
+        SyntheticWheel = wheel
+    }
     bool GetMousePosition(int& x, int& y)
     {
-        x = QuaxelBrowser.Input(258)
-        y = QuaxelBrowser.Input(259)
+        x = Synthetic ? SyntheticX | QuaxelBrowser.Input(258)
+        y = Synthetic ? SyntheticY | QuaxelBrowser.Input(259)
         return Opened
     }
     bool GetWindowSize(int& width, int& height)

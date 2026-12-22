@@ -10,7 +10,7 @@ layout(set=0,binding=1,std140) uniform Draw {
     // x: 0 scene, 1 directional shadow, 2 point shadow. y, z: the occupied
     // bricks, packed x | y << 10 | z << 20, first and one past the last;
     // z == 0 means the whole grid. w: how see-through it is
-    // (QuaxelRenderer.TraceVolume).
+    // (QuaxelRenderer.TraceVolume), and 0x20000 for the 3D HUD.
     ivec4 flags;
 } draw;
 #define boxFromClip draw.boxFromClip
@@ -46,6 +46,11 @@ layout(set=1,binding=0,std140) uniform Frame {
 #define hasShadows (frame.hasShadows!=0)
 layout(set=1,binding=1) uniform texture2D shadowMap;
 layout(set=1,binding=2) uniform texture2D pointMap;
+// The frame's floor telegraphs, written when it ends: they may be added after
+// the voxels are lit.
+#include "GroundMarkTypes.glsl"
+layout(set=1,binding=3,std430) readonly buffer Marks { int markCount, markPad0, markPad1, markPad2; GroundMark marks[]; };
+#include "GroundMark.glsl"
 layout(location=0) out vec4 color;
 #endif
 ivec3 unpackBricks(int packed) { return ivec3(packed & 1023, (packed >> 10) & 1023, (packed >> 20) & 1023); }
@@ -85,7 +90,7 @@ void main() {
     vec2 xy=pixel*2.0/vec2(extent)-1.0;
 #ifndef QUAXEL_DEPTH_ONLY
     float level=0.0;
-    if (draw.flags.w!=0) {
+    if ((draw.flags.w&0x3FF)!=0) {
         level=ditherLevel(ivec2(pixel));
         if (float(draw.flags.w&255)>level*255.0) discard;
     }
@@ -122,7 +127,7 @@ void main() {
     }
     float cut=-1.0;
 #ifndef QUAXEL_DEPTH_ONLY
-    if (draw.flags.w>255) {
+    if ((draw.flags.w&0x300)!=0) {
         cut=windowCut(xy,level);
         if (cut>t) { t=cut; face=1; }
         else cut=-1.0;
@@ -141,12 +146,15 @@ void main() {
             return;
 #else
             if (shadowPass!=0) { gl_FragDepth=t; color=vec4(0); return; }
-            int rgb=word(base+16+index)-1;
+            int raw=word(base+16+index);
+            int rgb=(raw&0x03FFFFFF)-1;
+            vec3 albedo=vec3((ivec3(rgb)>>ivec3(16,8,0))&255)/255.0;
+            bool emissive=(raw&0x04000000)!=0, hud=(draw.flags.w&0x20000)!=0;
             vec3 n=normals[face]*float(stepDir[face]==0 ? 1 : -stepDir[face]);
             vec3 ambient=mix(ground.rgb,sky.rgb,n.y*0.5+0.5);
             float ao=1.0;
             if (t==cut) ao=0.6;
-            else if ((rgb>>24)==2) {
+            else if (!emissive && (rgb>>24)==2) {
                 int side=face*2+(stepDir[face]<0 ? 1 : 0);
                 int corners=word(base-1024+2*index+(side>>2))>>(8*(side&3));
                 vec4 shade=1.0-0.2*vec4((ivec4(corners)>>ivec4(0,2,4,6))&3);
@@ -154,6 +162,14 @@ void main() {
                 ao=mix(mix(shade.x,shade.y,f[(face+1)%3]),mix(shade.z,shade.w,f[(face+1)%3]),f[(face+2)%3]);
             }
             vec3 world=(worldFromClip*vec4(xy,t,1)).xyz;
+            vec3 linear;
+            if (emissive) linear=albedo;
+            else if (hud) {
+                // As VoxelLight.comp: the 3D HUD keeps its own daylight, however dark the world.
+                float lambert=max(dot(n,normalize(vec3(-0.35,0.8,0.6))),0.0);
+                vec3 own=mix(vec3(0.24,0.22,0.20),vec3(0.42,0.46,0.54),n.y*0.5+0.5);
+                linear=albedo*(vec3(0.78,0.74,0.66)*(lambert*mix(1.0,ao,0.35))+own*ao);
+            } else {
             float visibility=1.0;
             vec3 uv=(lightFromWorld*vec4(world,1)).xyz;
             if (hasShadows && all(greaterThanEqual(uv,vec3(0))) && all(lessThanEqual(uv,vec3(1)))) {
@@ -182,8 +198,12 @@ void main() {
                 }
                 light+=lights[i*2+1].rgb*(max(dot(n,d),0.0)*inversesqrt(max(d2,0.0001))*edge*edge/(1.0+d2));
             }
-            vec3 linear=clamp(light*vec3((ivec3(rgb)>>ivec3(16,8,0))&255)/255.0,0.0,1.0);
-            color=vec4(mix(12.92*linear,1.055*pow(linear,vec3(1.0/2.4))-0.055,greaterThan(linear,vec3(0.0031308))),1);
+            linear=albedo*light;
+            }
+            linear=clamp(linear,0.0,1.0);
+            vec3 shown=mix(12.92*linear,1.055*pow(linear,vec3(1.0/2.4))-0.055,greaterThan(linear,vec3(0.0031308)));
+            if (markCount>0 && !hud && n.y>=GROUND_MARK_UP) paintGroundMarks(world,shown,markCount);
+            color=vec4(shown,1);
             gl_FragDepth=t;
             return;
 #endif

@@ -1,0 +1,16 @@
+version = 1
+references = ["Quaxel.Server.dkp"]
+
+# Client and server sessions against each other in one process: duck test Quaxel.Loopback.dkp
+[project]
+name = "QuaxelLoopback"
+kind = "library"
+build_dir = ".duck/build/loopback"
+
+[modules.quaxel_net_client]
+sources = ["Source/Net/Client/**/*.dk"]
+depends = ["quaxel_core", "quaxel_net_shared"]
+
+[modules.quaxel_net_loopback]
+sources = ["Tests/NetLoopback.dk"]
+depends = ["quaxel_core", "quaxel_net_shared", "quaxel_net_server", "quaxel_net_client"]

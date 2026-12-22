@@ -43,6 +43,25 @@ QuaxelAccountAddressMark
     long Seconds
 }
 
+// A registration that was told its email or user name is taken.
+QuaxelAccountTaken
+{
+    uint8 [16] Key
+    long Seconds
+    // The email, else the user name.
+    bool Email
+}
+
+// Wrong passwords for a name no account has. It locks like an account does,
+// so "locked" doesn't tell anyone that the account exists.
+QuaxelAccountGhost
+{
+    // A hash of the name in lower case.
+    uint8 [16] Key
+    int WrongPasswords
+    long LockedUntil
+}
+
 QuaxelAccountService
 {
     QuaxelAccount [] Accounts
@@ -53,6 +72,11 @@ QuaxelAccountService
     // When each login that reached the password hash happened, by address,
     // failed or not: hashing is the costly part. Not saved.
     QuaxelAccountAddressMark [] HashedLogins
+    // When a registration was told that its email, or its user name, is taken,
+    // by address. Not saved.
+    -QuaxelAccountTaken [] Taken
+    // The least recently tried name first. Not saved.
+    -QuaxelAccountGhost [] Ghosts
     uint64 NextId = (uint64)1
     uint64 Generation
     // Where the accounts are saved; empty keeps them in memory only (tests).
@@ -94,10 +118,8 @@ QuaxelAccountService
         if !HasPepper { return QuaxelAccountResultCode.ServerError }
         uint8 [16] key
         AddressKey(from, key)
-        if RegistrationsSince(key, now - QuaxelAccountService.Day) >= RegistrationsPerDay { return QuaxelAccountResultCode.TooManyRegistrations }
-        if FindByUserName(userName) >= 0 { return QuaxelAccountResultCode.UserNameTaken }
-        if FindByEmail(email) >= 0 { return QuaxelAccountResultCode.EmailTaken }
-        if Accounts.Len >= QuaxelAccountService.MaxAccounts { return QuaxelAccountResultCode.ServerError }
+        check = RegisterAllowed(key, now, userName, email)
+        if check != QuaxelAccountResultCode.Ok { return check }
         QuaxelAccount made
         made.Id = NextId
         made.UserName = userName
@@ -111,6 +133,7 @@ QuaxelAccountService
         if !HashPassword(password, made.Salt, made.MemoryKiB, made.Passes, made.Hash) { return QuaxelAccountResultCode.ServerError }
         NextId = NextId + (uint64)1
         Accounts += made
+        ForgetOldRegistrations(now)
         QuaxelAccountAddressMark mark
         mark.Key = key
         mark.Seconds = now
@@ -150,12 +173,14 @@ QuaxelAccountService
         int i = -1
         if QuaxelAccountRules.ValidEmail(loginName) { i = FindByEmail(loginName) }
         else if QuaxelAccountRules.ValidUserName(loginName) { i = FindByUserName(loginName) }
+        if QuaxelAccountRules.ValidPassword(password) && i < 0 && GhostLocked(loginName, now) { return QuaxelAccountResultCode.Locked }
         if !QuaxelAccountRules.ValidPassword(password) || i < 0 {
             // The same answer, and about the same time, as a wrong password,
             // so a login can't tell whether an account exists.
-            if QuaxelAccountRules.ValidPassword(password) { BurnHash(password) }
             NoteFailure(key, now)
-            return QuaxelAccountResultCode.WrongLogin
+            if !QuaxelAccountRules.ValidPassword(password) { return QuaxelAccountResultCode.WrongLogin }
+            BurnHash(password)
+            return GhostFailure(loginName, now)
         }
         if Accounts[i].LockedUntil > now { return QuaxelAccountResultCode.Locked }
         uint8 [16] salt = Accounts[i].Salt
@@ -301,6 +326,79 @@ QuaxelAccountService
         HashedLogins += mark
     }
 
+    -NoteTaken(uint8 [16]& key, long now, bool email)
+    {
+        for -t : Taken {
+            if t.Seconds < now - QuaxelAccountService.Day { Taken -= t }
+        }
+        QuaxelAccountTaken told
+        told.Key = key
+        told.Seconds = now
+        told.Email = email
+        Taken += told
+    }
+
+    -int TakenSince(uint8 [16]& key, long since, bool email)
+    {
+        int n = 0
+        for t : Taken {
+            uint8 [16] other = t.Key
+            if t.Email == email && t.Seconds > since && SameKey(other, key) { n++ }
+        }
+        return n
+    }
+
+    GhostKey(QuaxelAccountField& loginName, uint8 [16]& outKey)
+    {
+        uint8 [100] text
+        for i : 0; i < loginName.Length && i < 100; i++ { text[i] = (uint8)QuaxelAccountRules.Lower((int)loginName.Bytes[i]) }
+        Crypto.Hash((byte*)&outKey[0], 16, (byte*)&text[0], Math.Min(loginName.Length, 100))
+    }
+
+    -int FindGhost(uint8 [16]& key)
+    {
+        for i : 0; i < (int)Ghosts.Len; i++ {
+            uint8 [16] other = Ghosts[i].Key
+            if SameKey(other, key) { return i }
+        }
+        return -1
+    }
+
+    // Names no account can have aren't worth a lock: they are refused anyway.
+    -bool CanHaveAccount(QuaxelAccountField& loginName) { return QuaxelAccountRules.ValidEmail(loginName) || QuaxelAccountRules.ValidUserName(loginName) }
+
+    -bool GhostLocked(QuaxelAccountField& loginName, long now)
+    {
+        if !CanHaveAccount(loginName) { return false }
+        uint8 [16] key
+        GhostKey(loginName, key)
+        int i = FindGhost(key)
+        return i >= 0 && Ghosts[i].LockedUntil > now
+    }
+
+    // A wrong password for a name without an account, counted and answered as
+    // an account's is.
+    -QuaxelAccountResultCode GhostFailure(QuaxelAccountField& loginName, long now)
+    {
+        if !CanHaveAccount(loginName) { return QuaxelAccountResultCode.WrongLogin }
+        QuaxelAccountGhost ghost
+        GhostKey(loginName, ghost.Key)
+        uint8 [16] key = ghost.Key
+        int i = FindGhost(key)
+        if i >= 0 {
+            ghost = Ghosts[i]
+            Ghosts -= [i]
+        }
+        if ghost.LockedUntil <= now { ghost.WrongPasswords++ }
+        if ghost.WrongPasswords >= QuaxelAccountService.LockAfter {
+            ghost.WrongPasswords = 0
+            ghost.LockedUntil = now + QuaxelAccountService.LockSeconds
+        }
+        if Ghosts.Len >= QuaxelAccountService.MaxGhosts { Ghosts -= [0] }
+        Ghosts += ghost
+        return ghost.LockedUntil > now ? QuaxelAccountResultCode.Locked | QuaxelAccountResultCode.WrongLogin
+    }
+
     -int HashedSince(uint8 [16]& key, long since)
     {
         int n = 0
@@ -337,6 +435,14 @@ QuaxelAccountService
             if a[i] != b[i] { return false }
         }
         return true
+    }
+
+    // Network addresses are kept only as long as the daily limit needs them.
+    ForgetOldRegistrations(long now)
+    {
+        for i : (int)Registrations.Len - 1; i >= 0; i-- {
+            if Registrations[i].Seconds < now - QuaxelAccountService.Day { Registrations -= [i] }
+        }
     }
 
     // IPv4 whole; IPv6 by its first 64 bits.
@@ -619,6 +725,12 @@ QuaxelAccountService
     // Logins one address may have hashed in the window, right or wrong.
     #int AddressLogins = 30
     #int MaxAccounts = 1000000
+    // How often one address is told that an email has an account, a day, and
+    // that a user name is taken, in the window. After that it hears nothing
+    // about any, so nobody can go through a list to see who plays.
+    #int EmailLookups = 5
+    #int NameLookups = 20
+    #int MaxGhosts = 4096
 }
 
 QuaxelAccountStore
@@ -719,6 +831,27 @@ QuaxelAccountTesting
     }
 }
 T{
+    WhoHasAnAccountCantBeLookedUpFromAList()
+    {
+        QuaxelAccountService accounts
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 1)
+        long t = (long)500000
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        for k : 0; k < QuaxelAccountService.EmailLookups; k++ { T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 2, t, "raven@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.EmailTaken) }
+        // From here a taken email and a free one get the same answer, all day.
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 2, t + (long)80000, "raven@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.TooManyAttempts)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 2, t + (long)80000, "crow@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.TooManyAttempts)
+        // Nobody else is held up, and she can register the day after.
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 3, t, "rook@example.com", "Rook", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 2, t + QuaxelAccountService.Day, "crow@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // User names likewise, for the shorter window: a good one takes some tries.
+        for k : 0; k < QuaxelAccountService.NameLookups; k++ { T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 4, t, "jay@example.com", "RAVEN", "feathers and ash"), QuaxelAccountResultCode.UserNameTaken) }
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 4, t, "jay@example.com", "Jay", "feathers and ash"), QuaxelAccountResultCode.TooManyAttempts)
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 4, t + QuaxelAccountService.AddressWindow, "jay@example.com", "Jay", "feathers and ash"), QuaxelAccountResultCode.Ok)
+    }
+
     OneRegistrationPerAddressPerDay()
     {
         QuaxelAccountService accounts
@@ -737,6 +870,9 @@ T{
         T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 3, t, "Raven@Example.COM", "Crow", "feathers and ash"), QuaxelAccountResultCode.EmailTaken)
         T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 3, t, "crow@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.Ok)
         T.AreEqual(accounts.Accounts.Len, (long)4)
+        // An address is forgotten once the limit no longer needs it.
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 5, t + (long)200000, "wren@example.com", "Wren", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        T.AreEqual(accounts.Registrations.Len, (long)1)
     }
 
     LoginsCheckTheHashAndLockAfterWrongPasswords()
@@ -765,6 +901,11 @@ T{
         T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 8, t, "raven", "wrong password"), QuaxelAccountResultCode.Locked)
         T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 1, t + (long)899, "raven", "feathers and ash"), QuaxelAccountResultCode.Locked)
         T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 1, t + (long)900, "raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        // A name nobody has locks just the same, so a lock tells nothing.
+        for k : 0; k < 4; k++ { T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 13 + k, t, "nobody2", "wrong password"), QuaxelAccountResultCode.WrongLogin) }
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 18, t, "Nobody2", "wrong password"), QuaxelAccountResultCode.Locked)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 11, t + (long)899, "nobody2", "feathers and ash"), QuaxelAccountResultCode.Locked)
+        T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 11, t + (long)900, "nobody2", "feathers and ash"), QuaxelAccountResultCode.WrongLogin)
         // Ten failures from one address refuse it, before any hashing, for 15 minutes.
         for k : 0; k < 10; k++ { QuaxelAccountTesting.TryLogin(accounts, 9, t + (long)1000, "ghost" + (string)char(97 + k), "wrong password") }
         T.AreEqual(QuaxelAccountTesting.TryLogin(accounts, 9, t + (long)1000, "raven", "feathers and ash"), QuaxelAccountResultCode.TooManyAttempts)

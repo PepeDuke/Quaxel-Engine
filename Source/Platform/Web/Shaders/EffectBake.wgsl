@@ -29,24 +29,24 @@ var<storage> unnamed: Grid;
 @group(0) @binding(0)
 var<storage, read_write> unnamed_1: Page_1;
 
-fn cellIndexvi3_(c: ptr<function, vec3<i32>>) -> i32 {
+fn cellIndex_u0028_vi3_u003b(c: ptr<function, vec3<i32>>) -> i32 {
     let _e61 = (*c)[0u];
     let _e63 = (*c)[1u];
     let _e65 = (*c)[2u];
     return (_e61 + (64i * (_e63 + (64i * _e65))));
 }
 
-fn mortonCellvi3_(p: ptr<function, vec3<i32>>) -> i32 {
+fn mortonCell_u0028_vi3_u003b(p: ptr<function, vec3<i32>>) -> i32 {
     var bits: vec3<i32>;
 
     let _e61 = (*p);
     let _e64 = (*p);
     let _e71 = (*p);
-    bits = (((_e61 & vec3(1i)) | ((_e64 & vec3(2i)) << bitcast<vec3<u32>>(vec3(2i)))) | ((_e71 & vec3(4i)) << bitcast<vec3<u32>>(vec3(4i))));
+    bits = (((_e61 & vec3(1i)) | ((_e64 & vec3(2i)) << vec3<u32>(vec3(2i)))) | ((_e71 & vec3(4i)) << vec3<u32>(vec3(4i))));
     let _e79 = bits[0u];
     let _e81 = bits[1u];
     let _e86 = bits[2u];
-    return ((_e79 | (_e81 << bitcast<u32>(1i))) | (_e86 << bitcast<u32>(2i)));
+    return ((_e79 | (_e81 << u32(1i))) | (_e86 << u32(2i)));
 }
 
 fn main_1() {
@@ -100,23 +100,23 @@ fn main_1() {
     let _e127 = v;
     let _e128 = b;
     param = (_e127 - (_e128 * vec3(8i)));
-    let _e132 = mortonCellvi3_((&param));
+    let _e132 = mortonCell_u0028_vi3_u003b((&param));
     m = _e132;
     let _e133 = offset;
     let _e134 = m;
-    let _e140 = unnamed.grid[(_e133 + (_e134 >> bitcast<u32>(5i)))];
+    let _e140 = unnamed.grid[(_e133 + (_e134 >> u32(5i)))];
     let _e141 = m;
-    if (((_e140 >> bitcast<u32>((_e141 & 31i))) & 1i) == 0i) {
+    if (((_e140 >> u32((_e141 & 31i))) & 1i) == 0i) {
         return;
     }
     let _e147 = c_1;
     param_1 = _e147;
-    let _e148 = cellIndexvi3_((&param_1));
+    let _e148 = cellIndex_u0028_vi3_u003b((&param_1));
     i = _e148;
     let _e150 = pc.base;
     let _e152 = i;
     let _e158 = i;
-    let _e162 = atomicOr((&unnamed_1.words[((_e150 + 271104i) + (_e152 >> bitcast<u32>(5i)))]), (1i << bitcast<u32>((_e158 & 31i))));
+    let _e162 = atomicOr((&unnamed_1.words[((_e150 + 271104i) + (_e152 >> u32(5i)))]), (1i << u32((_e158 & 31i))));
     return;
 }
 

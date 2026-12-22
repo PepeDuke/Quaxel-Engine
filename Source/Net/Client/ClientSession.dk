@@ -111,6 +111,16 @@ QuaxelNetClient
         return true
     }
 
+    // A retry keeps its keys; a connection after one that worked gets new ones.
+    -bool FreshKeys()
+    {
+        if !SecurityEnabled { return true }
+        uint8 [32] secret = ClientSecretKey
+        bool used = QuaxelNetSecurity.IsZeroKey32(secret)
+        QuaxelNetSecurity.Wipe32(secret)
+        return !used || EnableSecurity()
+    }
+
     SetExpectedServerPublicKey(uint8 [32]& serverPublicKey)
     {
         for i : 0; i < 32; i++ { ExpectedServerPublicKey[i] = serverPublicKey[i] }
@@ -148,6 +158,7 @@ QuaxelNetClient
     bool Connect(uint32 clientId, QuaxelNetEndpoint serverEndpoint, QuaxelLoopbackLink& link)
     {
         Reset()
+        if !FreshKeys() { return false }
         ClientId = clientId
         ServerEndpoint = serverEndpoint
         State = QuaxelNetConnectionState.Connecting
@@ -217,6 +228,7 @@ QuaxelNetClient
     bool ConnectUdp(uint32 clientId, QuaxelNetEndpoint serverEndpoint, double nowSeconds, QuaxelPacketOutbox& outbox)
     {
         Reset()
+        if !FreshKeys() { return false }
         ClientId = clientId
         ServerEndpoint = serverEndpoint
         State = QuaxelNetConnectionState.Connecting
@@ -759,14 +771,21 @@ QuaxelNetClient
         uint32 assignedNetId = reader.ReadU32(payload)
         uint32 serverTick = reader.ReadU32(payload)
         if reader.Failed { return false }
+        // The answer to a retry, or a copy someone kept: starting the cipher
+        // over would let old packets in again.
+        if State == QuaxelNetConnectionState.Connected { return false }
         if SecurityEnabled {
             uint8 hasSrvPub = reader.ReadU8(payload)
-            if reader.Failed || hasSrvPub == (uint8)0 || reader.Remaining() < 32 {
+            if reader.Failed || hasSrvPub == (uint8)0 || reader.Remaining() < 32 + 32 + 16 {
                 RejectedCryptoCount++
                 return false
             }
             uint8 [32] srvPub
             for i : 0; i < 32; i++ { srvPub[i] = reader.ReadU8(payload) }
+            uint8 [32] srvOnce
+            for i : 0; i < 32; i++ { srvOnce[i] = reader.ReadU8(payload) }
+            uint8 [16] proof
+            for i : 0; i < 16; i++ { proof[i] = reader.ReadU8(payload) }
             if reader.Failed { return false }
             if HasExpectedServerKey {
                 uint8 [32] expected
@@ -784,12 +803,14 @@ QuaxelNetClient
                 cliPub[i] = ClientPublicKey[i]
             }
             for i : 0; i < 8; i++ { salt[i] = ClientSalt[i] }
-            bool ok = Cipher.InitClient(cliSec, cliPub, srvPub, salt)
+            bool ok = Cipher.InitClient(cliSec, cliPub, srvPub, srvOnce, proof, salt)
             QuaxelNetSecurity.Wipe32(cliSec)
             if !ok {
                 RejectedCryptoCount++
                 return false
             }
+            // Used once. The next connection makes its own (ConnectUdp, Connect).
+            for i : 0; i < 32; i++ { ClientSecretKey[i] = (uint8)0 }
         }
         LocalNetId = assignedNetId
         LocalTick = serverTick

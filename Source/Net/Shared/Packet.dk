@@ -3,7 +3,7 @@
 
 QuaxelNetConstants
 #{
-    #uint16 ProtocolVersion = 3
+    #uint16 ProtocolVersion = 4
     // Conservative UDP payload ceiling to stay below Ethernet/IPv6 MTU fragmentation.
     #int MaxPacketBytes = 1200
     // Client-side command redundancy per packet (Multiplayer.md section 7.1).

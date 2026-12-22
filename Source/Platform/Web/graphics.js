@@ -167,7 +167,7 @@ class BrowserGraphics {
         this.drawLayout=device.createBindGroupLayout({entries:[binding(0,frag,'read-only-storage'),binding(1,frag,'uniform',true)]});
         this.frameLayout=device.createBindGroupLayout({entries:[binding(0,frag,'uniform'),...[1,2].map(i=>({
             binding:i,visibility:frag,texture:{sampleType:'depth'}
-        }))]});
+        })),binding(3,frag,'read-only-storage')]});
         this.effectLayouts=[false,true].map(bake=>device.createBindGroupLayout({entries:[
             binding(0,compute,'storage'),binding(1,compute,'uniform',true),
             ...(bake?[binding(2,compute,'read-only-storage')]:[])
@@ -211,8 +211,12 @@ class BrowserGraphics {
         this.pointMap=this.depth(384,2048,'Point shadows');
         this.frameData=new Float32Array(372);
         this.frameBuffer=this.device.createBuffer({size:this.frameData.byteLength,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+        // Floor telegraphs: a count, then up to 64 marks of 16 words.
+        this.markWords=new Uint32Array(4+64*16);
+        this.markBuffer=this.device.createBuffer({label:'Ground marks',size:this.markWords.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
         this.frameGroup=this.device.createBindGroup({layout:this.frameLayout,entries:[
-            {binding:0,resource:{buffer:this.frameBuffer}},{binding:1,resource:this.sunMap.createView()},{binding:2,resource:this.pointMap.createView()}
+            {binding:0,resource:{buffer:this.frameBuffer}},{binding:1,resource:this.sunMap.createView()},{binding:2,resource:this.pointMap.createView()},
+            {binding:3,resource:{buffer:this.markBuffer}}
         ]});
         return 1;
     }
@@ -308,6 +312,20 @@ class BrowserGraphics {
         this.sceneDrawn=true;
         return 1;
     }
+    groundMark(words) {
+        if (!this.markWords) return 0;
+        const count=this.markWords[0];
+        if (count<64) { this.markWords.set(words,4+count*16); this.markWords[0]=count+1; }
+        return 1;
+    }
+    // Written once the frame is whole and before it is submitted, so the scene
+    // drawn earlier in the same frame sees marks that were added after it.
+    uploadMarks() {
+        const count=this.markWords[0];
+        if (count || this.marksShown) this.device.queue.writeBuffer(this.markBuffer,0,this.markWords,0,4+count*16);
+        this.marksShown=count>0;
+        this.markWords[0]=0;
+    }
     mesh(vertices,indices) {
         const create=(data,usage)=>{
             const buffer=this.device.createBuffer({size:data.byteLength,usage:usage|GPUBufferUsage.COPY_DST});
@@ -340,6 +358,7 @@ class BrowserGraphics {
         }
         this.renderHud();
         this.uniforms.upload();
+        this.uploadMarks();
         this.profiler?.finish(this.encoder);
         this.device.queue.submit([this.encoder.finish()]);
         this.profiler?.submitted(this.scene,this.points.length,this.casters.length,this.traces.length);

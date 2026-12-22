@@ -14,6 +14,11 @@ QuaxelProcessNative
         return WideSystem("\"" + command + "\"")
     }
 
+    // Opens a web page in the player's browser; 0 when it could not.
+    int OpenPage(string url) { return RunCommand("start \"\" \"" + url + "\"") == 0 ? 1 | 0 }
+
+    int OpenWindow(string url, string message) { return 0 }
+
     // The full path of the running program, or "".
     string ExecutablePath()
     {

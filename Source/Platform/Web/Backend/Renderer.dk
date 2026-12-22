@@ -34,7 +34,7 @@ QuaxelPlatformBackend
     bool SubmitBoundedCaster(int handle, void* boxFromWorld, void* bounds, bool actor) { return QuaxelBrowser.Caster(handle, boxFromWorld, bounds) != 0 }
     bool AddShadowCaster(int handle, void* boxFromWorld) { return QuaxelBrowser.Caster(handle, boxFromWorld, null) != 0 }
     bool LightVoxels(void* worldFromClip, void* lighting) { return QuaxelBrowser.Light(worldFromClip, lighting) != 0 }
-    bool AddGroundMark(void* data) { return false }
+    bool AddGroundMark(void* data) { return QuaxelBrowser.GroundMark(data) != 0 }
 
     bool EnsureEffectPages(int pages) { return QuaxelBrowser.Pages(pages) != 0 }
     bool ResetEffect(int slot) { return QuaxelBrowser.Reset(slot) != 0 }

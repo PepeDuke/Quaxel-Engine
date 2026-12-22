@@ -32,6 +32,10 @@ QuaxelServerPeer
     // of the same session), or it would take over this peer's slot.
     uint8 [32] ClientPublicKey
     uint8 [8] ClientSalt
+    // The public half of the key made for this connection alone, and the proof
+    // that it is the server's: a retried request gets the same answer.
+    uint8 [32] OnceKey
+    uint8 [16] KeyProof
     uint64 ConnectTokenNonce
     // The character the peer's signed connect token names; 0 without one.
     uint64 CharacterId
@@ -1251,12 +1255,16 @@ QuaxelNetServer
             srvSec[i] = ServerSecretKey[i]
             srvPub[i] = ServerPublicKey[i]
         }
-        bool ok = Peers[slot].Cipher.InitServer(srvSec, srvPub, clientPub, clientSalt)
+        uint8 [32] once
+        uint8 [16] proof
+        bool ok = Peers[slot].Cipher.InitServer(srvSec, srvPub, clientPub, clientSalt, once, proof)
         QuaxelNetSecurity.Wipe32(srvSec)
         if !ok {
             RejectedCryptoCount++
             return false
         }
+        Peers[slot].OnceKey = once
+        Peers[slot].KeyProof = proof
         for i : 0; i < 32; i++ { Peers[slot].ClientPublicKey[i] = clientPub[i] }
         for i : 0; i < 8; i++ { Peers[slot].ClientSalt[i] = clientSalt[i] }
         if tokenNonce != (uint64)0 && Peers[slot].ConnectTokenNonce != tokenNonce {
@@ -1290,6 +1298,8 @@ QuaxelNetServer
         if SecurityEnabled {
             writer.WriteU8((uint8)1)
             for i : 0; i < 32; i++ { writer.WriteU8(ServerPublicKey[i]) }
+            for i : 0; i < 32; i++ { writer.WriteU8(Peers[slot].OnceKey[i]) }
+            for i : 0; i < 16; i++ { writer.WriteU8(Peers[slot].KeyProof[i]) }
         }
     }
 

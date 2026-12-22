@@ -19,6 +19,94 @@ QuaxelNetLoopbackTests
 {
 }
 T{
+    // Every connection has its own keys; a changed one-time key or proof, or a
+    // second "connected" answer, never gets through (Multiplayer.md section 16).
+    EveryConnectionHasItsOwnKeyAndASwappedOneIsRefused()
+    {
+        QuaxelNetServer server
+        QuaxelNetClient client
+        T.IsTrue(client.EnableSecurity())
+        uint8 [32] serverSecret
+        uint8 [32] pinned
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(serverSecret, pinned))
+        T.IsTrue(server.EnableSecurityWithKeyPair(serverSecret, pinned))
+        client.SetExpectedServerPublicKey(pinned)
+        QuaxelPacketOutbox toServer
+        QuaxelPacketOutbox toClient
+        QuaxelNetEndpoint at = QuaxelNetEndpoint.LoopbackV4((uint16)33000)
+        QuaxelNetEndpoint serverAt = QuaxelNetEndpoint.LoopbackV4((uint16)7777)
+        QuaxelNetEndpoint to
+        uint8 [1200] data
+        int len = 0
+
+        T.IsTrue(client.ConnectUdp((uint32)5, serverAt, 1.0, toServer))
+        T.IsTrue(toServer.Pop(to, data, len))
+        T.IsTrue(server.OnDatagram(at, data, len, 1.0, toClient))
+        // After the header and her id.
+        uint8 [32] firstClient
+        for i : 0; i < 32; i++ { firstClient[i] = data[18 + 4 + i] }
+        uint8 [1200] accept
+        int acceptLen = 0
+        T.IsTrue(toClient.Pop(to, accept, acceptLen))
+        // The one-time key and the proof are its last 48 bytes: each byte of
+        // them counts.
+        for i : acceptLen - 48; i < acceptLen; i++ {
+            uint8 [1200] changed = accept
+            changed[i] = changed[i] ^ (uint8)1
+            client.OnDatagram(serverAt, changed, acceptLen, 1.0, toServer)
+            T.AreEqual(client.State, QuaxelNetConnectionState.Connecting)
+            T.IsFalse(client.Cipher.Ready)
+        }
+        // The answer without them, as an older server gives it.
+        uint8 [1200] old = accept
+        client.OnDatagram(serverAt, old, acceptLen - 48, 1.0, toServer)
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connecting)
+
+        // Lost on the way: the retry is answered with the same key.
+        T.IsTrue(client.ConnectUdp((uint32)5, serverAt, 2.0, toServer))
+        T.IsTrue(toServer.Pop(to, data, len))
+        T.IsTrue(server.OnDatagram(at, data, len, 2.0, toClient))
+        uint8 [1200] again
+        int againLen = 0
+        T.IsTrue(toClient.Pop(to, again, againLen))
+        T.AreEqual(againLen, acceptLen)
+        for i : acceptLen - 48; i < acceptLen; i++ { T.AreEqual((int)again[i], (int)accept[i]) }
+        T.IsTrue(client.OnDatagram(serverAt, again, againLen, 2.0, toServer))
+        T.AreEqual(client.State, QuaxelNetConnectionState.Connected)
+        // Both agree on the keys.
+        QuaxelPlayerCommand command
+        command.Tick = client.LocalTick + (uint32)1
+        T.IsTrue(client.SendCommandUdp(command, 2.0, toServer))
+        T.IsTrue(toServer.Pop(to, data, len))
+        T.IsTrue(server.OnDatagram(at, data, len, 2.0, toClient))
+        // The same answer once more changes nothing.
+        T.IsFalse(client.OnDatagram(serverAt, accept, acceptLen, 2.1, toServer))
+        T.IsTrue(client.Cipher.Ready)
+
+        // The next connection has another key on both sides.
+        uint8 [32] firstOnce
+        for i : 0; i < 32; i++ {
+            firstOnce[i] = accept[acceptLen - 48 + i]
+        }
+        T.IsTrue(client.ConnectUdp((uint32)6, serverAt, 3.0, toServer))
+        T.IsTrue(toServer.Pop(to, data, len))
+        T.IsTrue(server.OnDatagram(at, data, len, 3.0, toClient))
+        uint8 [32] secondClient
+        for i : 0; i < 32; i++ { secondClient[i] = data[18 + 4 + i] }
+        uint8 [32] secondOnce
+        // The answer is the last packet sent to her.
+        int waiting = 0
+        while toClient.Pop(to, data, waiting) {
+            again = data
+            againLen = waiting
+        }
+        for i : 0; i < 32; i++ {
+            secondOnce[i] = again[againLen - 48 + i]
+        }
+        T.IsFalse(QuaxelNetSecurity.KeysEqual32(firstClient, secondClient))
+        T.IsFalse(QuaxelNetSecurity.KeysEqual32(firstOnce, secondOnce))
+    }
+
     ClientAndServerConnectAndExchangeCommandsOverSimulatedLatency()
     {
         QuaxelLoopbackLink link

@@ -2,18 +2,11 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>@GAME@</title>
-<style>
-* { box-sizing:border-box } body { margin:0; background:#090c10; color:#eee; font:16px system-ui }
-main { position:fixed; inset:0; display:grid; grid-template: minmax(0,1fr) / minmax(0,1fr); place-items:center }
-canvas { grid-area:1/1; width:100%; height:100%; image-rendering:pixelated }
-#overlay { pointer-events:none } #status { grid-area:1/1; z-index:1; padding:1em; background:#13171c }
-#display { position:fixed; top:8px; right:8px; padding:5px 9px; background:#13171ce6; color:#eee; font-size:13px }
-#display summary, #display select { cursor:pointer }
-#display label { display:block; margin-top:8px }
-</style>
+<link rel="stylesheet" href="@shell.css@">
 <main><canvas id="scene" tabindex="0" aria-label="@GAME@"></canvas><canvas id="overlay"></canvas>
-<div id="status" role="status">Loading @GAME@…</div></main>
+<div id="status" role="status"><span id="status-text">Loading @GAME@…</span><progress id="loading" max="1" hidden></progress></div><div id="notice" role="alert" title="Click to hide" hidden></div></main>
 <details id="display"><summary>Display</summary>
 <label>3D resolution <select id="render-scale">
 <option value="1" selected>100% (native)</option>
@@ -24,6 +17,7 @@ canvas { grid-area:1/1; width:100%; height:100%; image-rendering:pixelated }
 <!-- Hidden from players; ?profile in the URL still shows the overlay.
 <label><input type="checkbox" id="performance-stats"> Performance stats</label> -->
 </details>
-<script src="shadows.js"></script><script src="graphics.js"></script><script src="browser.js"></script>
-<script>Quaxel.launch("@GAME@");</script>
+<!-- No inline script or style, so a host can forbid both (Content-Security-Policy). -->
+<script src="@shadows.js@"></script><script src="@graphics.js@"></script>
+<script src="@browser.js@" data-game="@GAME@" data-files="@files.json@" data-ticker="@ticker.js@"></script>
 </html>

@@ -41,12 +41,15 @@ QuaxelNetEndpoint
     uint8 Family
     uint8 [16] Address
     uint16 Port
+    // Which of the web gateway's sessions this is, or 0 for UDP. Players in
+    // browsers have no port of their own that the server sees.
+    uint32 Link
 
     bool IsValid() { return Family == (uint8)4 || Family == (uint8)6 }
 
     bool Equals(QuaxelNetEndpoint other)
     {
-        if Family != other.Family || Port != other.Port { return false }
+        if Family != other.Family || Port != other.Port || Link != other.Link { return false }
         int count = Family == (uint8)4 ? 4 | (Family == (uint8)6 ? 16 | 0)
         for i : 0; i < count; i++ {
             if Address[i] != other.Address[i] { return false }

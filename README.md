@@ -40,11 +40,20 @@ Hellfeather to build the playable game. The game uses its existing Duck entry
 point, simulation and assets. From the Hellfeather repository:
 
 ```powershell
-python -m http.server 8000 --bind 127.0.0.1 --directory .duck/build/web/wasm64/release/site
+python ../Quaxel-Engine/Tools/Web/serve.py .duck/build/web/wasm64/release/site
 ```
 
-Open `http://127.0.0.1:8000/Hellfeather.html` in a browser with WebGPU,
-WebAssembly Memory64 and JSPI. Deploy the contents of `site/` together.
+`serve.py` sends the security headers a real host should. Open
+`http://127.0.0.1:8000/` in a browser with WebGPU, WebAssembly Memory64 and JSPI
+(up-to-date Chrome or Edge). Deploy the contents of `site/` together. Every file
+but the page and `launch.json` has its content's hash in its name, so a host may
+let browsers keep those forever. The URL gives the game arguments (`?arg=`) only on this
+computer; elsewhere they come from the host's `launch.json`, so a link can't
+send a player's login to another server. Editing a shader needs
+`python Tools/Web/shaders.py`, with `glslc` and `naga` (`cargo install naga-cli`).
+
+Online, browsers use WebTransport: the game server takes them itself
+(`Source/Net/Server/WebGateway.dk`), on its own UDP port with a TLS certificate.
 The page unpacks the game assets before startup and keeps saves in browser
 storage for the game's origin. Each frame yields to the browser's animation
 scheduler. A key press or pointer press enables audio.

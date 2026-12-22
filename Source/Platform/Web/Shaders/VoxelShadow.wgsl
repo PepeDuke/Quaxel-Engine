@@ -17,27 +17,27 @@ var<private> gl_FragCoord_1: vec4<f32>;
 var<uniform> draw: Draw;
 var<private> gl_FragDepth: f32 = 0f;
 
-fn mortonvi3_(p: ptr<function, vec3<i32>>) -> i32 {
+fn morton_u0028_vi3_u003b(p: ptr<function, vec3<i32>>) -> i32 {
     var bits: vec3<i32>;
 
     let _e33 = (*p);
     let _e36 = (*p);
     let _e43 = (*p);
-    bits = (((_e33 & vec3(1i)) | ((_e36 & vec3(2i)) << bitcast<vec3<u32>>(vec3(2i)))) | ((_e43 & vec3(4i)) << bitcast<vec3<u32>>(vec3(4i))));
+    bits = (((_e33 & vec3(1i)) | ((_e36 & vec3(2i)) << vec3<u32>(vec3(2i)))) | ((_e43 & vec3(4i)) << vec3<u32>(vec3(4i))));
     let _e51 = bits[0u];
     let _e53 = bits[1u];
     let _e58 = bits[2u];
-    return ((_e51 | (_e53 << bitcast<u32>(1i))) | (_e58 << bitcast<u32>(2i)));
+    return ((_e51 | (_e53 << u32(1i))) | (_e58 << u32(2i)));
 }
 
-fn unpackBricksi1_(packed: ptr<function, i32>) -> vec3<i32> {
+fn unpackBricks_u0028_i1_u003b(packed: ptr<function, i32>) -> vec3<i32> {
     let _e32 = (*packed);
     let _e34 = (*packed);
     let _e38 = (*packed);
-    return vec3<i32>((_e32 & 1023i), ((_e34 >> bitcast<u32>(10i)) & 1023i), ((_e38 >> bitcast<u32>(20i)) & 1023i));
+    return vec3<i32>((_e32 & 1023i), ((_e34 >> u32(10i)) & 1023i), ((_e38 >> u32(20i)) & 1023i));
 }
 
-fn wordi1_(at: ptr<function, i32>) -> i32 {
+fn word_u0028_i1_u003b(at: ptr<function, i32>) -> i32 {
     let _e32 = (*at);
     let _e35 = unnamed.gridWords[_e32];
     return _e35;
@@ -98,11 +98,11 @@ fn main_1() {
     let _e82 = draw.viewport;
     xy = (((_e79 * 2f) / _e82.zw) - vec2(1f));
     param = 0i;
-    let _e87 = wordi1_((&param));
+    let _e87 = word_u0028_i1_u003b((&param));
     param_1 = 1i;
-    let _e88 = wordi1_((&param_1));
+    let _e88 = word_u0028_i1_u003b((&param_1));
     param_2 = 2i;
-    let _e89 = wordi1_((&param_2));
+    let _e89 = word_u0028_i1_u003b((&param_2));
     dims = vec3<i32>(_e87, _e88, _e89);
     let _e91 = dims;
     bricks = ((_e91 + vec3(7i)) / vec3(8i));
@@ -139,11 +139,11 @@ fn main_1() {
     if (_e155 != 0i) {
         let _e159 = draw.flags[1u];
         param_3 = _e159;
-        let _e160 = unpackBricksi1_((&param_3));
+        let _e160 = unpackBricks_u0028_i1_u003b((&param_3));
         occupiedFirst = (_e160 * vec3(8i));
         let _e165 = draw.flags[2u];
         param_4 = _e165;
-        let _e166 = unpackBricksi1_((&param_4));
+        let _e166 = unpackBricks_u0028_i1_u003b((&param_4));
         let _e169 = dims;
         occupiedEnd = min((_e166 * vec3(8i)), _e169);
     }
@@ -250,18 +250,18 @@ fn main_1() {
             let _e280 = bricks[1u];
             let _e282 = brick[2u];
             param_5 = ((3i + _e273) + (_e276 * (_e278 + (_e280 * _e282))));
-            let _e287 = wordi1_((&param_5));
+            let _e287 = word_u0028_i1_u003b((&param_5));
             base = _e287;
             let _e288 = cell;
             param_6 = (_e288 & vec3(7i));
-            let _e291 = mortonvi3_((&param_6));
+            let _e291 = morton_u0028_vi3_u003b((&param_6));
             index = _e291;
             let _e292 = base;
             if (_e292 != 0i) {
                 let _e294 = base;
                 let _e295 = index;
-                param_7 = (_e294 + (_e295 >> bitcast<u32>(5i)));
-                let _e299 = wordi1_((&param_7));
+                param_7 = (_e294 + (_e295 >> u32(5i)));
+                let _e299 = word_u0028_i1_u003b((&param_7));
                 local = _e299;
             } else {
                 local = 0i;
@@ -274,7 +274,7 @@ fn main_1() {
             if _e302 {
                 let _e303 = mask;
                 let _e304 = index;
-                phi_410_ = (((_e303 >> bitcast<u32>((_e304 & 31i))) & 1i) != 0i);
+                phi_410_ = (((_e303 >> u32((_e304 & 31i))) & 1i) != 0i);
             }
             let _e311 = phi_410_;
             if _e311 {
@@ -288,12 +288,12 @@ fn main_1() {
                 size = 1i;
                 let _e315 = mask;
                 let _e316 = index;
-                if (((_e315 >> bitcast<u32>((_e316 & 24i))) & 255i) == 0i) {
+                if (((_e315 >> u32((_e316 & 24i))) & 255i) == 0i) {
                     let _e322 = mask;
                     let _e323 = base;
                     let _e324 = index;
-                    param_8 = (_e323 + ((_e324 >> bitcast<u32>(5i)) ^ 1i));
-                    let _e329 = wordi1_((&param_8));
+                    param_8 = (_e323 + ((_e324 >> u32(5i)) ^ 1i));
+                    let _e329 = word_u0028_i1_u003b((&param_8));
                     size = select(2i, 4i, ((_e322 | _e329) == 0i));
                 }
             }

@@ -28,7 +28,7 @@ fn main_1() {
     var first: i32;
     var bits: u32;
     var i: i32;
-    var any: u32;
+    var any_: u32;
     var i_1: i32;
     var local: i32;
 
@@ -59,7 +59,7 @@ fn main_1() {
             if (_e96 != 0i) {
                 let _e98 = i;
                 let _e101 = bits;
-                bits = (_e101 | (1u << bitcast<u32>(_e98)));
+                bits = (_e101 | (1u << u32(_e98)));
             }
             continue;
         } else {
@@ -75,7 +75,7 @@ fn main_1() {
         let _e107 = t;
         let _e111 = bits;
         let _e112 = t;
-        let _e117 = atomicOr((&mask[(_e107 >> bitcast<u32>(2i))]), (_e111 << bitcast<u32>(((_e112 & 3u) * 8u))));
+        let _e117 = atomicOr((&mask[(_e107 >> u32(2i))]), (_e111 << u32(((_e112 & 3u) * 8u))));
     }
     workgroupBarrier();
     let _e118 = t;
@@ -88,15 +88,15 @@ fn main_1() {
     }
     let _e130 = t;
     if (_e130 == 0u) {
-        any = 0u;
+        any_ = 0u;
         i_1 = 0i;
         loop {
             let _e132 = i_1;
             if (_e132 < 16i) {
                 let _e134 = i_1;
                 let _e136 = atomicLoad((&mask[_e134]));
-                let _e137 = any;
-                any = (_e137 | _e136);
+                let _e137 = any_;
+                any_ = (_e137 | _e136);
                 continue;
             } else {
                 break;
@@ -108,7 +108,7 @@ fn main_1() {
         }
         let _e142 = pc.base;
         let _e144 = brick;
-        let _e146 = any;
+        let _e146 = any_;
         if (_e146 != 0u) {
             let _e148 = brick;
             local = (515i + (_e148 * 528i));

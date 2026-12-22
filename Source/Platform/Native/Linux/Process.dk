@@ -17,6 +17,11 @@ QuaxelProcessNative
         return 128 + (status & 0x7F)
     }
 
+    // Opens a web page in the player's browser; 0 when it could not.
+    int OpenPage(string url) { return RunCommand("xdg-open " + Quote(url) + " >/dev/null 2>&1") == 0 ? 1 | 0 }
+
+    int OpenWindow(string url, string message) { return 0 }
+
     // The full path of the running program, or "".
     string ExecutablePath()
     {

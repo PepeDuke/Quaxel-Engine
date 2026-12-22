@@ -50,7 +50,13 @@ def compile_model(path, compiler):
             output.write(HEADER.pack(b"QVXC", VERSION, checksum, 1))
             output.write(SECTION.pack(b"AO01", len(data), zlib.adler32(data)))
             output.write(data)
-        os.replace(staged, cache)
+        try:
+            os.replace(staged, cache)
+        except PermissionError:
+            # Windows keeps a file that a program still holds. The cache only
+            # saves work: a game that can't use it shades the model itself.
+            print(f"WARNING: {cache.name} is locked and stays out of date. If this keeps happening, restart the computer.")
+            return None
     return True
 
 
@@ -64,8 +70,9 @@ def main():
     subprocess.run([builder, "build", ROOT / "Tools/Qvoxc/Qvoxc.dkp", "--profile", "release"], check=True)
     compiler = ROOT / (".duck/qvoxc/release/Qvoxc.exe" if windows else ".duck/qvoxc/release/Qvoxc")
     files = sorted(args.assets.rglob("*.qvox")) if args.assets.is_dir() else [args.assets]
-    changed = sum(compile_model(path, compiler) for path in files)
-    print(f"QVOXC: {changed} compiled, {len(files)-changed} current")
+    results = [compile_model(path, compiler) for path in files]
+    print(f"QVOXC: {results.count(True)} compiled, {results.count(False)} current" +
+          (f", {results.count(None)} locked" if None in results else ""))
 
 
 if __name__ == "__main__":

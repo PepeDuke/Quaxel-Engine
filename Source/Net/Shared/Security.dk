@@ -89,6 +89,38 @@ QuaxelNetSecurity
         for i : 0; i < 8; i++ { material[64 + i] = clientSalt[i] }
         return Crypto.Hash((byte*)&outSalt[0], 16, (byte*)&material[0], 72)
     }
+
+    // One key from two: whoever lacks either can't make it.
+    bool MixKeys(uint8 [32]& a, uint8 [32]& b, uint8 [32]& outKey)
+    {
+        uint8 [64] both
+        for i : 0; i < 32; i++ {
+            both[i] = a[i]
+            both[32 + i] = b[i]
+        }
+        bool ok = Crypto.Hash((byte*)&outKey[0], 32, (byte*)&both[0], 64)
+        Wipe64(both)
+        return ok
+    }
+
+    // The server's proof that it holds the pinned key, over the one-time key
+    // it sends: a keyed BLAKE2b (the key first; BLAKE2b has no length
+    // extension) under a key only the two of them can make.
+    bool ProveKey(uint8 [32]& secret, uint8 [32]& onceKey, uint8 [8]& clientSalt, uint8 [16]& outProof)
+    {
+        uint8 [80] material
+        for i : 0; i < 32; i++ {
+            material[i] = secret[i]
+            material[32 + i] = onceKey[i]
+        }
+        for i : 0; i < 8; i++ {
+            material[64 + i] = clientSalt[i]
+            material[72 + i] = (uint8)(75 + i)
+        }
+        bool ok = Crypto.Hash((byte*)&outProof[0], 16, (byte*)&material[0], 80)
+        Crypto.Wipe((byte*)&material[0], 80)
+        return ok
+    }
 }
 
 // Short-lived Ed25519-signed connect token issued by the login service and verified
@@ -286,7 +318,15 @@ QuaxelReplayWindow
 }
 
 // Per-connection XChaCha20-Poly1305 AEAD packet cipher with directional session keys
-// and anti-replay protection. Header bytes [0..15] are authenticated as AAD and remain
+// and anti-replay protection.
+//
+// The keys come from two X25519 exchanges with the client's one-time key: one
+// with the server's pinned key, which proves who the server is, and one with a
+// key the server makes for this connection alone and forgets at once. So the
+// pinned key, stolen later, opens nothing recorded before (forward secrecy).
+// The server proves the one-time key is its own (ProveKey) before the client
+// sends anything secret.
+// Header bytes [0..15] are authenticated as AAD and remain
 // readable so sequence/routing checks happen without decrypting forged packets.
 QuaxelSessionCipher
 {
@@ -313,47 +353,64 @@ QuaxelSessionCipher
         RejectedReplayCount = 0
     }
 
-    bool InitClient(uint8 [32]& clientSecret, uint8 [32]& clientPublic, uint8 [32]& serverPublic, uint8 [8]& clientSalt)
+    // False, with nothing to seal or open with, when the proof isn't the pinned server's.
+    bool InitClient(uint8 [32]& clientSecret, uint8 [32]& clientPublic, uint8 [32]& serverPublic, uint8 [32]& serverOnce, uint8 [16]& proof, uint8 [8]& clientSalt)
     {
         Reset()
         uint8 [32] rx
         uint8 [32] tx
-        uint8 [16] salt
+        uint8 [32] rxOnce
+        uint8 [32] txOnce
+        uint8 [16] expected
         bool ok = Crypto.ClientSessionKeys((byte*)&rx[0], (byte*)&tx[0], (byte*)&clientSecret[0], (byte*)&clientPublic[0], (byte*)&serverPublic[0])
-        if ok { ok = QuaxelNetSecurity.DeriveSessionSalt(clientPublic, serverPublic, clientSalt, salt) }
-        if ok {
-            for i : 0; i < 32; i++ {
-                ReceiveKey[i] = rx[i]
-                SendKey[i] = tx[i]
-            }
-            for i : 0; i < 16; i++ { SessionSalt[i] = salt[i] }
-            IsServerSide = false
-            Ready = true
-        }
+        if ok { ok = QuaxelNetSecurity.ProveKey(rx, serverOnce, clientSalt, expected) && Crypto.Equal((byte*)&expected[0], (byte*)&proof[0], 16) }
+        if ok { ok = Crypto.ClientSessionKeys((byte*)&rxOnce[0], (byte*)&txOnce[0], (byte*)&clientSecret[0], (byte*)&clientPublic[0], (byte*)&serverOnce[0]) }
+        if ok { ok = Use(rx, tx, rxOnce, txOnce, clientPublic, serverPublic, clientSalt, false) }
         QuaxelNetSecurity.Wipe32(rx)
         QuaxelNetSecurity.Wipe32(tx)
+        QuaxelNetSecurity.Wipe32(rxOnce)
+        QuaxelNetSecurity.Wipe32(txOnce)
         return ok
     }
 
-    bool InitServer(uint8 [32]& serverSecret, uint8 [32]& serverPublic, uint8 [32]& clientPublic, uint8 [8]& clientSalt)
+    // Makes the one-time key too; only its public half and the proof leave here.
+    bool InitServer(uint8 [32]& serverSecret, uint8 [32]& serverPublic, uint8 [32]& clientPublic, uint8 [8]& clientSalt, uint8 [32]& outOnce, uint8 [16]& outProof)
     {
         Reset()
         uint8 [32] rx
         uint8 [32] tx
-        uint8 [16] salt
-        bool ok = Crypto.ServerSessionKeys((byte*)&rx[0], (byte*)&tx[0], (byte*)&serverSecret[0], (byte*)&serverPublic[0], (byte*)&clientPublic[0])
-        if ok { ok = QuaxelNetSecurity.DeriveSessionSalt(clientPublic, serverPublic, clientSalt, salt) }
-        if ok {
-            for i : 0; i < 32; i++ {
-                ReceiveKey[i] = rx[i]
-                SendKey[i] = tx[i]
-            }
-            for i : 0; i < 16; i++ { SessionSalt[i] = salt[i] }
-            IsServerSide = true
-            Ready = true
-        }
+        uint8 [32] rxOnce
+        uint8 [32] txOnce
+        uint8 [32] once
+        bool ok = QuaxelNetSecurity.GenerateX25519KeyPair(once, outOnce)
+        if ok { ok = Crypto.ServerSessionKeys((byte*)&rx[0], (byte*)&tx[0], (byte*)&serverSecret[0], (byte*)&serverPublic[0], (byte*)&clientPublic[0]) }
+        if ok { ok = QuaxelNetSecurity.ProveKey(tx, outOnce, clientSalt, outProof) }
+        if ok { ok = Crypto.ServerSessionKeys((byte*)&rxOnce[0], (byte*)&txOnce[0], (byte*)&once[0], (byte*)&outOnce[0], (byte*)&clientPublic[0]) }
+        if ok { ok = Use(rx, tx, rxOnce, txOnce, clientPublic, serverPublic, clientSalt, true) }
+        QuaxelNetSecurity.Wipe32(once)
         QuaxelNetSecurity.Wipe32(rx)
         QuaxelNetSecurity.Wipe32(tx)
+        QuaxelNetSecurity.Wipe32(rxOnce)
+        QuaxelNetSecurity.Wipe32(txOnce)
+        return ok
+    }
+
+    -bool Use(uint8 [32]& rx, uint8 [32]& tx, uint8 [32]& rxOnce, uint8 [32]& txOnce, uint8 [32]& clientPublic, uint8 [32]& serverPublic, uint8 [8]& clientSalt, bool serverSide)
+    {
+        uint8 [32] receive
+        uint8 [32] send
+        uint8 [16] salt
+        bool ok = QuaxelNetSecurity.MixKeys(rx, rxOnce, receive) && QuaxelNetSecurity.MixKeys(tx, txOnce, send)
+        if ok { ok = QuaxelNetSecurity.DeriveSessionSalt(clientPublic, serverPublic, clientSalt, salt) }
+        if ok {
+            ReceiveKey = receive
+            SendKey = send
+            SessionSalt = salt
+            IsServerSide = serverSide
+            Ready = true
+        }
+        QuaxelNetSecurity.Wipe32(receive)
+        QuaxelNetSecurity.Wipe32(send)
         return ok
     }
 
@@ -496,8 +553,31 @@ T{
 
         QuaxelSessionCipher clientCipher
         QuaxelSessionCipher serverCipher
-        T.IsTrue(clientCipher.InitClient(cliSec, cliPub, srvPub, salt))
-        T.IsTrue(serverCipher.InitServer(srvSec, srvPub, cliPub, salt))
+        uint8 [32] once
+        uint8 [16] proof
+        T.IsTrue(serverCipher.InitServer(srvSec, srvPub, cliPub, salt, once, proof))
+        T.IsTrue(clientCipher.InitClient(cliSec, cliPub, srvPub, once, proof, salt))
+
+        // Someone in the middle with the pinned key's public half and a key of
+        // their own: the client gives up and has nothing to send with.
+        uint8 [32] theirSec
+        uint8 [32] theirPub
+        T.IsTrue(QuaxelNetSecurity.GenerateX25519KeyPair(theirSec, theirPub))
+        QuaxelSessionCipher theirs
+        uint8 [32] theirOnce
+        uint8 [16] theirProof
+        T.IsTrue(theirs.InitServer(theirSec, theirPub, cliPub, salt, theirOnce, theirProof))
+        QuaxelSessionCipher fooled
+        T.IsFalse(fooled.InitClient(cliSec, cliPub, srvPub, theirOnce, theirProof, salt))
+        T.IsFalse(fooled.Ready)
+        T.IsFalse(fooled.InitClient(cliSec, cliPub, srvPub, theirOnce, proof, salt))
+        T.IsFalse(fooled.Ready)
+        // The stolen pinned key alone gives other keys than the connection's.
+        uint8 [32] rx
+        uint8 [32] tx
+        T.IsTrue(Crypto.ServerSessionKeys((byte*)&rx[0], (byte*)&tx[0], (byte*)&srvSec[0], (byte*)&srvPub[0], (byte*)&cliPub[0]))
+        uint8 [32] used = serverCipher.ReceiveKey
+        T.IsFalse(QuaxelNetSecurity.KeysEqual32(rx, used))
 
         // Build a valid 18B header + 8B payload.
         QuaxelPacketWriter w
