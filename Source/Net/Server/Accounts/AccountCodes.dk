@@ -1,0 +1,543 @@
+// Emailed codes: how a player who forgot her password sets a new one, and how
+// she confirms that her account is to be deleted. The code proves she reads
+// the account's email.
+//
+// - A code is 8 random letters and digits (40 bits), works for 15 minutes and
+//   dies after 5 wrong tries. Only its hash is kept, in memory. A new one
+//   replaces the last for the same purpose, and one for resetting a password
+//   can't delete an account.
+// - Asking to reset a password is answered the same whether or not the account
+//   exists, and wrong codes count as failed logins from that address.
+// - At most AsksPerAddress and AsksPerAccount a day, and AsksPerDay in all, so
+//   nobody can use the server to flood a mailbox.
+// - A new password ends every kept login, and an email says it was changed.
+// - The words of the mails, and sending them, are the game's (TakeMail).
+
+QuaxelAccountMailKind : int
+#@{
+    ResetCode, DeleteCode, PasswordChanged, AccountDeleted, ConfirmCode
+}
+
+// A mail to send. Code is empty for those that carry none.
+QuaxelAccountMail
+{
+    QuaxelAccountMailKind Kind
+    string To = ""
+    string UserName = ""
+    string Code = ""
+}
+
+QuaxelAccountCode
+{
+    uint8 [32] Hash
+    uint64 AccountId
+    bool Deleting
+    long Expires
+    int Tries
+}
+
+QuaxelAccountAsk
+{
+    uint8 [16] Key
+    uint64 AccountId
+    // Of an address not registered yet, a hash; else empty.
+    uint8 [16] Mailbox
+    long Seconds
+}
+
+QuaxelAccountService
+{
+    // Set by the server while its mail server answers.
+    bool MailReady
+    int CodesSent
+    int PasswordsReset
+    int Erased
+    -QuaxelAccountCode [] Codes
+    -QuaxelAccountAsk [] Asks
+    -QuaxelAccountMail [] Mails
+
+    bool TakeMail(QuaxelAccountMail& out)
+    {
+        if Mails.Len == 0 { return false }
+        out = Mails[0]
+        Mails -= [0]
+        return true
+    }
+
+    -Mail(QuaxelAccountMailKind kind, int account, string code)
+    {
+        QuaxelAccountMail mail
+        mail.Kind = kind
+        mail.To = Accounts[account].Email.Text()
+        mail.UserName = Accounts[account].UserName.Text()
+        mail.Code = code
+        Mails += mail
+    }
+
+    int FindById(uint64 id)
+    {
+        for i : 0; i < (int)Accounts.Len; i++ {
+            if Accounts[i].Id == id { return i }
+        }
+        return -1
+    }
+
+    -int FindByLoginName(QuaxelAccountField& loginName)
+    {
+        if QuaxelAccountRules.ValidEmail(loginName) { return FindByEmail(loginName) }
+        return QuaxelAccountRules.ValidUserName(loginName) ? FindByUserName(loginName) | -1
+    }
+
+    // "Forgot password?": CodeSent whether or not there is such an account.
+    QuaxelAccountResultCode AskReset(uint8 [16]& key, QuaxelAccountField& loginName, long now)
+    {
+        if !MailReady { return QuaxelAccountResultCode.NoMail }
+        int i = FindByLoginName(loginName)
+        QuaxelAccountResultCode may = MayAsk(key, i >= 0 ? Accounts[i].Id | (uint64)0, now)
+        if may != QuaxelAccountResultCode.Ok { return may }
+        if i < 0 || AsksOf(Accounts[i].Id, now) > QuaxelAccountService.AsksPerAccount { return QuaxelAccountResultCode.CodeSent }
+        return MakeCode(i, false, now)
+    }
+
+    // Deleting the account she is logged in to: emails her a code.
+    QuaxelAccountResultCode AskDelete(uint8 [16]& key, uint64 accountId, long now)
+    {
+        if !MailReady { return QuaxelAccountResultCode.NoMail }
+        int i = FindById(accountId)
+        if i < 0 { return QuaxelAccountResultCode.ServerError }
+        QuaxelAccountResultCode may = MayAsk(key, accountId, now)
+        if may != QuaxelAccountResultCode.Ok { return may }
+        if AsksOf(accountId, now) > QuaxelAccountService.AsksPerAccount { return QuaxelAccountResultCode.TooManyCodes }
+        return MakeCode(i, true, now)
+    }
+
+    // Counts this ask, or says why there can't be one.
+    -QuaxelAccountResultCode MayAsk(uint8 [16]& key, uint64 accountId, long now)
+    {
+        int mine = 0
+        for i : (int)Asks.Len - 1; i >= 0; i-- {
+            if Asks[i].Seconds <= now - QuaxelAccountService.Day {
+                Asks -= [i]
+                continue
+            }
+            uint8 [16] other = Asks[i].Key
+            if SameKey(other, key) { mine++ }
+        }
+        if mine >= QuaxelAccountService.AsksPerAddress { return QuaxelAccountResultCode.TooManyCodes }
+        if (int)Asks.Len >= QuaxelAccountService.AsksPerDay { return QuaxelAccountResultCode.NoMail }
+        QuaxelAccountAsk ask
+        ask.Key = key
+        ask.AccountId = accountId
+        ask.Seconds = now
+        Asks += ask
+        return QuaxelAccountResultCode.Ok
+    }
+
+    -int AsksOf(uint64 accountId, long now)
+    {
+        int n = 0
+        for a : Asks {
+            if a.AccountId == accountId && a.Seconds > now - QuaxelAccountService.Day { n++ }
+        }
+        return n
+    }
+
+    // A new random code, or nothing when there is no randomness to be had.
+    -string CodeText()
+    {
+        uint8 [8] random
+        if !Crypto.Random((byte*)&random[0], 8) { return "" }
+        string letters = "ABCDEFGHJKMNPQRSTVWXYZ23456789"
+        string text = ""
+        for i : 0; i < 8; i++ {
+            // 30 characters: 240 to 255 would favour the first, so draw again.
+            while random[i] >= (uint8)240 {
+                uint8 [1] other
+                if !Crypto.Random((byte*)&other[0], 1) { return "" }
+                random[i] = other[0]
+            }
+            text = text + (string)char((int)CodeUnitAt(letters, (long)((int)random[i] % 30)))
+        }
+        return text
+    }
+
+    -QuaxelAccountResultCode MakeCode(int account, bool deleting, long now)
+    {
+        string text = CodeText()
+        if Length(text) == 0 { return QuaxelAccountResultCode.ServerError }
+        uint64 id = Accounts[account].Id
+        ForgetCodes(id, deleting, now)
+        QuaxelAccountCode code
+        QuaxelAccountField field
+        field.Set(text)
+        HashCode(field, code.Hash)
+        field.Wipe()
+        code.AccountId = id
+        code.Deleting = deleting
+        code.Expires = now + QuaxelAccountService.CodeSeconds
+        Codes += code
+        Mail(deleting ? QuaxelAccountMailKind.DeleteCode | QuaxelAccountMailKind.ResetCode, account, text)
+        CodesSent++
+        return QuaxelAccountResultCode.CodeSent
+    }
+
+    -HashCode(QuaxelAccountField& code, uint8 [32]& out) { Crypto.Hash((byte*)&out[0], 32, (byte*)&code.Bytes[0], code.Length) }
+
+    // An account's codes for one purpose, and every one that ran out.
+    -ForgetCodes(uint64 accountId, bool deleting, long now)
+    {
+        for i : (int)Codes.Len - 1; i >= 0; i-- {
+            if (Codes[i].AccountId == accountId && Codes[i].Deleting == deleting) || Codes[i].Expires <= now { Codes -= [i] }
+        }
+    }
+
+    // Whether this is the code she was sent. A wrong one counts against it.
+    -bool RightCode(uint64 accountId, bool deleting, QuaxelAccountField& code, long now)
+    {
+        for i : 0; i < (int)Codes.Len; i++ {
+            if Codes[i].AccountId != accountId || Codes[i].Deleting != deleting || Codes[i].Expires <= now { continue }
+            uint8 [32] kept = Codes[i].Hash
+            uint8 [32] given
+            HashCode(code, given)
+            if QuaxelAccountRules.ValidCode(code) && Crypto.Equal((byte*)&kept[0], (byte*)&given[0], 32) { return true }
+            Codes[i].Tries = Codes[i].Tries + 1
+            if Codes[i].Tries >= QuaxelAccountService.CodeTries { Codes -= [i] }
+            return false
+        }
+        return false
+    }
+
+    // Ok, and whose password it is, when the code is right and the password
+    // will do. The code is used up; the password's hash is made off the tick.
+    -QuaxelAccountResultCode ResetChecked(uint8 [16]& key, QuaxelAccountField& loginName, QuaxelAccountField& code, QuaxelAccountField& password, QuaxelAccountField& confirm, long now, uint64& outId)
+    {
+        QuaxelAccountResultCode check = QuaxelAccountRules.CheckNewPassword(password, confirm)
+        if check != QuaxelAccountResultCode.Ok { return check }
+        if FailuresSince(key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressFailures { return QuaxelAccountResultCode.TooManyAttempts }
+        int i = FindByLoginName(loginName)
+        if i < 0 || !RightCode(Accounts[i].Id, false, code, now) {
+            NoteFailure(key, now)
+            return QuaxelAccountResultCode.WrongCode
+        }
+        QuaxelAccountField userName = Accounts[i].UserName
+        if password.SameAs(userName) { return QuaxelAccountResultCode.BadPassword }
+        outId = Accounts[i].Id
+        ForgetCodes(outId, false, now)
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // The new password's hash is done.
+    -QuaxelAccountResultCode FinishReset(QuaxelAccountPending& p, QuaxelPasswordJob& job)
+    {
+        int i = FindById(p.AccountId)
+        if i < 0 { return QuaxelAccountResultCode.WrongCode }
+        QuaxelAccount before = Accounts[i]
+        Accounts[i].Salt = p.Salt
+        Accounts[i].Hash = job.Hash
+        Accounts[i].MemoryKiB = p.MemoryKiB
+        Accounts[i].Passes = p.Passes
+        Accounts[i].WrongPasswords = 0
+        Accounts[i].LockedUntil = (long)0
+        if !Save() {
+            Accounts[i] = before
+            return QuaxelAccountResultCode.ServerError
+        }
+        // Whoever was logged in with the old one no longer is.
+        for s : (int)Sessions.Len - 1; s >= 0; s-- {
+            if Sessions[s].AccountId == p.AccountId { RevokeAt(s) }
+        }
+        Mail(QuaxelAccountMailKind.PasswordChanged, i, "")
+        PasswordsReset++
+        return QuaxelAccountResultCode.PasswordChanged
+    }
+
+    // Whether her account may be deleted with this code. It stays good until
+    // Erase, so a deletion that failed halfway can be tried again.
+    bool MayDelete(uint64 accountId, QuaxelAccountField& code, long now) { return accountId != (uint64)0 && RightCode(accountId, true, code, now) }
+
+    // Deletes an account: its email, names, password hash and kept logins. The
+    // game erases what else belongs to it first. Its id is never used again.
+    bool Erase(uint64 accountId)
+    {
+        int at = FindById(accountId)
+        if at < 0 { return false }
+        QuaxelAccount gone = Accounts[at]
+        if Length(DbUrl) > 0 && !EraseFromDb(accountId) { return false }
+        Mail(QuaxelAccountMailKind.AccountDeleted, at, "")
+        Accounts -= [at]
+        bool saved = true
+        if Length(DbUrl) == 0 {
+            // Both copies, so the older one doesn't keep her.
+            saved = Save()
+            if saved { Save() }
+        }
+        if !saved {
+            Accounts += gone
+            Mails -= [Mails.Len - 1]
+            return false
+        }
+        for s : (int)Sessions.Len - 1; s >= 0; s-- {
+            if Sessions[s].AccountId == accountId { Sessions -= [s] }
+        }
+        if Length(DbUrl) == 0 {
+            SaveSessionsFile()
+            SaveSessionsFile()
+        } else if Length(Folder) > 0 {
+            // Files from before the database, which would bring her back.
+            for which : 0; which < 2; which++ {
+                QuaxelFiles.Remove(FilePath(which))
+                QuaxelFiles.Remove(SessionFilePath(which))
+            }
+        }
+        for i : (int)Codes.Len - 1; i >= 0; i-- {
+            if Codes[i].AccountId == accountId { Codes -= [i] }
+        }
+        for i : (int)Asks.Len - 1; i >= 0; i-- {
+            if Asks[i].AccountId == accountId { Asks[i].AccountId = (uint64)0 }
+        }
+        Erased++
+        return true
+    }
+
+    -bool EraseFromDb(uint64 accountId)
+    {
+        if !EnsureDbOpen() { return false }
+        db : Db
+        if db.Execute("BEGIN") < 0 { return false }
+        bool ok = true
+        string [2] statements = {"DELETE FROM account_sessions WHERE account_id = ?", "DELETE FROM accounts WHERE id = ?"}
+        for i : 0; i < 2 && ok; i++ {
+            stmt :: db.Prepare((name)statements[i])
+            ok = stmt.IsReady()
+            if ok {
+                stmt.AddLong((long)accountId)
+                ok = stmt.Execute() >= 0
+            }
+        }
+        if ok {
+            next :: db.Prepare("INSERT INTO ledger_meta (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)")
+            ok = next.IsReady()
+            if ok {
+                next.AddString("next_account_id")
+                next.AddLong((long)NextId)
+                ok = next.Execute() >= 0
+            }
+        }
+        if ok && db.Execute("COMMIT") >= 0 { return true }
+        db.Execute("ROLLBACK")
+        return false
+    }
+}
+#{
+    #long CodeSeconds = 900
+    #int CodeTries = 5
+    #int AsksPerAddress = 10
+    #int AsksPerAccount = 5
+    #int AsksPerDay = 300
+}
+T{
+    AnEmailedCodeSetsANewPasswordOnce()
+    {
+        QuaxelAccountService accounts
+        long t = (long)100000
+        QuaxelAccountCodeTesting.Prepare(accounts, t)
+        QuaxelAccountToken kept
+        T.IsTrue(accounts.IssueSession(accounts.Accounts[0].Id, t, kept))
+        T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 2, "Raven", t), QuaxelAccountResultCode.CodeSent)
+        QuaxelAccountMail mail
+        T.IsTrue(accounts.TakeMail(mail))
+        T.AreEqual(mail.To, "raven@example.com")
+        T.AreEqual((int)Length(mail.Code), 8)
+        // A weak password leaves the code usable.
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 2, "raven", mail.Code, "password1", t), QuaxelAccountResultCode.BadPassword)
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 2, "raven@example.com", mail.Code, "ash and feathers", t + (long)899), QuaxelAccountResultCode.PasswordChanged)
+        T.AreEqual(accounts.SessionCount(), 0)
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 2, "raven", mail.Code, "other feathers", t + (long)899), QuaxelAccountResultCode.WrongCode)
+        T.IsTrue(accounts.TakeMail(mail))
+        T.AreEqual(mail.Kind, QuaxelAccountMailKind.PasswordChanged)
+        T.AreEqual((int)Length(mail.Code), 0)
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        QuaxelAccountField who
+        uint64 id = (uint64)0
+        user.Set("Raven")
+        pass.Set("feathers and ash")
+        T.AreEqual(accounts.Login(QuaxelAccountTesting.Address(3), t, user, pass, id, who), QuaxelAccountResultCode.WrongLogin)
+        pass.Set("ash and feathers")
+        T.AreEqual(accounts.Login(QuaxelAccountTesting.Address(3), t, user, pass, id, who), QuaxelAccountResultCode.Ok)
+    }
+
+    AskingTellsNobodyWhoPlaysAndCodesRunOut()
+    {
+        QuaxelAccountService accounts
+        long t = (long)100000
+        QuaxelAccountCodeTesting.Prepare(accounts, t)
+        QuaxelAccountMail mail
+        T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 2, "nobody@example.com", t), QuaxelAccountResultCode.CodeSent)
+        T.IsFalse(accounts.TakeMail(mail))
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 2, "nobody@example.com", "ABCDEFGH", "ash and feathers", t), QuaxelAccountResultCode.WrongCode)
+        // Past its time.
+        QuaxelAccountCodeTesting.TryAsk(accounts, 2, "Raven", t)
+        T.IsTrue(accounts.TakeMail(mail))
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 2, "Raven", mail.Code, "ash and feathers", t + (long)900), QuaxelAccountResultCode.WrongCode)
+        // Five wrong tries, from different addresses, end it.
+        QuaxelAccountCodeTesting.TryAsk(accounts, 2, "Raven", t)
+        T.IsTrue(accounts.TakeMail(mail))
+        for i : 0; i < 5; i++ { T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 10 + i, "Raven", "ABCDEFGH", "ash and feathers", t), QuaxelAccountResultCode.WrongCode) }
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 20, "Raven", mail.Code, "ash and feathers", t), QuaxelAccountResultCode.WrongCode)
+        // A code to delete the account resets nothing, and the other way round.
+        uint8 [16] key
+        accounts.AddressKey(QuaxelAccountTesting.Address(1), key)
+        uint64 id = accounts.Accounts[0].Id
+        T.AreEqual(accounts.AskDelete(key, id, t), QuaxelAccountResultCode.CodeSent)
+        T.IsTrue(accounts.TakeMail(mail))
+        T.AreEqual(QuaxelAccountCodeTesting.TryReset(accounts, 21, "Raven", mail.Code, "ash and feathers", t), QuaxelAccountResultCode.WrongCode)
+        QuaxelAccountField code
+        code.Set(mail.Code)
+        T.IsTrue(accounts.MayDelete(id, code, t))
+        T.IsFalse(accounts.MayDelete(id + (uint64)1, code, t))
+        T.IsFalse(accounts.MayDelete((uint64)0, code, t))
+        // Without a mail server nothing is promised.
+        accounts.MailReady = false
+        T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 2, "Raven", t), QuaxelAccountResultCode.NoMail)
+        T.AreEqual(accounts.AskDelete(key, id, t), QuaxelAccountResultCode.NoMail)
+    }
+
+    AMailboxCantBeFlooded()
+    {
+        QuaxelAccountService accounts
+        long t = (long)100000
+        QuaxelAccountCodeTesting.Prepare(accounts, t)
+        QuaxelAccountMail mail
+        int mails = 0
+        // From many addresses: the answer stays the same, the mails stop.
+        for i : 0; i < 9; i++ {
+            T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 30 + i, "Raven", t), QuaxelAccountResultCode.CodeSent)
+            while accounts.TakeMail(mail) { mails++ }
+        }
+        T.AreEqual(mails, 5)
+        // From one address, whoever it asks for.
+        for i : 0; i < 10; i++ { T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 50, "nobody@example.com", t), QuaxelAccountResultCode.CodeSent) }
+        T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 50, "nobody@example.com", t), QuaxelAccountResultCode.TooManyCodes)
+        T.AreEqual(QuaxelAccountCodeTesting.TryAsk(accounts, 50, "Raven", t + (long)86400), QuaxelAccountResultCode.CodeSent)
+        T.IsTrue(accounts.TakeMail(mail))
+    }
+
+    // Gone from the database and from both files, still gone after a restart,
+    // and its id isn't given to the next player.
+    AnErasedAccountStaysGone()
+    {
+        string [2] places = {"sqlite:.duck/erase-accounts.db", ""}
+        for place : places {
+            string folder = ".duck/erase-accounts"
+            QuaxelFiles.MakeFolders(folder)
+            QuaxelFiles.Remove(".duck/erase-accounts.db")
+            QuaxelFiles.Remove(".duck/erase-accounts.db-wal")
+            QuaxelFiles.Remove(".duck/erase-accounts.db-shm")
+            QuaxelAccountService accounts
+            accounts.Folder = folder
+            for which : 0; which < 2; which++ {
+                QuaxelFiles.Remove(accounts.FilePath(which))
+                QuaxelFiles.Remove(accounts.SessionFilePath(which))
+            }
+            accounts.DbUrl = place
+            T.IsTrue(accounts.Load())
+            QuaxelAccountCodeTesting.Prepare(accounts, (long)100000)
+            T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 2, (long)100000, "crow@example.com", "Crow", "feathers and ash"), QuaxelAccountResultCode.Ok)
+            uint64 id = accounts.Accounts[1].Id
+            QuaxelAccountToken kept
+            T.IsTrue(accounts.IssueSession(id, (long)100000, kept))
+            T.IsTrue(accounts.Erase(id))
+            T.IsFalse(accounts.Erase(id))
+            accounts.CloseDatabase()
+            for which : 0; which < 2; which++ {
+                uint8 [] bytes
+                if !QuaxelFiles.ReadBytes(accounts.FilePath(which), bytes) { continue }
+                for i : 0; i + 4 < (int)bytes.Len; i++ { T.IsFalse(bytes[i] == (uint8)99 && bytes[i + 1] == (uint8)114 && bytes[i + 2] == (uint8)111 && bytes[i + 3] == (uint8)119) }
+            }
+            QuaxelAccountService after
+            after.Folder = folder
+            after.DbUrl = place
+            T.IsTrue(after.Load())
+            T.IsTrue(after.LoadSessions((long)100000))
+            T.AreEqual((int)after.Accounts.Len, 1)
+            T.AreEqual(after.SessionCount(), 0)
+            T.IsTrue(after.NextId > id)
+            after.CloseDatabase()
+        }
+    }
+}
+
+// Helpers for the tests above.
+QuaxelAccountCodeTesting
+#{
+    QuaxelAccountResultCode Finished(QuaxelAccountService& accounts)
+    {
+        int ticket = 0
+        QuaxelAccountResultCode code = QuaxelAccountResultCode.Malformed
+        uint64 id = (uint64)0
+        QuaxelAccountField user
+        QuaxelAccountToken token
+        return accounts.Answered(ticket, code, id, user, token) ? code | QuaxelAccountResultCode.Malformed
+    }
+
+    // A registration, and its code, as the game sends them.
+    QuaxelAccountResultCode TryNew(QuaxelAccountService& accounts, int address, string mail, string who, long now)
+    {
+        QuaxelAccountField email
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        email.Set(mail)
+        user.Set(who)
+        pass.Set("feathers and ash")
+        uint8 [256] data
+        int n = QuaxelAccountCodec.EncodeRegister(email, user, pass, pass, true, false, data)
+        accounts.Ask(data, n, QuaxelAccountTesting.Address(address), true, false, now)
+        return Finished(accounts)
+    }
+
+    QuaxelAccountResultCode TryConfirm(QuaxelAccountService& accounts, int address, string mail, string code, long now)
+    {
+        QuaxelAccountField email
+        QuaxelAccountField given
+        email.Set(mail)
+        given.Set(code)
+        uint8 [256] data
+        int n = QuaxelAccountCodec.EncodeConfirm(email, given, data)
+        accounts.Ask(data, n, QuaxelAccountTesting.Address(address), true, false, now)
+        return Finished(accounts)
+    }
+
+    QuaxelAccountResultCode TryReset(QuaxelAccountService& accounts, int address, string who, string code, string password, long now)
+    {
+        QuaxelAccountField user
+        QuaxelAccountField given
+        QuaxelAccountField pass
+        user.Set(who)
+        given.Set(code)
+        pass.Set(password)
+        uint8 [256] data
+        int n = QuaxelAccountCodec.EncodeReset(user, given, pass, pass, data)
+        accounts.Ask(data, n, QuaxelAccountTesting.Address(address), true, false, now)
+        return Finished(accounts)
+    }
+
+    QuaxelAccountResultCode TryAsk(QuaxelAccountService& accounts, int address, string who, long now)
+    {
+        QuaxelAccountField user
+        user.Set(who)
+        uint8 [256] data
+        int n = QuaxelAccountCodec.EncodeAskReset(user, data)
+        accounts.Ask(data, n, QuaxelAccountTesting.Address(address), true, false, now)
+        return Finished(accounts)
+    }
+
+    Prepare(QuaxelAccountService& accounts, long now)
+    {
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 5)
+        accounts.MailReady = true
+        QuaxelAccountTesting.TryRegister(accounts, 1, now, "raven@example.com", "Raven", "feathers and ash")
+    }
+}

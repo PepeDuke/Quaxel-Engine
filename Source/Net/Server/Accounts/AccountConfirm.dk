@@ -1,0 +1,196 @@
+// Confirming the email of a new account. While ConfirmEmail is set, a
+// registration makes no account: it waits here, in memory only, until she
+// types the code emailed to its address. So nobody can take an email that
+// isn't theirs, and one mistyped or given up leaves nothing behind.
+//
+// - The code is made, and lives, like the others (AccountCodes.dk).
+// - It works only from the network that registered. Someone else registering
+//   the same email gets a registration and a code of their own, so she can't
+//   be made to confirm an account with a stranger's password.
+// - The name and email are reserved for nobody meanwhile: whoever confirms
+//   first has them, and they are checked again then.
+
+QuaxelAccountUnconfirmed
+{
+    uint8 [16] Key
+    // Everything but its id.
+    QuaxelAccount Made
+    bool Remember
+    uint8 [32] Hash
+    long Expires
+    int Tries
+}
+
+QuaxelAccountService
+{
+    // New accounts need the code. Set by the server.
+    bool ConfirmEmail
+    -QuaxelAccountUnconfirmed [] Unconfirmed
+
+    int UnconfirmedCount() { return (int)Unconfirmed.Len }
+
+    // Whether an email may be sent to an address that has no account yet; it
+    // is counted, before the costly hash.
+    -QuaxelAccountResultCode MayConfirm(uint8 [16]& key, QuaxelAccountField& email, long now)
+    {
+        if !MailReady { return QuaxelAccountResultCode.NoMail }
+        ForgetUnconfirmed(now)
+        uint8 [16] mailbox
+        GhostKey(email, mailbox)
+        int sent = 0
+        for a : Asks {
+            uint8 [16] other = a.Mailbox
+            if a.Seconds > now - QuaxelAccountService.Day && SameKey(other, mailbox) { sent++ }
+        }
+        if sent >= QuaxelAccountService.AsksPerAccount { return QuaxelAccountResultCode.TooManyCodes }
+        QuaxelAccountResultCode may = MayAsk(key, (uint64)0, now)
+        if may == QuaxelAccountResultCode.Ok { Asks[Asks.Len - 1].Mailbox = mailbox }
+        return may
+    }
+
+    // Keeps a registration until its code comes back, and emails the code.
+    -QuaxelAccountResultCode AwaitConfirm(uint8 [16]& key, QuaxelAccount& made, bool remember, long now)
+    {
+        string text = CodeText()
+        if Length(text) == 0 { return QuaxelAccountResultCode.ServerError }
+        ForgetUnconfirmed(now)
+        QuaxelAccountField email = made.Email
+        int before = FindUnconfirmed(key, email)
+        if before >= 0 { Unconfirmed -= [before] }
+        QuaxelAccountUnconfirmed waits
+        waits.Key = key
+        waits.Made = made
+        waits.Remember = remember
+        waits.Expires = now + QuaxelAccountService.CodeSeconds
+        QuaxelAccountField code
+        code.Set(text)
+        HashCode(code, waits.Hash)
+        code.Wipe()
+        Unconfirmed += waits
+        QuaxelAccountMail mail
+        mail.Kind = QuaxelAccountMailKind.ConfirmCode
+        mail.To = made.Email.Text()
+        mail.UserName = made.UserName.Text()
+        mail.Code = text
+        Mails += mail
+        CodesSent++
+        return QuaxelAccountResultCode.ConfirmEmail
+    }
+
+    // Her code is back: Ok, and the account is hers.
+    -QuaxelAccountResultCode ConfirmNow(uint8 [16]& key, QuaxelAccountField& email, QuaxelAccountField& code, long now, QuaxelAccountDone& done)
+    {
+        if FailuresSince(key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressFailures { return QuaxelAccountResultCode.TooManyAttempts }
+        ForgetUnconfirmed(now)
+        int i = FindUnconfirmed(key, email)
+        bool right = false
+        if i >= 0 {
+            uint8 [32] kept = Unconfirmed[i].Hash
+            uint8 [32] given
+            HashCode(code, given)
+            right = QuaxelAccountRules.ValidCode(code) && Crypto.Equal((byte*)&kept[0], (byte*)&given[0], 32)
+        }
+        if !right {
+            NoteFailure(key, now)
+            if i >= 0 {
+                Unconfirmed[i].Tries = Unconfirmed[i].Tries + 1
+                if Unconfirmed[i].Tries >= QuaxelAccountService.CodeTries { Unconfirmed -= [i] }
+            }
+            return QuaxelAccountResultCode.WrongCode
+        }
+        QuaxelAccount made = Unconfirmed[i].Made
+        bool remember = Unconfirmed[i].Remember
+        QuaxelAccountResultCode allowed = RegisterAllowed(key, now, made.UserName, made.Email)
+        if allowed != QuaxelAccountResultCode.Ok {
+            Unconfirmed -= [i]
+            return allowed
+        }
+        QuaxelAccountResultCode result = KeepNew(key, made, remember, now, done)
+        if result != QuaxelAccountResultCode.Ok { return result }
+        Unconfirmed -= [i]
+        Registered++
+        return result
+    }
+
+    -int FindUnconfirmed(uint8 [16]& key, QuaxelAccountField& email)
+    {
+        for i : 0; i < (int)Unconfirmed.Len; i++ {
+            uint8 [16] other = Unconfirmed[i].Key
+            QuaxelAccountField theirs = Unconfirmed[i].Made.Email
+            if SameKey(other, key) && theirs.SameAs(email) { return i }
+        }
+        return -1
+    }
+
+    // Those that ran out. The server also calls this now and then.
+    ForgetUnconfirmed(long now)
+    {
+        for i : (int)Unconfirmed.Len - 1; i >= 0; i-- {
+            if Unconfirmed[i].Expires <= now { Unconfirmed -= [i] }
+        }
+    }
+}
+T{
+    ANewAccountNeedsTheCodeFromItsEmail()
+    {
+        QuaxelAccountService accounts
+        long t = (long)100000
+        QuaxelAccountCodeTesting.Prepare(accounts, t)
+        accounts.ConfirmEmail = true
+        QuaxelAccountMail mail
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 2, "Crow@example.com", "Crow", t), QuaxelAccountResultCode.ConfirmEmail)
+        T.AreEqual((int)accounts.Accounts.Len, 1)
+        T.IsTrue(accounts.TakeMail(mail))
+        T.AreEqual(mail.Kind, QuaxelAccountMailKind.ConfirmCode)
+        T.AreEqual(mail.To, "crow@example.com")
+        // A wrong code, and the right one from elsewhere.
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 2, "crow@example.com", "ABCDEFGH", t), QuaxelAccountResultCode.WrongCode)
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 3, "crow@example.com", mail.Code, t), QuaxelAccountResultCode.WrongCode)
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 2, "crow@example.com", mail.Code, t + (long)899), QuaxelAccountResultCode.Ok)
+        T.AreEqual((int)accounts.Accounts.Len, 2)
+        T.AreEqual(accounts.UnconfirmedCount(), 0)
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 2, "crow@example.com", mail.Code, t), QuaxelAccountResultCode.WrongCode)
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        QuaxelAccountField who
+        uint64 id = (uint64)0
+        user.Set("crow")
+        pass.Set("feathers and ash")
+        T.AreEqual(accounts.Login(QuaxelAccountTesting.Address(4), t, user, pass, id, who), QuaxelAccountResultCode.Ok)
+        T.AreEqual(id, accounts.Accounts[1].Id)
+        // The day's registration from there is used up now, not before.
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 2, "owl@example.com", "Owlet", t + (long)900), QuaxelAccountResultCode.TooManyRegistrations)
+    }
+
+    AnEmailIsNobodysUntilConfirmed()
+    {
+        QuaxelAccountService accounts
+        long t = (long)100000
+        QuaxelAccountCodeTesting.Prepare(accounts, t)
+        accounts.ConfirmEmail = true
+        QuaxelAccountMail stranger
+        QuaxelAccountMail hers
+        // A stranger takes her email first; her own code still makes hers.
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 2, "crow@example.com", "Crow", t), QuaxelAccountResultCode.ConfirmEmail)
+        T.IsTrue(accounts.TakeMail(stranger))
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 3, "crow@example.com", "Crow", t), QuaxelAccountResultCode.ConfirmEmail)
+        T.IsTrue(accounts.TakeMail(hers))
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 3, "crow@example.com", stranger.Code, t), QuaxelAccountResultCode.WrongCode)
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 3, "crow@example.com", hers.Code, t), QuaxelAccountResultCode.Ok)
+        T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 2, "crow@example.com", stranger.Code, t), QuaxelAccountResultCode.UserNameTaken)
+        T.AreEqual(accounts.UnconfirmedCount(), 0)
+        // One mailbox gets five a day, from however many addresses.
+        for i : 0; i < 5; i++ { T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 10 + i, "owl@example.com", "Owlet", t), QuaxelAccountResultCode.ConfirmEmail) }
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 20, "OWL@example.com", "Owlet", t), QuaxelAccountResultCode.TooManyCodes)
+        // They run out and are forgotten, and five wrong codes end one.
+        T.AreEqual(accounts.UnconfirmedCount(), 5)
+        accounts.ForgetUnconfirmed(t + (long)900)
+        T.AreEqual(accounts.UnconfirmedCount(), 0)
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 21, "wren@example.com", "Wrenna", t), QuaxelAccountResultCode.ConfirmEmail)
+        for i : 0; i < 5; i++ { T.AreEqual(QuaxelAccountCodeTesting.TryConfirm(accounts, 21, "wren@example.com", "ABCDEFGH", t), QuaxelAccountResultCode.WrongCode) }
+        T.AreEqual(accounts.UnconfirmedCount(), 0)
+        // Without a mail server she is told so, before anything is kept.
+        accounts.MailReady = false
+        T.AreEqual(QuaxelAccountCodeTesting.TryNew(accounts, 22, "jay@example.com", "Jaybird", t), QuaxelAccountResultCode.NoMail)
+    }
+}

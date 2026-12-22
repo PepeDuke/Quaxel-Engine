@@ -566,6 +566,10 @@ QuaxelAccountService
             if a.Id >= NextId { NextId = a.Id + (uint64)1 }
         }
         if rows.Failed() { return false }
+        // Past the ids of deleted accounts too (Erase).
+        nextRows :: db.Query("SELECT v FROM ledger_meta WHERE k = 'next_account_id'")
+        if nextRows.Next() && (uint64)nextRows.GetLong(0) > NextId { NextId = (uint64)nextRows.GetLong(0) }
+        if nextRows.Failed() { return false }
 
         rRows :: db.Query("SELECT addr_key, seconds FROM account_registrations ORDER BY id")
         byte [16] keyBytes

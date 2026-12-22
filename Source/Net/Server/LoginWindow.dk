@@ -138,7 +138,8 @@ QuaxelLoginWindow
         Forget(out)
         if length < 34 || length > 33 + 256 || frame[0] != (uint8)1 { return false }
         // Only a form: a kept login, or another code, has no business here.
-        if frame[33] != QuaxelAccountCodec.Login && frame[33] != QuaxelAccountCodec.Register { return false }
+        uint8 kind = frame[33]
+        if kind != QuaxelAccountCodec.Login && kind != QuaxelAccountCodec.Register && kind != QuaxelAccountCodec.AskReset && kind != QuaxelAccountCodec.Reset && kind != QuaxelAccountCodec.Confirm { return false }
         for i : 0; i < 32; i++ { out.Code.Bytes[i] = frame[1 + i] }
         out.Code.Has = true
         out.Length = length - 33
@@ -295,6 +296,11 @@ T{
         T.IsFalse(window.Read(frame, 66, request))
         frame[33] = QuaxelAccountCodec.Await
         T.IsFalse(window.Read(frame, 66, request))
+        // Nor does deleting an account: that is the game's, logged in.
+        frame[33] = QuaxelAccountCodec.Delete
+        T.IsFalse(window.Read(frame, 42, request))
+        frame[33] = QuaxelAccountCodec.AskReset
+        T.IsTrue(window.Read(frame, 40, request))
         frame[33] = QuaxelAccountCodec.Login
         frame[0] = (uint8)2
         T.IsFalse(window.Read(frame, 40, request))

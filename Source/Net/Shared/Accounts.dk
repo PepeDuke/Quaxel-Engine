@@ -49,7 +49,22 @@ QuaxelAccountResultCode : uint8
     // out, was used already, or she logged out. Her password is needed again.
     SessionExpired,
     // The login window's code: no game waits with it any more.
-    WindowExpired
+    WindowExpired,
+    // An emailed code is on its way (AccountCodes.dk). Also said about an
+    // address without an account, so it tells nobody who plays.
+    CodeSent,
+    // The emailed code is wrong, was used, or ran out.
+    WrongCode,
+    // This server sends no email.
+    NoMail,
+    // Too many codes asked for; try again later.
+    TooManyCodes,
+    // The new password is set; she logs in with it.
+    PasswordChanged,
+    // The account and everything in it is gone.
+    AccountDeleted,
+    // Registering waits for the code just emailed to her (AccountConfirm.dk).
+    ConfirmEmail
 }
 
 // One field's bytes. Never longer than QuaxelAccountRules.MaxField.
@@ -146,6 +161,8 @@ QuaxelAccountRules
     #int MaxUserName = 20
     #int MinPassword = 8
     #int MaxPassword = 64
+    // An emailed code (AccountCodes.dk).
+    #int CodeLength = 8
     // Written as IsListed reads them: lower case, with 0 as o, 1 as i, 3 as e,
     // 4 as a and 5 as s.
     #string CommonWords = " abc password passwort passwords passw pass passpass mypassword heslo heslo heslicko qwerty qwertz qwertyuiop qwertzuiop qwertyui qwertzui qweqwe qweasd qweasdzxc qazwsx qazwsxedc iqaz iqazzwsx iqaz2wsx iq2wee4r iq2weear asdf asdfgh asdfghjk asdfghjkl asdasd asdasdasd zxcvbn zxcvbnm yxcvbnm abcd abcde abcdef abcdefgh abci abci2e abcabc letmein welcome welcomeback admin administrator adminadmin root rootroot master default guest changeme secret topsecret login iloveyou loveyou ilove lovely sunshine princess dragon monkey football baseball basketball hockey soccer superman batman spiderman starwars pokemon naruto minecraft fortnite roblox computer internet samsung google facebook trustnoi whatever freedom shadow michael jennifer jessica daniel charlie jordan ashley nicole andrew thomas martin tomas lucie michal veronika matrix killer hunter pepper ginger summer winter spring autumn cheese cookie chocolate flower butterfly hello hellohello helloworld test testtest testing tester user username gamer gaming player hellfeather hell feather blink fuckyou fuckoff "
@@ -288,6 +305,30 @@ QuaxelAccountRules
         return QuaxelAccountResultCode.Ok
     }
 
+    // A new password alone, as when resetting one.
+    QuaxelAccountResultCode CheckNewPassword(QuaxelAccountField& password, QuaxelAccountField& confirm)
+    {
+        if !ValidPassword(password) || IsCommonPassword(password) { return QuaxelAccountResultCode.BadPassword }
+        if password.Length != confirm.Length { return QuaxelAccountResultCode.PasswordsDiffer }
+        for i : 0; i < password.Length; i++ {
+            if password.Bytes[i] != confirm.Bytes[i] { return QuaxelAccountResultCode.PasswordsDiffer }
+        }
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // An emailed code's characters: capitals and digits that can't be taken
+    // for each other, so no I, L, O, 0, 1 or U.
+    bool IsCodeChar(int c) { return (IsLetter(c) && c <= 90 && c != 73 && c != 76 && c != 79 && c != 85) || (c >= 50 && c <= 57) }
+
+    bool ValidCode(QuaxelAccountField& f)
+    {
+        if f.Length != QuaxelAccountRules.CodeLength { return false }
+        for i : 0; i < f.Length; i++ {
+            if !IsCodeChar((int)f.Bytes[i]) { return false }
+        }
+        return true
+    }
+
     // The words a player sees for a result.
     string Message(QuaxelAccountResultCode code)
     {
@@ -308,6 +349,13 @@ QuaxelAccountRules
         if code == QuaxelAccountResultCode.Malformed { return "The request was malformed" }
         if code == QuaxelAccountResultCode.UnknownServer { return "This server can't be verified, so your password wasn't sent" }
         if code == QuaxelAccountResultCode.WindowExpired { return "The game isn't waiting for this login any more. Close this window and try again from the game" }
+        if code == QuaxelAccountResultCode.CodeSent { return "If that account exists, a code is on its way to its email" }
+        if code == QuaxelAccountResultCode.WrongCode { return "That code is wrong or has run out" }
+        if code == QuaxelAccountResultCode.NoMail { return "The server can't send email right now. Try again later" }
+        if code == QuaxelAccountResultCode.TooManyCodes { return "Too many codes were asked for. Try again tomorrow" }
+        if code == QuaxelAccountResultCode.PasswordChanged { return "Your password was changed. Log in with the new one" }
+        if code == QuaxelAccountResultCode.AccountDeleted { return "Your account was deleted" }
+        if code == QuaxelAccountResultCode.ConfirmEmail { return "Type the code we emailed you to finish" }
         if code == QuaxelAccountResultCode.SessionExpired { return "Your saved login ran out. Please log in again" }
         return "The server couldn't do that. Try again later"
     }
@@ -334,6 +382,15 @@ QuaxelAccountCodec
     // The game waits to be logged in from the login window, which will show
     // this code (LoginWindow.dk).
     #uint8 Await = 5
+    // "Forgot password?": an emailed code, then a new password with it.
+    #uint8 AskReset = 6
+    #uint8 Reset = 7
+    // Deleting the account she is logged in to: an emailed code, then the
+    // deletion with it.
+    #uint8 AskDelete = 8
+    #uint8 Delete = 9
+    // Finishing a registration: the code emailed to its address.
+    #uint8 Confirm = 10
 
     -bool PutField(uint8 [256]& buf, int& at, QuaxelAccountField& f, int max)
     {
@@ -450,6 +507,89 @@ QuaxelAccountCodec
         if !GetField(buf, length, at, loginName, QuaxelAccountRules.MaxEmail) { return false }
         if !GetField(buf, length, at, password, QuaxelAccountRules.MaxPassword) { return false }
         return GetRemember(buf, length, at, remember)
+    }
+
+    // AskReset: whose password, by user name or email.
+    int EncodeAskReset(QuaxelAccountField& loginName, uint8 [256]& outBuf)
+    {
+        int at = 1
+        outBuf[0] = QuaxelAccountCodec.AskReset
+        return PutField(outBuf, at, loginName, QuaxelAccountRules.MaxEmail) ? at | 0
+    }
+
+    bool DecodeAskReset(uint8 [256]& buf, int length, QuaxelAccountField& loginName)
+    {
+        loginName.Wipe()
+        if length < 1 || length > 256 || buf[0] != QuaxelAccountCodec.AskReset { return false }
+        int at = 1
+        return GetField(buf, length, at, loginName, QuaxelAccountRules.MaxEmail) && at == length
+    }
+
+    // Reset: whose, the emailed code, and the new password twice.
+    int EncodeReset(QuaxelAccountField& loginName, QuaxelAccountField& code, QuaxelAccountField& password, QuaxelAccountField& confirm, uint8 [256]& outBuf)
+    {
+        int at = 1
+        outBuf[0] = QuaxelAccountCodec.Reset
+        if !PutField(outBuf, at, loginName, QuaxelAccountRules.MaxEmail) { return 0 }
+        if !PutField(outBuf, at, code, QuaxelAccountRules.CodeLength) { return 0 }
+        if !PutField(outBuf, at, password, QuaxelAccountRules.MaxPassword) { return 0 }
+        return PutField(outBuf, at, confirm, QuaxelAccountRules.MaxPassword) ? at | 0
+    }
+
+    bool DecodeReset(uint8 [256]& buf, int length, QuaxelAccountField& loginName, QuaxelAccountField& code, QuaxelAccountField& password, QuaxelAccountField& confirm)
+    {
+        loginName.Wipe()
+        code.Wipe()
+        password.Wipe()
+        confirm.Wipe()
+        if length < 1 || length > 256 || buf[0] != QuaxelAccountCodec.Reset { return false }
+        int at = 1
+        if !GetField(buf, length, at, loginName, QuaxelAccountRules.MaxEmail) { return false }
+        if !GetField(buf, length, at, code, QuaxelAccountRules.CodeLength) { return false }
+        if !GetField(buf, length, at, password, QuaxelAccountRules.MaxPassword) { return false }
+        return GetField(buf, length, at, confirm, QuaxelAccountRules.MaxPassword) && at == length
+    }
+
+    // Confirm: the email registered with, and the code sent to it.
+    int EncodeConfirm(QuaxelAccountField& email, QuaxelAccountField& code, uint8 [256]& outBuf)
+    {
+        int at = 1
+        outBuf[0] = QuaxelAccountCodec.Confirm
+        if !PutField(outBuf, at, email, QuaxelAccountRules.MaxEmail) { return 0 }
+        return PutField(outBuf, at, code, QuaxelAccountRules.CodeLength) ? at | 0
+    }
+
+    bool DecodeConfirm(uint8 [256]& buf, int length, QuaxelAccountField& email, QuaxelAccountField& code)
+    {
+        email.Wipe()
+        code.Wipe()
+        if length < 1 || length > 256 || buf[0] != QuaxelAccountCodec.Confirm { return false }
+        int at = 1
+        if !GetField(buf, length, at, email, QuaxelAccountRules.MaxEmail) { return false }
+        return GetField(buf, length, at, code, QuaxelAccountRules.CodeLength) && at == length
+    }
+
+    // AskDelete: nothing but its kind. The server knows who asks.
+    int EncodeAskDelete(uint8 [256]& outBuf)
+    {
+        outBuf[0] = QuaxelAccountCodec.AskDelete
+        return 1
+    }
+
+    // Delete: the emailed code.
+    int EncodeDelete(QuaxelAccountField& code, uint8 [256]& outBuf)
+    {
+        int at = 1
+        outBuf[0] = QuaxelAccountCodec.Delete
+        return PutField(outBuf, at, code, QuaxelAccountRules.CodeLength) ? at | 0
+    }
+
+    bool DecodeDelete(uint8 [256]& buf, int length, QuaxelAccountField& code)
+    {
+        code.Wipe()
+        if length < 1 || length > 256 || buf[0] != QuaxelAccountCodec.Delete { return false }
+        int at = 1
+        return GetField(buf, length, at, code, QuaxelAccountRules.CodeLength) && at == length
     }
 
     // Resume, Forget and Await: the kind, and the token's 32 bytes.

@@ -16,7 +16,8 @@
 QuaxelAccountPending
 {
     int Ticket
-    // 1 register, 2 log in, 3 a login refused already, hashed so it takes as long.
+    // 1 register, 2 log in, 3 a login refused already, hashed so it takes as
+    // long, 4 a new password set with an emailed code.
     int Kind
     uint8 [16] Key
     long Now
@@ -59,7 +60,7 @@ QuaxelAccountService
         QuaxelAccountResultCode code = AskChecked(ticket, data, length, from, encrypted, alreadyIn, now)
         for i : 0; i < 256; i++ { data[i] = (uint8)0 }
         if code != QuaxelAccountResultCode.Ok {
-            Refused++
+            if code != QuaxelAccountResultCode.CodeSent { Refused++ }
             QuaxelAccountDone done
             done.Ticket = ticket
             done.Code = code
@@ -115,6 +116,26 @@ QuaxelAccountService
             Done += done
             return QuaxelAccountResultCode.Ok
         }
+        if data[0] == QuaxelAccountCodec.AskReset {
+            QuaxelAccountField who
+            if !QuaxelAccountCodec.DecodeAskReset(data, length, who) { return QuaxelAccountResultCode.Malformed }
+            uint8 [16] key
+            AddressKey(from, key)
+            return AskReset(key, who, now)
+        }
+        if data[0] == QuaxelAccountCodec.Confirm {
+            QuaxelAccountField email
+            QuaxelAccountField given
+            if !QuaxelAccountCodec.DecodeConfirm(data, length, email, given) { return QuaxelAccountResultCode.Malformed }
+            uint8 [16] key
+            AddressKey(from, key)
+            QuaxelAccountDone done
+            done.Ticket = ticket
+            done.Code = ConfirmNow(key, email, given, now, done)
+            given.Wipe()
+            if done.Code == QuaxelAccountResultCode.Ok { Done += done }
+            return done.Code
+        }
         QuaxelAccountPending pending
         pending.Ticket = ticket
         pending.Now = now
@@ -131,6 +152,7 @@ QuaxelAccountService
             QuaxelAccountResultCode check = QuaxelAccountRules.CheckRegistration(pending.Email, pending.UserName, password, confirm, terms)
             confirm.Wipe()
             if check == QuaxelAccountResultCode.Ok { check = RegisterAllowed(pending.Key, now, pending.UserName, pending.Email) }
+            if check == QuaxelAccountResultCode.Ok && ConfirmEmail { check = MayConfirm(pending.Key, pending.Email, now) }
             if check != QuaxelAccountResultCode.Ok {
                 password.Wipe()
                 return check
@@ -181,6 +203,22 @@ QuaxelAccountService
                 pending.AccountId = Accounts[i].Id
                 pending.Salt = Accounts[i].Salt
             }
+        } else if data[0] == QuaxelAccountCodec.Reset {
+            QuaxelAccountField who
+            QuaxelAccountField code
+            QuaxelAccountField confirm
+            QuaxelAccountResultCode check = QuaxelAccountResultCode.Malformed
+            if QuaxelAccountCodec.DecodeReset(data, length, who, code, password, confirm) { check = ResetChecked(pending.Key, who, code, password, confirm, now, pending.AccountId) }
+            code.Wipe()
+            confirm.Wipe()
+            if check == QuaxelAccountResultCode.Ok && !Crypto.Random((byte*)&pending.Salt[0], 16) { check = QuaxelAccountResultCode.ServerError }
+            if check != QuaxelAccountResultCode.Ok {
+                password.Wipe()
+                return check
+            }
+            pending.Kind = 4
+            pending.MemoryKiB = MemoryKiB
+            pending.Passes = Passes
         } else {
             return QuaxelAccountResultCode.Malformed
         }
@@ -237,10 +275,33 @@ QuaxelAccountService
         if done.Code == QuaxelAccountResultCode.Ok {
             if p.Kind == 1 { Registered++ }
             else { LoggedIn++ }
-        } else {
+        } else if done.Code != QuaxelAccountResultCode.PasswordChanged && done.Code != QuaxelAccountResultCode.ConfirmEmail {
             Refused++
         }
         Done += done
+    }
+
+    // Adds a new account and saves it: she is in.
+    -QuaxelAccountResultCode KeepNew(uint8 [16]& key, QuaxelAccount& made, bool remember, long now, QuaxelAccountDone& done)
+    {
+        made.Id = NextId
+        NextId = NextId + (uint64)1
+        Accounts += made
+        ForgetOldRegistrations(now)
+        QuaxelAccountAddressMark mark
+        mark.Key = key
+        mark.Seconds = now
+        Registrations += mark
+        if !Save() {
+            Accounts -= [Accounts.Len - 1]
+            Registrations -= [Registrations.Len - 1]
+            NextId = NextId - (uint64)1
+            return QuaxelAccountResultCode.ServerError
+        }
+        done.Id = made.Id
+        done.UserName = made.UserName
+        if remember { IssueSession(made.Id, now, done.Token) }
+        return QuaxelAccountResultCode.Ok
     }
 
     -QuaxelAccountResultCode FinishChecked(QuaxelAccountPending& p, QuaxelPasswordJob& job, QuaxelAccountDone& done)
@@ -249,11 +310,14 @@ QuaxelAccountService
             NoteFailure(p.Key, p.Now)
             return GhostFailure(p.Email, p.Now)
         }
+        if p.Kind == 4 {
+            done.Id = p.AccountId
+            return FinishReset(p, job)
+        }
         if p.Kind == 1 {
             QuaxelAccountResultCode check = RegisterAllowed(p.Key, p.Now, p.UserName, p.Email)
             if check != QuaxelAccountResultCode.Ok { return check }
             QuaxelAccount made
-            made.Id = NextId
             made.UserName = p.UserName
             made.Email = p.Email
             for i : 0; i < made.Email.Length; i++ { made.Email.Bytes[i] = (uint8)QuaxelAccountRules.Lower((int)made.Email.Bytes[i]) }
@@ -262,23 +326,8 @@ QuaxelAccountService
             made.CreatedSeconds = p.Now
             made.Salt = p.Salt
             made.Hash = job.Hash
-            NextId = NextId + (uint64)1
-            Accounts += made
-            ForgetOldRegistrations(p.Now)
-            QuaxelAccountAddressMark mark
-            mark.Key = p.Key
-            mark.Seconds = p.Now
-            Registrations += mark
-            if !Save() {
-                Accounts -= [Accounts.Len - 1]
-                Registrations -= [Registrations.Len - 1]
-                NextId = NextId - (uint64)1
-                return QuaxelAccountResultCode.ServerError
-            }
-            done.Id = made.Id
-            done.UserName = p.UserName
-            if p.Remember { IssueSession(made.Id, p.Now, done.Token) }
-            return QuaxelAccountResultCode.Ok
+            if ConfirmEmail { return AwaitConfirm(p.Key, made, p.Remember, p.Now) }
+            return KeepNew(p.Key, made, p.Remember, p.Now, done)
         }
         int i = -1
         for a : 0; a < (int)Accounts.Len; a++ {

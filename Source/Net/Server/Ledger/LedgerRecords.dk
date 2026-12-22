@@ -87,6 +87,28 @@ QuaxelLedgerService
         return true
     }
 
+    // Deletes what is kept about a character: her record, quests and notes of
+    // cheating. The item and gold journal stays, as every other balance rests
+    // on it; it holds only her number, which leads to nobody any more.
+    bool EraseCharacter(uint64 characterId)
+    {
+        if characterId == (uint64)0 { return false }
+        if Ledger.Store.IsOpen() && !Ledger.Store.EraseCharacter(characterId) { return false }
+        if Length(RecordFolder) > 0 {
+            QuaxelFiles.Remove(RecordPath(characterId, 0))
+            QuaxelFiles.Remove(RecordPath(characterId, 1))
+        }
+        int i = FindRecordIndex(characterId)
+        if i >= 0 { Records -= [i] }
+        for q : (int)Quests.Len - 1; q >= 0; q-- {
+            if Quests[q].CharacterId == characterId { Quests -= [q] }
+        }
+        for f : (int)Flags.Len - 1; f >= 0; f-- {
+            if Flags[f].CharacterId == characterId { Flags -= [f] }
+        }
+        return true
+    }
+
     -QuaxelCharacterRecord NewRecord(uint64 characterId)
     {
         QuaxelCharacterRecord made

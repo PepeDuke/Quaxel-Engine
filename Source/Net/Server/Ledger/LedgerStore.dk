@@ -131,6 +131,25 @@ QuaxelLedgerStore
         return stmt.Execute() >= 0
     }
 
+    bool EraseCharacter(uint64 characterId)
+    {
+        if !BeginImmediate() { return false }
+        db : Conn
+        string [3] tables = {"ledger_character_records", "ledger_quest_progress", "ledger_plausibility_flags"}
+        bool ok = true
+        for i : 0; i < 3 && ok; i++ {
+            stmt :: db.Prepare((name)("DELETE FROM " + tables[i] + " WHERE character_id = ?"))
+            ok = stmt.IsReady()
+            if ok {
+                stmt.AddLong((long)characterId)
+                ok = stmt.Execute() >= 0
+            }
+        }
+        if ok && CommitTx() { return true }
+        RollbackTx()
+        return false
+    }
+
     bool UpsertItem(QuaxelLedgerItem& it)
     {
         db : Conn

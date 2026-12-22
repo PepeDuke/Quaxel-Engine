@@ -1,0 +1,428 @@
+// Sends the server's few emails (a code to reset a password or delete an
+// account) by handing each to a mail server on this same computer, over SMTP
+// on 127.0.0.1. That one queues it, signs it and carries it to the player's
+// own mail server, so no mail password is ever kept here.
+//
+// Nothing waits: Pump does what it can each tick and comes back. One mail at
+// a time, tried a few times. An address is never logged.
+
+QuaxelMail
+{
+    string To = ""
+    string Subject = ""
+    // Lines end with \n; ASCII only.
+    string Text = ""
+    int Tries
+    double NextTry
+}
+
+QuaxelMailer
+{
+    // The mail server's port here; 0 sends nothing.
+    int Port
+    // "noreply@example.com", and the name shown with it.
+    string From = ""
+    string FromName = ""
+    int Sent
+    int Failed
+    // The mail server greeted us the last time we asked.
+    bool Ready
+    // What to log, once; without an address in it.
+    string Said = ""
+
+    -QuaxelMail [] Waiting
+    -TcpConnection* Link :: null
+    -bool Open
+    // Only asking whether the mail server is there.
+    -bool Probing
+    -int Step
+    -double StepSince
+    -double NextProbe
+    -string Reply = ""
+    -byte [] Out
+    -int OutAt
+
+    int Queued() { return (int)Waiting.Len }
+
+    // False when it can't be taken: no mail server, too many waiting, or text
+    // that has no business in a mail's headers.
+    bool Send(string to, string subject, string text)
+    {
+        if !Ready || (int)Waiting.Len >= QuaxelMailer.MaxWaiting { return false }
+        if !QuaxelMailer.PlainAddress(to) || !QuaxelMailer.PlainAddress(From) || !QuaxelMailer.PlainLine(subject) { return false }
+        QuaxelMail mail
+        mail.To = to
+        mail.Subject = subject
+        mail.Text = text
+        Waiting += mail
+        return true
+    }
+
+    Pump(double nowSeconds)
+    {
+        if Port <= 0 { return }
+        if !Open {
+            bool due = Waiting.Len > 0 && nowSeconds >= Waiting[0].NextTry
+            if !due && nowSeconds < NextProbe { return }
+            Probing = !due
+            NextProbe = nowSeconds + (Ready ? QuaxelMailer.ProbeSeconds * 10.0 | QuaxelMailer.ProbeSeconds)
+            made :: Net.ConnectTcp("127.0.0.1", Port)
+            if !made {
+                Fail(nowSeconds, "no connection", false)
+                return
+            }
+            this.Link :: made
+            Open = true
+            Step = 0
+            StepSince = nowSeconds
+            Reply = ""
+            Out.Clear()
+            OutAt = 0
+        }
+        link : Link
+        int status = link.Status()
+        if status < 0 {
+            Fail(nowSeconds, "no connection", false)
+            return
+        }
+        if nowSeconds - StepSince > QuaxelMailer.StepSeconds {
+            Fail(nowSeconds, "no answer", false)
+            return
+        }
+        if status == 0 { return }
+        // What is still to be written goes first.
+        while OutAt < (int)Out.Len {
+            int wrote = WriteRest()
+            if wrote == QuaxelMailer.WouldBlock { return }
+            if wrote <= 0 {
+                Fail(nowSeconds, "the connection broke", false)
+                return
+            }
+            OutAt += wrote
+        }
+        byte [] chunk
+        for i : 0; i < 512; i++ { chunk += (byte)0 }
+        int got = link.Read(chunk)
+        if got == QuaxelMailer.WouldBlock { return }
+        if got <= 0 {
+            Fail(nowSeconds, "the connection broke", false)
+            return
+        }
+        for i : 0; i < got; i++ {
+            int c = (int)chunk[i]
+            if c == 10 {
+                string line = Reply
+                Reply = ""
+                Hear(line, nowSeconds)
+                if !Open { return }
+            }
+            else if c >= 32 && c < 127 && Length(Reply) < (long)400 { Reply = Reply + (string)char(c) }
+        }
+    }
+
+    Stop()
+    {
+        Close()
+        Waiting.Clear()
+        Ready = false
+    }
+
+    // One line of the mail server's: "250 OK", or "250-..." with more to come.
+    -Hear(string line, double nowSeconds)
+    {
+        if Length(line) < (long)3 || (Length(line) > (long)3 && CodeUnitAt(line, (long)3) == (uint16)45) { return }
+        int code = 0
+        for i : (long)0; i < (long)3; i++ {
+            int c = (int)CodeUnitAt(line, i)
+            if c < 48 || c > 57 {
+                Fail(nowSeconds, "an answer that isn't SMTP", false)
+                return
+            }
+            code = code * 10 + c - 48
+        }
+        int want = Step == 0 ? 220 | (Step == 4 ? 354 | 250)
+        if code != want {
+            // 5xx: asking again would change nothing.
+            Fail(nowSeconds, "refused with " + QuaxelMailer.Number(code), code >= 500 && Step > 0)
+            return
+        }
+        if Step == 0 && !Ready {
+            Ready = true
+            Said = "mail: the mail server answers"
+        }
+        if Probing {
+            Say("QUIT\r\n")
+            Flush()
+            Close()
+            return
+        }
+        QuaxelMail mail = Waiting[0]
+        if Step == 0 { Say("HELO localhost\r\n") }
+        else if Step == 1 { Say("MAIL FROM:<" + From + ">\r\n") }
+        else if Step == 2 { Say("RCPT TO:<" + mail.To + ">\r\n") }
+        else if Step == 3 { Say("DATA\r\n") }
+        else if Step == 4 { Say(Message(mail)) }
+        else {
+            // Taken: it is the mail server's to deliver now.
+            Waiting -= [0]
+            Sent++
+            Say("QUIT\r\n")
+            Flush()
+            Close()
+            return
+        }
+        Step++
+        StepSince = nowSeconds
+    }
+
+    // The whole mail as DATA carries it, with the dot that ends it.
+    string Message(QuaxelMail& mail)
+    {
+        string id = ""
+        long number = (long)0
+        for i : 0; i < 3; i++ {
+            if DuckCryptoNative.RandomLong(number) != 0 { id = id + QuaxelLedgerRecordFormat.Digits((uint64)(number & (long)0x7FFFFFFFFFFFFFFF)) }
+        }
+        string domain = ""
+        bool after = false
+        for i : (long)0; i < Length(From); i++ {
+            if after { domain = domain + (string)char((int)CodeUnitAt(From, i)) }
+            if CodeUnitAt(From, i) == (uint16)64 { after = true }
+        }
+        string out = "Date: " + QuaxelMailer.DateLine(QuaxelNetSecurity.UtcUnixSeconds()) + "\r\n"
+        out = out + "Message-ID: <" + id + "@" + domain + ">\r\n"
+        out = out + "From: " + FromName + " <" + From + ">\r\n"
+        out = out + "To: <" + mail.To + ">\r\n"
+        out = out + "Subject: " + mail.Subject + "\r\n"
+        out = out + "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\nAuto-Submitted: auto-generated\r\n\r\n"
+        bool fresh = true
+        for i : (long)0; i < Length(mail.Text); i++ {
+            int c = (int)CodeUnitAt(mail.Text, i)
+            if c == 10 {
+                out = out + "\r\n"
+                fresh = true
+                continue
+            }
+            if c < 32 || c > 126 { continue }
+            // A dot alone would end the mail early.
+            if c == 46 && fresh { out = out + "." }
+            out = out + (string)char(c)
+            fresh = false
+        }
+        return out + (fresh ? "" | "\r\n") + ".\r\n"
+    }
+
+    -Say(string text)
+    {
+        Out.Clear()
+        OutAt = 0
+        for i : (long)0; i < Length(text); i++ { Out += (byte)(int)CodeUnitAt(text, i) }
+    }
+
+    // One try at what's left, before closing.
+    -Flush()
+    {
+        if OutAt < (int)Out.Len { WriteRest() }
+    }
+
+    // Writes what it can of the rest; a connection takes no field by reference.
+    -int WriteRest()
+    {
+        link : Link
+        if !link { return -1 }
+        byte [] rest
+        for i : OutAt; i < (int)Out.Len && i < OutAt + 4096; i++ { rest += Out[i] }
+        return link.Write(rest)
+    }
+
+    -Fail(double nowSeconds, string why, bool forGood)
+    {
+        bool greeted = Open && Step > 0
+        Close()
+        if !greeted {
+            if Ready || !Told { Said = "mail: the mail server on port " + QuaxelMailer.Number(Port) + " can't be used (" + why + "); no email is sent" }
+            Told = true
+            Ready = false
+        }
+        if Probing || Waiting.Len == 0 { return }
+        Waiting[0].Tries = Waiting[0].Tries + 1
+        int tries = Waiting[0].Tries
+        if forGood || tries >= QuaxelMailer.MaxTries {
+            Waiting -= [0]
+            Failed++
+            Said = "mail: an email was given up after " + QuaxelMailer.Number(tries) + " tries (" + why + ")"
+            return
+        }
+        // The next one meanwhile.
+        QuaxelMail again = Waiting[0]
+        Waiting -= [0]
+        again.NextTry = nowSeconds + 5.0 * (double)(tries * tries)
+        Waiting += again
+    }
+
+    -bool Told
+
+    -Close()
+    {
+        link : Link
+        if link { link.Close() }
+        this.Link = null
+        Open = false
+        Out.Clear()
+        OutAt = 0
+        Reply = ""
+    }
+}
+#{
+    #int MaxWaiting = 200
+    // What a connection's Read and Write give when there is nothing yet.
+    #int WouldBlock = -2
+    #int MaxTries = 5
+    #double StepSeconds = 30.0
+    // How often to look for a mail server that is away; ten times that for one that answered.
+    #double ProbeSeconds = 60.0
+
+    // Letters, digits and the few marks QuaxelAccountRules lets in an email.
+    bool PlainAddress(string address)
+    {
+        QuaxelAccountField f
+        f.Set(address)
+        return QuaxelAccountRules.ValidEmail(f)
+    }
+
+    bool PlainLine(string text)
+    {
+        for i : (long)0; i < Length(text); i++ {
+            int c = (int)CodeUnitAt(text, i)
+            if c < 32 || c > 126 { return false }
+        }
+        return true
+    }
+
+    string Number(int n) { return QuaxelLedgerRecordFormat.Digits((uint64)Math.Max(n, 0)) }
+
+    bool EndsWith(string text, string tail)
+    {
+        long from = Length(text) - Length(tail)
+        if from < (long)0 { return false }
+        for i : (long)0; i < Length(tail); i++ {
+            if CodeUnitAt(text, from + i) != CodeUnitAt(tail, i) { return false }
+        }
+        return true
+    }
+
+    -string Two(int n) { return (n < 10 ? "0" | "") + Number(n) }
+
+    // "Tue, 22 Dec 2026 15:20:34 +0000", from seconds since 1970.
+    string DateLine(long seconds)
+    {
+        int days = (int)(seconds / (long)86400)
+        int rest = (int)(seconds % (long)86400)
+        string [7] weekdays = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"}
+        string [12] months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+        int [12] lengths = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+        int weekday = days % 7
+        int year = 1970
+        bool found = false
+        while !found {
+            bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+            int size = leap ? 366 | 365
+            lengths[1] = leap ? 29 | 28
+            if days < size { found = true }
+            else {
+                days -= size
+                year++
+            }
+        }
+        int month = 0
+        while days >= lengths[month] {
+            days -= lengths[month]
+            month++
+        }
+        return weekdays[weekday] + ", " + Two(days + 1) + " " + months[month] + " " + Number(year) + " " + Two(rest / 3600) + ":" + Two(rest / 60 % 60) + ":" + Two(rest % 60) + " +0000"
+    }
+}
+T{
+    DatesAreWrittenAsMailWantsThem()
+    {
+        T.AreEqual(QuaxelMailer.DateLine((long)0), "Thu, 01 Jan 1970 00:00:00 +0000")
+        T.AreEqual(QuaxelMailer.DateLine((long)1709210096), "Thu, 29 Feb 2024 12:34:56 +0000")
+        T.AreEqual(QuaxelMailer.DateLine((long)1798761599), "Thu, 31 Dec 2026 23:59:59 +0000")
+    }
+
+    NothingCanSlipIntoAMailsHeadersOrEndItEarly()
+    {
+        QuaxelMailer mailer
+        mailer.Port = 25
+        mailer.From = "noreply@example.com"
+        T.IsFalse(mailer.Send("raven@example.com", "Hi", "x"))
+        mailer.Ready = true
+        T.IsTrue(mailer.Send("raven@example.com", "Hi", "x"))
+        T.IsFalse(mailer.Send("raven@example.com\r\nBcc: all@example.com", "Hi", "x"))
+        T.IsFalse(mailer.Send("raven@example.com>", "Hi", "x"))
+        T.IsFalse(mailer.Send("raven@example.com", "Hi\nBcc: all@example.com", "x"))
+        T.AreEqual(mailer.Queued(), 1)
+        QuaxelMail mail
+        mail.To = "raven@example.com"
+        mail.Subject = "Hi"
+        mail.Text = "one\n.\n.two\nend"
+        string text = mailer.Message(mail)
+        string tail = "\r\n\r\none\r\n..\r\n..two\r\nend\r\n.\r\n"
+        long from = Length(text) - Length(tail)
+        for i : (long)0; i < Length(tail); i++ { T.IsTrue(CodeUnitAt(text, from + i) == CodeUnitAt(tail, i)) }
+        mailer.Stop()
+        T.AreEqual(mailer.Queued(), 0)
+    }
+
+    // A mail server of our own on this computer takes one mail, whole.
+    AMailServerHereTakesAMail()
+    {
+        listener : Net.ListenTcp("127.0.0.1", 0)
+        QuaxelMailer mailer
+        mailer.Port = listener.Port()
+        mailer.From = "noreply@example.com"
+        mailer.FromName = "Hellfeather"
+        mailer.Ready = true
+        T.IsTrue(mailer.Send("raven@example.com", "Your code", "ABCD2345\n"))
+        string [6] answers = {"220-hello\r\n220 there\r\n", "250 a\r\n", "250 b\r\n", "250 c\r\n", "354 go\r\n", "250 taken\r\n"}
+        QuaxelMailTestPeer far
+        string heard = ""
+        int said = 0
+        bool talking = false
+        for turn : 0; turn < 2000 && mailer.Sent == 0; turn++ {
+            mailer.Pump((double)turn * 0.001)
+            if !talking {
+                came :: listener.Accept()
+                if came {
+                    far.Link :: came
+                    talking = true
+                }
+            }
+            if talking && said < 6 {
+                peer : far.Link
+                byte [] buffer
+                for i : 0; i < 1024; i++ { buffer += (byte)0 }
+                int got = peer.Read(buffer)
+                for i : 0; i < got; i++ { heard = heard + (string)char((int)buffer[i]) }
+                bool whole = said == 0 || QuaxelMailer.EndsWith(heard, said == 5 ? "\r\n.\r\n" | "\r\n")
+                if whole {
+                    byte [] answer
+                    string words = answers[said]
+                    for i : (long)0; i < Length(words); i++ { answer += (byte)(int)CodeUnitAt(words, i) }
+                    peer.Write(answer)
+                    if said < 5 { heard = "" }
+                    said++
+                }
+            }
+            Sleep(0.001)
+        }
+        T.AreEqual(mailer.Sent, 1)
+        T.AreEqual(mailer.Queued(), 0)
+        T.IsTrue(QuaxelMailer.EndsWith(heard, "\r\n\r\nABCD2345\r\n.\r\n"))
+    }
+}
+
+QuaxelMailTestPeer
+{
+    TcpConnection* Link :: null
+}
