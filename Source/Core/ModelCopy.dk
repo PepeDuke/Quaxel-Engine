@@ -272,6 +272,7 @@ QuaxelWorld
         VolumeHeld.Clear()
         VolumePreload.Clear()
         Animations.Clear()
+        AnimationFiles.Clear()
     }
 
     // Whether a model's animation shows only the model's own volumes, so a

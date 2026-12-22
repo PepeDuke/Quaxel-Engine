@@ -24,6 +24,17 @@ QuaxelWorld
         return Animations[animation].AddClip(clipName, looping)
     }
 
+    // The animation this world already read from a file, or -1.
+    int LoadedAnimation(string path)
+    {
+        return IsValid(AnimationFiles[path]) ? AnimationFiles[path] | -1
+    }
+
+    RememberAnimation(string path, int animation)
+    {
+        if LoadedAnimation(path) < 0 { AnimationFiles += path : animation }
+    }
+
     // Appends to the animation's newest clip. The volume can be shared.
     bool AddAnimationFrame(int animation, int volume, int milliseconds)
     {

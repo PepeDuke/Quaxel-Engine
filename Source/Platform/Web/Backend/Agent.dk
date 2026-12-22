@@ -1,0 +1,48 @@
+// The browser's side of what an agent playing the game needs (Docs/Mcp.md). A
+// page can open no pipe and write no file, so Tools/Web/agent.py does both for
+// it, and Agent.c passes them on. Only with MCP, which only a debug build has.
+#if MCP
+{
+    QuaxelBrowserAgent
+    #{
+        extern "C" int Open(string pipeName) = "qx_agent_open"
+        extern "C" int Read(uint8* data, int capacity) = "qx_agent_read"
+        extern "C" int Write(uint8* data, int count) = "qx_agent_write"
+        extern "C" int RequestPicture(string path, int shrink) = "qx_agent_request_picture"
+        extern "C" int TakePicture(int* picture) = "qx_agent_take_picture"
+        extern "C" Note(string path, string text) = "qx_agent_note"
+        extern "C" Remove(string path) = "qx_agent_remove"
+    }
+
+    QuaxelPlatformBackend
+    #{
+        // False when agent.py did not open this page.
+        bool OpenAgentPipe(string pipeName) { return QuaxelBrowserAgent.Open(pipeName) != 0 }
+
+        // Bytes read, 0 when there are none yet, -1 once the client has gone.
+        int ReadAgentPipe(uint8* data, int capacity) { return QuaxelBrowserAgent.Read(data, capacity) }
+
+        int WriteAgentPipe(uint8* data, int count) { return QuaxelBrowserAgent.Write(data, count) }
+
+        int RequestPicture(string path, int shrink) { return QuaxelBrowserAgent.RequestPicture(path, shrink) }
+
+        bool TakePicture(int& slot, bool& ok, int& width, int& height)
+        {
+            int [4] picture
+            if QuaxelBrowserAgent.TakePicture(&picture[0]) == 0 { return false }
+            slot = picture[0]
+            ok = picture[1] != 0
+            width = picture[2]
+            height = picture[3]
+            return true
+        }
+    }
+
+    QuaxelPictureWriter
+    #{
+        // Adds a line to a file.
+        Note(string path, string text) { QuaxelBrowserAgent.Note(path, text) }
+
+        Remove(string path) { QuaxelBrowserAgent.Remove(path) }
+    }
+}

@@ -319,6 +319,7 @@ QuaxelVulkan
             ReleaseMeshes()
             ReleaseTargets()
             ReleaseCompute()
+            ReleaseVolumeMemory()
             for slot : 0; slot < FramesInFlight; slot++ {
                 Vk.DestroyFence(Device, Fences[slot], null)
                 Vk.DestroySemaphore(Device, AcquiredSlots[slot], null)

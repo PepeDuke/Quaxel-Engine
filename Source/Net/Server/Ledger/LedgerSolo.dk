@@ -205,6 +205,16 @@ QuaxelLedgerService
         return -1
     }
 
+    // An id no other instance has had, also after a restart: request ids are
+    // built from it, and a repeated one would be taken for the same request.
+    uint64 IssueInstanceId()
+    {
+        uint64 issued = NextInstanceId
+        NextInstanceId = NextInstanceId + (uint64)1
+        if Ledger.Store.IsOpen() { Ledger.Store.PersistServiceMeta(NextInstanceId, LedgerRngState) }
+        return issued
+    }
+
     // Registers a new online area instance and returns its ledger-issued seed and
     // id. The area's size and quickest believable clear come from its rule, never
     // from the request. Refused for an area that does not exist or that the

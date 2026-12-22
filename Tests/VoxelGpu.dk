@@ -29,6 +29,24 @@ QuaxelVulkan
         brick.Words[20 + m] = rgb + 1
     }
 
+    // A number in a volume's first word, and its negative in the last.
+    -MarkVolume(void* mapped, int words, int mark)
+    {
+        int first = mark
+        int last = -mark
+        memcpy(mapped, &first, 4)
+        memcpy((void*)((long)mapped + (long)(words - 1) * 4), &last, 4)
+    }
+
+    -bool HasVolumeMark(void* mapped, int words, int mark)
+    {
+        int first = 0
+        int last = 0
+        memcpy(&first, mapped, 4)
+        memcpy(&last, (void*)((long)mapped + (long)(words - 1) * 4), 4)
+        return first == mark && last == -mark
+    }
+
     -int UploadTestBrick(QuaxelTestBrick& brick)
     {
         void* mapped = null
@@ -285,6 +303,46 @@ T{
         Stop()
         T.AreEqual(VolumeStorageCount, 0)
         T.AreEqual(VolumeStorageBytes, (long)0)
+        QuaxelPlatformBackend.CloseWindow()
+    }
+
+    // More than the 4096 there once was room for, in few allocations; places
+    // given back are joined and used again, and no two volumes overlap.
+    ThousandsOfVolumesShareAFewBlocks()
+    {
+        T.IsTrue(QuaxelPlatformBackend.OpenWindow("Volume blocks", 128, 128, false))
+        T.IsTrue(QuaxelPlatformBackend.StartRenderer())
+        void* mapped = null
+        int bad = 0
+        for i : 0; i < 6000; i++ {
+            int words = 532 + i % 7 * 300
+            if MapVolume(-1, words, mapped) != i { bad++ }
+            else {
+                MarkVolume(mapped, words, i)
+                UnmapVolume(i)
+            }
+        }
+        T.AreEqual(bad, 0)
+        T.IsTrue(VolumeBlocks.Len > 0 && VolumeBlocks.Len < 20)
+        // Half of them again at another size.
+        for i : 0; i < 6000; i += 2 {
+            int words = 700 + i % 5 * 400
+            if MapVolume(i, words, mapped) != i { bad++ }
+            else {
+                MarkVolume(mapped, words, i)
+                UnmapVolume(i)
+            }
+        }
+        for i : 0; i < 6000; i++ {
+            int words = i % 2 == 0 ? 700 + i % 5 * 400 | 532 + i % 7 * 300
+            VkStorage storage = Volumes.Items[i]
+            if !HasVolumeMark(VolumeAddress(storage), words, i) { bad++ }
+        }
+        T.AreEqual(bad, 0)
+        T.IsTrue(VolumeBlocks.Len < 20)
+        Stop()
+        T.AreEqual((int)VolumeBlocks.Len, 0)
+        T.AreEqual((int)VolumeFree.Len, 0)
         QuaxelPlatformBackend.CloseWindow()
     }
 

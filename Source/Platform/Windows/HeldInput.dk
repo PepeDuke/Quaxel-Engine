@@ -1,0 +1,143 @@
+// Keys and mouse buttons as a frame sees them. The window reports presses and
+// releases as they happen; the game looks once a frame. At a low frame rate a
+// quick click starts and ends between two looks, so each press is shown for at
+// least one frame, and so is the gap between two presses. A click is shown
+// where it was made, not where the mouse has moved to since.
+// The browser's copy of these rules is in Source/Platform/Web/browser.js.
+QuaxelHeldInput
+{
+    -bool [258] Down
+    -bool [258] Pressed
+    -bool [258] Lifted
+    -bool [258] Shown
+    -int X
+    -int Y
+    -int PressX
+    -int PressY
+    int ShownX
+    int ShownY
+
+    Move(int x, int y)
+    {
+        X = x
+        Y = y
+    }
+
+    Press(int index)
+    {
+        if index < 0 || index >= Count { return }
+        // A key held down repeats its press.
+        if Down[index] { return }
+        Down[index] = true
+        Pressed[index] = true
+        if index >= Left {
+            PressX = X
+            PressY = Y
+        }
+    }
+
+    Release(int index)
+    {
+        if index < 0 || index >= Count || !Down[index] { return }
+        Down[index] = false
+        Lifted[index] = true
+    }
+
+    // Everything let go at once, as when the window loses the keyboard.
+    Clear()
+    {
+        for i : 0; i < Count; i++ {
+            Down[i] = false
+            Pressed[i] = false
+            Lifted[i] = false
+            Shown[i] = false
+        }
+    }
+
+    // Takes what this frame shows. Called once a frame.
+    Frame()
+    {
+        ShownX = X
+        ShownY = Y
+        for i : 0; i < Count; i++ {
+            if Shown[i] {
+                // Let go since: up for this frame, even if pressed again.
+                Shown[i] = Down[i] && !Lifted[i]
+                Lifted[i] = false
+                if Shown[i] { Pressed[i] = false }
+                continue
+            }
+            Shown[i] = Down[i] || Pressed[i]
+            if Shown[i] && Pressed[i] && i >= Left {
+                ShownX = PressX
+                ShownY = PressY
+            }
+            Pressed[i] = false
+            if !Shown[i] { Lifted[i] = false }
+        }
+    }
+
+    bool IsShown(int index) { return index >= 0 && index < Count && Shown[index] }
+
+    bool IsHeld(int index) { return index >= 0 && index < Count && Down[index] }
+}
+#{
+    #int Count = 258
+    #int Left = 256
+    #int Right = 257
+}
+T{
+    AQuickClickIsSeenOnceWhereItWasMade()
+    {
+        QuaxelHeldInput input
+        input.Move(40, 50)
+        input.Press(QuaxelHeldInput.Left)
+        input.Release(QuaxelHeldInput.Left)
+        input.Move(90, 95)
+        input.Frame()
+        T.IsTrue(input.IsShown(QuaxelHeldInput.Left))
+        T.AreEqual(input.ShownX, 40)
+        T.AreEqual(input.ShownY, 50)
+        input.Frame()
+        T.IsFalse(input.IsShown(QuaxelHeldInput.Left))
+        T.AreEqual(input.ShownX, 90)
+        input.Frame()
+        T.IsFalse(input.IsShown(QuaxelHeldInput.Left))
+    }
+
+    AHeldButtonStaysDownAndASecondPressShowsTheGap()
+    {
+        QuaxelHeldInput input
+        input.Press(65)
+        for i : 1...3 {
+            input.Press(65)
+            input.Frame()
+            T.IsTrue(input.IsShown(65))
+        }
+        input.Release(65)
+        input.Press(65)
+        input.Frame()
+        T.IsFalse(input.IsShown(65))
+        input.Frame()
+        T.IsTrue(input.IsShown(65))
+        // Tapped again within one frame: up, then down, then up.
+        input.Release(65)
+        input.Press(65)
+        input.Release(65)
+        input.Frame()
+        T.IsFalse(input.IsShown(65))
+        input.Frame()
+        T.IsTrue(input.IsShown(65))
+        input.Frame()
+        T.IsFalse(input.IsShown(65))
+    }
+
+    ClearingForgetsAPressNotYetSeen()
+    {
+        QuaxelHeldInput input
+        input.Press(QuaxelHeldInput.Right)
+        input.Clear()
+        input.Frame()
+        T.IsFalse(input.IsShown(QuaxelHeldInput.Right))
+    }
+}

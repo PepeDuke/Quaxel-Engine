@@ -69,9 +69,34 @@ class GpuProfiler {
         this.view.textContent='Measuring…';
         this.totals={}; this.samples=this.frames=0; this.cpu=0; this.since=performance.now();
     }
-    begin() { this.labels=[]; }
+    startTiming() {
+        if (!this.set || this.recording) return false;
+        this.recording=[];
+        this.timedFrames=null;
+        return true;
+    }
+    async finishTiming() {
+        const recording=this.recording;
+        this.recording=null;
+        if (!recording?.length) return 0;
+        // Resolve in submission order, even when mapAsync callbacks arrive out of order.
+        const frames=await Promise.all(recording);
+        if (frames.some(frame=>!frame)) return 0;
+        const sums={};
+        this.timedFrames=frames.map(frame=>{
+            for (const [label,ms] of Object.entries(frame)) sums[label]=(sums[label]||0)+ms;
+            return Object.values(frame).reduce((a,b)=>a+b,0);
+        });
+        for (const [label,total] of Object.entries(sums)) {
+            console.log('GPU section (ms): '+label);
+            console.log(String(total/frames.length));
+        }
+        return frames.length;
+    }
+    begin() { this.labels=[]; this.overflow=false; }
     writes(label) {
-        if (!this.enabled || !this.set || 2*this.labels.length+2>this.capacity) return undefined;
+        if ((!this.enabled && !this.recording) || !this.set) return undefined;
+        if (2*this.labels.length+2>this.capacity) { this.overflow=true; return undefined; }
         const index=2*this.labels.length;
         this.labels.push(label);
         return {querySet:this.set,beginningOfPassWriteIndex:index,endOfPassWriteIndex:index+1};
@@ -86,11 +111,11 @@ class GpuProfiler {
         this.pending={read,labels:this.labels};
     }
     submitted(scene,lights,casters,traces) {
-        if (!this.enabled) return;
+        if (!this.enabled && !this.recording) return;
         this.frames++;
         this.stats=`${scene.width}x${scene.height} @${devicePixelRatio}x  traces ${traces}  casters ${casters}  lights ${lights}`;
         const pending=this.pending;
-        if (pending) pending.read.mapAsync(GPUMapMode.READ).then(()=>{
+        const sample=pending && pending.read.mapAsync(GPUMapMode.READ).then(()=>{
             const times=new BigInt64Array(pending.read.getMappedRange(),0,2*pending.labels.length);
             const frame={};
             pending.labels.forEach((label,i)=>{ frame[label]=(frame[label]||0)+Math.max(0,Number(times[2*i+1]-times[2*i]))/1e6; });
@@ -98,7 +123,10 @@ class GpuProfiler {
             this.samples++;
             pending.read.unmap();
             this.reads.push(pending.read);
-        },()=>{});
+            return frame;
+        },()=>null);
+        if (this.recording) this.recording.push(this.overflow ? null : sample);
+        if (!this.enabled) return;
         const now=performance.now(),elapsed=now-this.since;
         if (elapsed<1000) return;
         const pacing=new URLSearchParams(location.search).has('uncapped')?'uncapped':'vsync';

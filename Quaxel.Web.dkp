@@ -1,9 +1,12 @@
 version = 1
 
-# MCP lets Claude play a running game (Docs/Mcp.md). Only the Windows client has
-# it; a source file tests it with #if, so every project of these sources names it.
+# MCP lets Claude play a running game (Docs/Mcp.md). Only a debug build has it;
+# a source file tests it with #if, so every project of these sources names it.
 [defines]
 MCP = false
+
+[defines.debug]
+MCP = true
 
 [project]
 name = "QuaxelWeb"
@@ -31,7 +34,7 @@ depends = ["quaxel_core", "quaxel_platform", "quaxel_net_shared"]
 [modules.quaxel_platform_backend]
 sources = ["Source/Platform/Web/Backend/*.dk"]
 depends = ["quaxel_core"]
-libraries = ["Source/Platform/Web/Browser.c"]
+libraries = ["Source/Platform/Web/Browser.c", "Source/Platform/Web/Agent.c"]
 
 [modules.quaxel_core]
 sources = ["Source/Core/**/*.dk", "Source/Platform/Web/Process.dk"]

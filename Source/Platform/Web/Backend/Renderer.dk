@@ -2,16 +2,21 @@ QuaxelPlatformBackend
 #{
     // 0 follows the monitor, -1 is unbound, positive values cap rendered FPS.
     SetFrameRateLimit(int fps) { QuaxelBrowser.SetFrameRateLimit(fps) }
-    PreferUncappedPresentation() {  }
+    PreferUncappedPresentation() { SetFrameRateLimit(-1) }
     string PresentationMode() { return "WebGPU" }
-    bool StartGpuTiming() { return false }
+    bool StartGpuTiming() { return QuaxelBrowser.StartTiming() != 0 }
     double MeanLightingMs() { return 0.0 }
     int GpuSectionCount() { return 0 }
     name GpuSectionName(int section) { return "" }
     name GpuPhaseName(int phase) { return "" }
     int GpuPhaseSection() { return -1 }
     double MeanGpuSectionMs(int section) { return 0.0 }
-    bool FinishGpuTiming(double []& samples) { return false }
+    bool FinishGpuTiming(double []& samples)
+    {
+        int count = QuaxelBrowser.FinishTiming()
+        for i : 0; i < count; i++ { samples += QuaxelBrowser.FrameMs(i) }
+        return count > 0
+    }
     bool StartGpuTrace() { return false }
     bool StopGpuTrace(long []& frames, double& tickNanos) { return false }
     // EndFrame stages in order: queue submission, presentation, pacing fence.

@@ -7,11 +7,15 @@ VkStorage
     long AllocationBytes
     // Nonzero only for CPU-mappable volume payloads eligible for reuse.
     long VolumeBytes
+    // A volume's memory is a place in a shared block (VolumeMemory.dk): the
+    // block's number from 1, and where in it.
+    int Block
+    long Offset
 }
 
 VkVolumeBuffers
 {
-    VkStorage [4096] Items
+    VkStorage [16384] Items
     int Count
 }
 
@@ -122,11 +126,14 @@ QuaxelVulkan
     -long SunPipeline
     -long ShadowPipeline
     -VkStorage ShadowAtlas
-    -int [4096] VolumeRevision
+    // Each volume is a frame of a model or a piece of ground. All the game's
+    // art is over 5000 of them, and nothing leaves before its world does.
+    #int MaxVolumes = 16384
+    -int [16384] VolumeRevision
     // Occupied brick bounds per volume, as VkVoxelParams packs them. High 0
     // until SetVolumeBounds, which traces the whole grid.
-    -int [4096] VolumeLow
-    -int [4096] VolumeHigh
+    -int [16384] VolumeLow
+    -int [16384] VolumeHigh
     -int [256] CasterRevisions
     -int [256] CasterHandles
     -int [256] PreviousCasterHandles
@@ -283,7 +290,8 @@ QuaxelVulkan
     {
         Vk.DestroyDescriptorPool(Device, storage.Pool, null)
         Vk.DestroyBuffer(Device, storage.Buffer, null)
-        Vk.FreeMemory(Device, storage.Memory, null)
+        if storage.Block > 0 { GiveBackVolumeMemory(storage) }
+        else { Vk.FreeMemory(Device, storage.Memory, null) }
         VkStorage empty
         storage = empty
     }
@@ -378,6 +386,12 @@ QuaxelVulkan
         }
         storage.AllocationBytes = requirements.vkSize
         if Vk.BindBufferMemory(Device, storage.Buffer, storage.Memory, 0) != 0 { return false }
+        return DescribeStorage(bytes, storage)
+    }
+
+    // The descriptor a shader reads the buffer through.
+    -bool DescribeStorage(long bytes, VkStorage& storage)
+    {
         VkDescriptorPoolSize size
         VkDescriptorPoolCreateInfo pool
         pool.pPoolSizes = &size
@@ -401,19 +415,15 @@ QuaxelVulkan
     int MapVolume(int previous, int words, void*& mapped)
     {
         if Device == 0 || previous < -1 || previous >= Volumes.Count { return -1 }
-        if previous < 0 && Volumes.Count >= 4096 { return -1 }
+        if previous < 0 && Volumes.Count >= MaxVolumes { return -1 }
         VkStorage storage
         long bytes = (long)words * 4
         // Reuse only completed volume storage with the exact descriptor range.
-        // Trace and shadow rays repeatedly read this grid. Prefer CPU-mappable VRAM.
-        if !TakeVolumeStorage(bytes, storage) && !CreatePreferredStorage(bytes, 0, 6, 1, storage) {
+        if !TakeVolumeStorage(bytes, storage) && !CreateVolumeStorage(bytes, storage) {
             ReleaseStorage(storage)
             return -1
         }
-        if Vk.MapMemory(Device, storage.Memory, 0, bytes, 0, &mapped) != 0 {
-            ReleaseStorage(storage)
-            return -1
-        }
+        mapped = VolumeAddress(storage)
         storage.VolumeBytes = bytes
         int replaced = previous < 0 ? (int)Volumes.Count | previous
         VolumeLow[replaced] = 0
@@ -441,7 +451,7 @@ QuaxelVulkan
 
     UnmapVolume(int handle)
     {
-        Vk.UnmapMemory(Device, Volumes.Items[handle].Memory)
+        // Its block stays mapped, and is coherent: nothing to flush.
         VolumeRevision[handle]++
     }
 

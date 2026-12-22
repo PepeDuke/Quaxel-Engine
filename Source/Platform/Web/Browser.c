@@ -80,6 +80,9 @@ int qx_input(int index) {
 EM_JS(int, qx_audio, (int action, const short *samples), {
     return Quaxel.audio(action, HEAP16, Number(samples) / 2);
 });
+EM_JS(int, qx_start_timing, (void), { return Quaxel.graphics.profiler.startTiming() ? 1 : 0; });
+EM_ASYNC_JS(int, qx_finish_timing, (void), { return await Quaxel.graphics.profiler.finishTiming(); });
+EM_JS(double, qx_frame_ms, (int i), { return Quaxel.graphics.profiler.timedFrames[i]; });
 EM_JS(int, qx_start, (void), { return Quaxel.graphics.start(); });
 // Duck fills one mapping and immediately unmaps it. The GPU owns persistent volume data.
 static int *staging;

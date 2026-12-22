@@ -4,6 +4,7 @@
 // (Source/Engine/Agent.dk). See Docs/Mcp.md.
 //
 //   QuaxelMcp.exe --game <folder> --exe <program in it> [--build "<command>"]
+//                 [--web "<command that runs the web build>"] [--build-web "<command>"]
 McpServer
 {
     McpGame Game
@@ -93,7 +94,7 @@ McpServer
     {
         string action = (string)given.Text(args, "action")
         if action == "launch" || action == "replay" { StartGame(given, args, action == "replay", reply) }
-        else if action == "build" { Build(reply) }
+        else if action == "build" { Build(given, args, reply) }
         else if action == "stop" {
             Game.Stop()
             reply.Say("The game is stopped.")
@@ -131,6 +132,8 @@ McpServer
             }
         }
         string why = ""
+        Game.Stop()
+        if !ChoosePlatform(given, args, reply) { return }
         if !Game.Start(script, (string)given.Text(args, "args"), given.Bool(args, "hidden", false), given.NumberOf(args, "film_every", 0.5), why) {
             reply.Fail(why)
             return
@@ -144,19 +147,33 @@ McpServer
         if Length(Game.Film) > 0 { reply.Say("Filming to " + Game.Folder + "/" + Game.Film) }
     }
 
-    -Build(McpReply& reply)
+    // windows unless it says web. False when it says something else.
+    -bool ChoosePlatform(QuaxelJson& given, int args, McpReply& reply)
     {
-        if Length(Game.BuildCommand) == 0 {
-            reply.Fail("no build command was given (--build)")
-            return
+        string platform = (string)given.Text(args, "platform")
+        if Length(platform) > 0 && platform != "windows" && platform != "web" {
+            reply.Fail("unknown platform '" + platform + "'; there are windows and web")
+            return false
         }
+        Game.InBrowser = platform == "web"
+        return true
+    }
+
+    -Build(QuaxelJson& given, int args, McpReply& reply)
+    {
         // Windows cannot replace a running program.
         Game.Stop()
+        if !ChoosePlatform(given, args, reply) { return }
+        string command = Game.InBrowser ? Game.WebBuildCommand | Game.BuildCommand
+        if Length(command) == 0 {
+            reply.Fail("no build command was given (" + (Game.InBrowser ? "--build-web" | "--build") + ")")
+            return
+        }
         QuaxelFiles.MakeFolders(Game.Folder + "/.duck/agent")
         string log = Game.Folder + "/.duck/agent/build.log"
         McpProcess build
-        if !build.Start(Game.BuildCommand, Game.Folder, log) {
-            reply.Fail("Windows could not start " + Game.BuildCommand)
+        if !build.Start(command, Game.Folder, log) {
+            reply.Fail("Windows could not start " + command)
             return
         }
         if !build.Ended(1200000) {
@@ -364,7 +381,7 @@ McpServer
             }
             string log = Game.Folder + "/.duck/agent/verify.log"
             McpProcess check
-            if !check.Start("\"" + Game.Folder + "/" + Game.Program + "\" --shot-file \"" + path + "\" --verify --hidden", Game.Folder, log) {
+            if !check.Start(Game.Starter() + " --shot-file \"" + path + "\" --verify --hidden", Game.Folder, log) {
                 reply.Fail("Windows could not start the replay")
                 return
             }
@@ -400,6 +417,8 @@ Main(string [] args)
         if args[i] == "--game" { server.Game.Folder = McpNative.AbsolutePath(args[i + 1]) }
         if args[i] == "--exe" { server.Game.Program = args[i + 1] }
         if args[i] == "--build" { server.Game.BuildCommand = args[i + 1] }
+        if args[i] == "--web" { server.Game.Web = args[i + 1] }
+        if args[i] == "--build-web" { server.Game.WebBuildCommand = args[i + 1] }
     }
     server.Run()
 }

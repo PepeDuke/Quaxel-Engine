@@ -230,6 +230,20 @@ T{
         T.IsTrue(game.EndedStopped)
     }
 
+    AWorldReadsAnAnimationOnlyOnce()
+    {
+        QuaxelWorld world()
+        int first = QuaxelAssets.LoadVoxelAnimation(world, "Tests/Fixtures/Blink.qvox")
+        int volumes = world.VolumeCount
+        T.IsTrue(first >= 0 && volumes > 0)
+        T.AreEqual(QuaxelAssets.LoadVoxelAnimation(world, "Tests/Fixtures/Blink.qvox"), first)
+        T.AreEqual(world.VolumeCount, volumes)
+        QuaxelWorld other()
+        T.AreEqual(other.LoadedAnimation("Tests/Fixtures/Blink.qvox"), -1)
+        world.Release()
+        T.AreEqual(world.LoadedAnimation("Tests/Fixtures/Blink.qvox"), -1)
+    }
+
     LoadingAnimationFromAStaticModelFails()
     {
         QuaxelWorld world()

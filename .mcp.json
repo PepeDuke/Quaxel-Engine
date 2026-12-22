@@ -8,7 +8,11 @@
         "--exe",
         ".duck/build/windows/debug/Hellfeather.exe",
         "--build",
-        "powershell -NoProfile -File build.ps1 -Platform windows"
+        "powershell -NoProfile -File build.ps1 -Platform windows",
+        "--web",
+        "python ../Quaxel-Engine/Tools/Web/agent.py .duck/build/web/wasm64/debug/site",
+        "--build-web",
+        "powershell -NoProfile -File build.ps1 -Platform web"
       ]
     }
   }

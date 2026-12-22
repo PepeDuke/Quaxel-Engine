@@ -90,9 +90,20 @@ QuaxelAssets
         return parser.Volume
     }
 
-    // Loads a .qvox model's clips into a new animation. Returns its index, or -1
+    // Loads a .qvox model's clips into an animation. Returns its index, or -1
     // after printing what went wrong. A model without clips is an error.
+    // A world has each only once, whoever asks for it: a figure's frames are
+    // hundreds of volumes. So nobody may change a loaded animation's volumes.
     int LoadVoxelAnimation(QuaxelWorld& world, string path)
+    {
+        int known = world.LoadedAnimation(path)
+        if known >= 0 { return known }
+        int made = ReadAnimation(world, path)
+        if made >= 0 { world.RememberAnimation(path, made) }
+        return made
+    }
+
+    -int ReadAnimation(QuaxelWorld& world, string path)
     {
         int keptVolume = -1
         int keptAnimation = -1

@@ -59,6 +59,41 @@ const Store = {
 const Quaxel = {
     graphics: new BrowserGraphics(document.querySelector('#scene'), document.querySelector('#overlay')),
     state: new Int32Array(264),
+    // Presses and releases since the last frame, and what that frame showed:
+    // a click or tap shorter than a frame must still be seen, for one frame,
+    // where it was made (the same rules as Source/Platform/Windows/HeldInput.dk).
+    pressed: new Uint8Array(258),
+    lifted: new Uint8Array(258),
+    shown: new Uint8Array(258),
+    pressAt: [0, 0],
+    hold(index, down) {
+        const was = this.state[index];
+        this.state[index] = Number(down);
+        if (down && !was) {
+            this.pressed[index] = 1;
+            if (index >= 256) this.pressAt = [this.state[258], this.state[259]];
+        }
+        if (!down && was) this.lifted[index] = 1;
+    },
+    letGo(from, to) {
+        for (const held of [this.state, this.pressed, this.lifted, this.shown]) held.fill(0, from, to);
+    },
+    showHeld(heap, at) {
+        const {state, pressed, lifted, shown} = this;
+        for (let i = 0; i < 258; i++) {
+            if (shown[i]) {
+                shown[i] = Number(state[i] && !lifted[i]);
+                lifted[i] = 0;
+                if (shown[i]) pressed[i] = 0;
+            } else {
+                shown[i] = Number(state[i] || pressed[i]);
+                if (i >= 256 && pressed[i]) [heap[at + 258], heap[at + 259]] = this.pressAt;
+                pressed[i] = 0;
+                if (!shown[i]) lifted[i] = 0;
+            }
+            heap[at + i] = shown[i];
+        }
+    },
     audioContext: null,
     nextAudio: 0,
     requestedWidth: 960,
@@ -83,7 +118,9 @@ const Quaxel = {
     // flag accumulate there until the game reads them.
     copyInput(heap, at) {
         const state = this.state;
-        heap.set(state.subarray(0, 260), at);
+        heap[at + 258] = state[258];
+        heap[at + 259] = state[259];
+        this.showHeld(heap, at);
         heap[at + 260] += state[260];
         heap[at + 261] = state[261];
         heap[at + 262] = state[262];
@@ -140,7 +177,7 @@ const Quaxel = {
         }
         const showStats = () => this.graphics.profiler?.show(stats ? stats.checked : profile);
         this.showStats = showStats;
-        document.querySelector('#display').addEventListener('focusin', () => this.state.fill(0,0,258));
+        document.querySelector('#display').addEventListener('focusin', () => this.letGo(0,258));
     },
     // Text fields read these in order: a character's UTF-16 unit, or -keyCode
     // for an editing key (repeating as the system repeats it), or -1001 copy
@@ -177,8 +214,8 @@ const Quaxel = {
             if (down && (e.metaKey || e.ctrlKey) && !editing) return;
             if (down) unlock();
             if (down) this.queueText(e, editing);
-            keys[e.keyCode & 255] = Number(down);
-            if (editing) keys[17] = 1;
+            this.hold(e.keyCode & 255, down);
+            if (editing) this.hold(17, true);
             else e.preventDefault();
         });
         addEventListener('paste', e => {
@@ -191,18 +228,18 @@ const Quaxel = {
             const rect = canvas.getBoundingClientRect();
             keys[258] = Math.floor((e.clientX - rect.left) * this.state[261] / rect.width);
             keys[259] = Math.floor((e.clientY - rect.top) * this.state[262] / rect.height);
-            keys[256] = Number(Boolean(e.buttons & 1));
-            keys[257] = Number(Boolean(e.buttons & 2));
+            this.hold(256, Boolean(e.buttons & 1));
+            this.hold(257, Boolean(e.buttons & 2));
         };
         canvas.onpointerdown = e => { unlock(); canvas.setPointerCapture(e.pointerId); pointer(e); };
         canvas.onpointermove = canvas.onpointerup = pointer;
-        canvas.onpointercancel = () => keys.fill(0,256,258);
+        canvas.onpointercancel = () => this.letGo(256,258);
         canvas.oncontextmenu = e => e.preventDefault();
         canvas.addEventListener('wheel', e => {
             keys[260] -= Math.sign(e.deltaY);
             e.preventDefault();
         }, {passive:false});
-        addEventListener('blur', () => { keys.fill(0,0,258); keys[263] = 1; });
+        addEventListener('blur', () => { this.letGo(0,258); keys[263] = 1; });
         document.addEventListener('visibilitychange', () => { keys[263] = 1; });
         addEventListener('resize', () => this.fit());
     },

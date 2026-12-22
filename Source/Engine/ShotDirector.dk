@@ -9,6 +9,7 @@
 //   check <condition>                       the same, but the script goes on; the run fails at its end
 //   mouse to <target> [over 0.4s]           glides there, then keeps following it
 //   mouse free                              stops following
+//   mouse player                            leaves the mouse to whoever holds it
 //   click [left|right] [twice] [on <target> [over 0.3s]]
 //   click ... until <condition> [every 0.35s] [max 20s]   keeps clicking
 //   hold <left|right|key>... [on <target>] [for 2s | until <condition> [max 20s]]
@@ -55,6 +56,8 @@ QuaxelShotDirector
     float MouseX = 480.0
     float MouseY = 270.0
     bool LeftDown
+    // `mouse player`: the real mouse plays until the script's next click.
+    -bool Yielded
     bool RightDown
     int Wheel
     bool CursorShown = true
@@ -357,6 +360,10 @@ QuaxelShotDirector
 
     -PutMouse()
     {
+        if Yielded {
+            ReleaseInput()
+            return
+        }
         QuaxelPlatform.SetSyntheticMouse(true, (int)MouseX, (int)MouseY, LeftDown, RightDown, Wheel)
         HoldsMouse = true
         Wheel = 0
@@ -467,7 +474,7 @@ QuaxelShotDirector
         }
         if command == "expect" || command == "check" { return CheckPart(game, args, 1, args.Count(), QuaxelShotPart.Condition) }
         if command == "mouse" {
-            if args.Is(1, "free") { return args.Count() == 2 || args.Fail("expected mouse free") }
+            if args.Is(1, "free") || args.Is(1, "player") { return args.Count() == 2 || args.Fail("expected mouse free or mouse player") }
             if !args.Is(1, "to") { return args.Fail("expected mouse to <target> or mouse free") }
             int overAt = args.Find("over", 2)
             if overAt >= 0 && !NeedSteps(args, overAt + 1, "over") { return false }
@@ -717,7 +724,8 @@ QuaxelShotDirector
 
     -bool RunMouse(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
     {
-        if args.Is(1, "free") {
+        Yielded = args.Is(1, "player")
+        if Yielded || args.Is(1, "free") {
             Following = false
             return true
         }
@@ -748,6 +756,7 @@ QuaxelShotDirector
     // click [left|right] [twice] [on <target> [over 0.3s]] [until <condition> [every 0.35s]] [max 20s]
     -bool RunClick(QuaxelGameInstance& game, QuaxelWorld& world, QuaxelShotArgs& args)
     {
+        Yielded = false
         bool right = args.Is(1, "right")
         bool twice = args.Find("twice", 1) >= 0
         int onAt = args.Find("on", 1)

@@ -6,6 +6,12 @@ McpGame
     string Folder = "."
     string Program = ""
     string BuildCommand = ""
+    // The same for the browser build: what runs in the program's place
+    // (Tools/Web/agent.py on the packaged site), and what builds it.
+    string Web = ""
+    string WebBuildCommand = ""
+    // This run is, or the last one was, in a browser.
+    bool InBrowser
     McpRecording Recording
     // The folder of this run's film, seen from the game's folder, or "".
     string Film = ""
@@ -20,6 +26,9 @@ McpGame
     -uint8 [] Waiting
 
     string LogPath() { return Folder + "/.duck/agent/game.log" }
+
+    // What starts the game, before its arguments.
+    string Starter() { return InBrowser ? Web | "\"" + Folder + "/" + Program + "\"" }
 
     bool Running()
     {
@@ -63,13 +72,17 @@ McpGame
             why = "cannot write to " + Folder + "/.duck/agent"
             return false
         }
-        if !QuaxelFiles.Exists(Folder + "/" + Program) {
+        if InBrowser && Length(Web) == 0 {
+            why = "this server was not told how to run the web build (--web)"
+            return false
+        }
+        if !InBrowser && !QuaxelFiles.Exists(Folder + "/" + Program) {
             why = "there is no " + Folder + "/" + Program + "; build the game first (game tool, action build)"
             return false
         }
         Launches++
         string pipeName = "quaxel-agent-" + QuaxelJsonWriter.FormatLong((long)McpNative.OwnId()) + "-" + QuaxelUi.FormatInt(Launches)
-        string command = "\"" + Folder + "/" + Program + "\" --shot-file .duck/agent/session.qshot --live --trace .duck/agent/live.trace --agent " + pipeName
+        string command = Starter() + " --shot-file .duck/agent/session.qshot --live --trace .duck/agent/live.trace --agent " + pipeName
         if hidden { command = command + " --hidden" }
         if Length(extra) > 0 { command = command + " " + extra }
         if !Process.Start(command, Folder, LogPath()) {
@@ -78,7 +91,9 @@ McpGame
         }
         // The pipe is there once it has read its command line.
         uint64 from = McpNative.Ticks()
-        while McpNative.Ticks() - from < (uint64)60000 {
+        // A browser has the whole game to load first.
+        uint64 patience = InBrowser ? (uint64)180000 | (uint64)60000
+        while McpNative.Ticks() - from < patience {
             if Process.Ended(0) {
                 why = Gone()
                 return false
@@ -91,7 +106,7 @@ McpGame
             Sleep(0.02)
         }
         Process.Kill()
-        why = "the game did not open its pipe within a minute. Was it built with the MCP flag (debug or playtest, Windows)?\n" + McpText.Tail(LogPath(), 20)
+        why = "the game did not open its pipe in time. Was it built with the MCP flag (debug; on Windows also playtest)?\n" + McpText.Tail(LogPath(), 20)
         return false
     }
 

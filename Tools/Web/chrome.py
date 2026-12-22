@@ -79,7 +79,7 @@ class Page:
     """A page, or a page embedded in one. `log` holds its console, errors and refused requests."""
 
     def attach(self, address):
-        self.log, self.answers, self.next = [], {}, 0
+        self.log, self.answers, self.next, self.bound = [], {}, 0, {}
         self.arrived = threading.Condition()
         self.socket = Socket(address)
         threading.Thread(target=self.listen, daemon=True).start()
@@ -111,6 +111,8 @@ class Page:
                 self.log.append("EXCEPTION " + detail.get("exception", {}).get("description", detail["text"]))
             elif method == "Log.entryAdded":
                 self.log.append("BROWSER " + params["entry"]["level"] + " " + params["entry"]["text"] + " " + params["entry"].get("url", ""))
+            elif method == "Runtime.bindingCalled" and params["name"] in self.bound:
+                self.bound[params["name"]](params["payload"])
             if "id" in message:
                 with self.arrived:
                     self.answers[message["id"]] = message
@@ -128,12 +130,17 @@ class Page:
             raise RuntimeError(f"{method}: {answer['error']}")
         return answer["result"]
 
+    def bind(self, name, hear):
+        """Gives the page, and those after it, a function whose text goes to hear, which must not call the page."""
+        self.bound[name] = hear
+        self.call("Runtime.addBinding", name=name)
+
     def go(self, url):
         self.call("Page.navigate", url=url)
         self.wait(lambda: self.run("document.readyState") == "complete" and self.run("location.href") != "about:blank", 30, url)
 
-    def run(self, script):
-        result = self.call("Runtime.evaluate", expression=script, awaitPromise=True, returnByValue=True)
+    def run(self, script, seconds=30):
+        result = self.call("Runtime.evaluate", seconds, expression=script, awaitPromise=True, returnByValue=True)
         if "exceptionDetails" in result:
             raise RuntimeError(result["exceptionDetails"].get("exception", {}).get("description", "script failed"))
         return result["result"].get("value")
@@ -162,11 +169,13 @@ class Frame(Page):
 class Browser(Page):
     """A browser with one page."""
 
-    def __init__(self, shown=False, size=(1280, 720)):
+    def __init__(self, shown=False, size=(1280, 720), sound=False):
         self.profile = Path(tempfile.mkdtemp(prefix="quaxel_chrome_"))
         command = [str(find_browser()), f"--user-data-dir={self.profile}", "--remote-debugging-port=0", "--no-first-run",
                    "--no-default-browser-check", "--disable-extensions", "--autoplay-policy=no-user-gesture-required",
-                   "--mute-audio", "--disable-popup-blocking", f"--window-size={size[0]},{size[1]}"]
+                   "--disable-popup-blocking", f"--window-size={size[0]},{size[1]}"]
+        if not sound:
+            command.append("--mute-audio")
         if not shown:
             command.append("--headless=new")
         self.process = subprocess.Popen([*command, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

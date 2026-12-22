@@ -5,6 +5,7 @@ JSON, and save what it played as a `.qshot` test.
 
 ```text
 Claude  <- MCP, standard input/output ->  QuaxelMcp.exe  <- named pipe ->  Hellfeather.exe
+                                                         <- named pipe ->  agent.py  <- DevTools ->  Chrome
 ```
 
 `QuaxelMcp.exe` (`Tools/Mcp`) is written in Duck and keeps running when the game
@@ -19,7 +20,8 @@ Build the bridge once, and again after changing `Tools/Mcp`:
 ```
 
 `.mcp.json` in this folder and in Hellfeather starts it. Claude Code asks once
-whether to trust it. The game must be a Windows build with the `MCP` flag.
+whether to trust it. The game must be a build with the `MCP` flag: Windows, or the
+browser's debug build.
 
 ## The tools
 
@@ -37,6 +39,21 @@ likes. A server's time cannot be stopped, so online it runs on.
 To play online, `launch` with args `--online --test-user testuser.env`, then `act`
 `login`, `enter` and `wait until playing`. Cheats such as `spawn` work only offline.
 
+## The browser build
+
+`launch`, `replay` and `build` take `platform: web`. Everything else is the same,
+and an offline run plays step for step as it does on Windows.
+
+A page can open no pipe and write no file, so `Tools/Web/agent.py` runs in the
+game's place. It serves the packaged site to a Chrome of its own with a fresh
+profile, passes requests on over the DevTools protocol, and writes the pictures,
+film and traces. Chrome closes with it. It needs Python and Chrome or Edge.
+
+Saves are gone when the run ends. To play online, use a local server that takes
+this page: start it with `--web-origin http://127.0.0.1:<n>` and its other `--web-`
+options, and give the game `--page-port <n>` beside `--connect`. The real servers
+refuse a page from this computer.
+
 ## The film
 
 Every run is filmed from its launch: a half-size JPEG each half second of game time
@@ -51,6 +68,7 @@ shows it: first the whole run, then `from` and `to` around what went wrong.
 Taking a picture does not hold the game up. The GPU copies the frame into one of
 four buffers, a later frame notices that it has finished, and a thread shrinks,
 packs and writes it. When all four are busy, a film's picture comes a little later.
+In a browser the page copies its canvases and packs them itself, between frames.
 
 ## Recording tests
 
@@ -69,12 +87,14 @@ stays open there. Try other lines with `act`, then `save_test`.
 ## Keeping it out of a release
 
 `MCP` is a build flag (`[defines]` in the project files), true only for the `debug`
-and `playtest` profiles of the Windows projects. It is set per project and not in
+and `playtest` profiles of the Windows projects and the `debug` profile of the web
+ones. It is set per project and not in
 `Hellfeather.flags.toml`, because the deployed server is a debug build and shares
 that file. A source file tests it with `#if MCP`.
 
 Even a build that has it opens the pipe only with `--agent <name>`. The pipe takes
-one client, on this PC only, and the game ends when that client goes away.
+one client, on this PC only, and the game ends when that client goes away. A page
+listens only when `agent.py` opened it.
 
 ## Where things are
 
@@ -85,6 +105,8 @@ one client, on this PC only, and the game ends when that client goes away.
 | `Source/Platform/Windows/AgentPipe.dk` | The named pipe |
 | `Source/Platform/Windows/Vulkan/Picture.dk` | Copying pictures of the running window |
 | `Source/Platform/Windows/PictureWriter.dk` | The thread that packs and writes them |
+| `Source/Platform/Web/Backend/Agent.dk`, `Source/Platform/Web/Agent.c` | The same for a page |
+| `Tools/Web/agent.py` | The pipe, the browser and the files of a page |
 | `Tools/Mcp` | The bridge: MCP, the game's process, films, recordings |
 | Hellfeather `Source/Show/Dev/AgentState.dk` | The game's state, from `DescribeState` |
 

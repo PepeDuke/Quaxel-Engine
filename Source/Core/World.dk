@@ -205,6 +205,8 @@ QuaxelWorld
     -bool [] VolumePreload
     -int [] MeshVolumes
     -QuaxelVoxelAnimation [] Animations
+    // The animations read from files, by path (QuaxelAssets.LoadVoxelAnimation).
+    -string, int pair AnimationFiles
     -QuaxelAnimationCall [] AnimationCalls
     -int CameraNode
     -bool Stepping
@@ -998,6 +1000,7 @@ QuaxelWorld
         VolumeHeld.Clear()
         VolumePreload.Clear()
         Animations.Clear()
+        AnimationFiles.Clear()
         Effects.Clear()
         EffectPages = 0
         EffectColliders.Clear()

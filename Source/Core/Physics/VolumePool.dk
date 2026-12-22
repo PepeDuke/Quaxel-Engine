@@ -1,5 +1,5 @@
 // Bounded reusable pool of QuaxelWorld volumes so dynamic voxel clumps never
-// leak GPU handles or approach Vulkan's 4096-volume limit.
+// leak GPU handles or approach the renderer's volume limit.
 QuaxelVolumePool
 {
     -int [] FreeVolumes

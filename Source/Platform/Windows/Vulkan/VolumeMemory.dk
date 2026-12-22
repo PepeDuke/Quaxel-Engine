@@ -1,0 +1,159 @@
+// Memory for voxel volumes, in shared blocks. A driver allows only so many
+// allocations (often 4096), and a long session shows more volumes than that:
+// every frame of every model she has met is one. Blocks stay mapped, as memory
+// may be mapped only once.
+
+VkMemoryBlock
+{
+    long Memory
+    void* Mapped = null
+    int Kind // The memory type.
+    long Size
+    // Volumes in it now. At 0 it is freed, except for one kept for the next.
+    int Used
+}
+
+// A free part of a block. Neighbours are always joined.
+VkFreeRange
+{
+    int Block
+    long Offset
+    long Size
+}
+
+QuaxelVulkan
+#{
+    #long VolumeBlockBytes = 16777216
+    // Freed blocks keep their number, with Memory 0, and are used again.
+    -VkMemoryBlock [] VolumeBlocks
+    -VkFreeRange [] VolumeFree
+
+    // A buffer for a volume, in a block, with its descriptor.
+    -bool CreateVolumeStorage(long bytes, VkStorage& storage)
+    {
+        if bytes <= 0 || bytes > 134217728 { return false }
+        VkBufferCreateInfo buffer
+        buffer.vkSize = bytes
+        buffer.usage = 32 // STORAGE_BUFFER
+        if Vk.CreateBuffer(Device, &buffer, null, &storage.Buffer) != 0 { return false }
+        VkMemoryRequirements needs
+        Vk.GetBufferMemoryRequirements(Device, storage.Buffer, &needs)
+        // Every size is a multiple of the step, so every offset is too.
+        long step = Math.Max(needs.alignment, (long)256)
+        long size = (needs.vkSize + step - (long)1) / step * step
+        // Trace and shadow rays read this grid over and over: VRAM the CPU can
+        // write (HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL) when there is any.
+        int best = FindMemoryType(needs.memoryTypeBits, 7)
+        if best < 0 || !PlaceVolume(best, size, step, storage) {
+            int plain = FindMemoryType(needs.memoryTypeBits, 6)
+            if plain < 0 || !PlaceVolume(plain, size, step, storage) { return false }
+        }
+        if Vk.BindBufferMemory(Device, storage.Buffer, storage.Memory, storage.Offset) != 0 { return false }
+        return DescribeStorage(bytes, storage)
+    }
+
+    // A free place of that size in a block of that memory type, or in a new one.
+    -bool PlaceVolume(int kind, long size, long step, VkStorage& storage)
+    {
+        int found = -1
+        for i : 0; i < (int)VolumeFree.Len && found < 0; i++ {
+            if VolumeFree[i].Size >= size && VolumeFree[i].Offset % step == 0 && VolumeBlocks[VolumeFree[i].Block].Kind == kind { found = i }
+        }
+        if found < 0 {
+            if !AddVolumeBlock(kind, Math.Max(size, VolumeBlockBytes)) { return false }
+            found = (int)VolumeFree.Len - 1
+        }
+        int block = VolumeFree[found].Block
+        storage.Block = block + 1
+        storage.Memory = VolumeBlocks[block].Memory
+        storage.Offset = VolumeFree[found].Offset
+        storage.AllocationBytes = size
+        VolumeBlocks[block].Used = VolumeBlocks[block].Used + 1
+        if VolumeFree[found].Size == size { VolumeFree -= [found] }
+        else {
+            VolumeFree[found].Offset = VolumeFree[found].Offset + size
+            VolumeFree[found].Size = VolumeFree[found].Size - size
+        }
+        return true
+    }
+
+    // Where the CPU writes a volume.
+    -void* VolumeAddress(VkStorage& storage)
+    {
+        return (void*)((long)VolumeBlocks[storage.Block - 1].Mapped + storage.Offset)
+    }
+
+    // A new block, all of it free, as the last free range.
+    -bool AddVolumeBlock(int kind, long size)
+    {
+        VkMemoryBlock block
+        block.Kind = kind
+        block.Size = size
+        VkMemoryAllocateInfo info
+        info.allocationSize = size
+        info.memoryTypeIndex = kind
+        if Vk.AllocateMemory(Device, &info, null, &block.Memory) != 0 { return false }
+        if Vk.MapMemory(Device, block.Memory, 0, size, 0, &block.Mapped) != 0 {
+            Vk.FreeMemory(Device, block.Memory, null)
+            return false
+        }
+        VkFreeRange all
+        all.Block = -1
+        all.Size = size
+        for i : 0; i < (int)VolumeBlocks.Len && all.Block < 0; i++ {
+            if VolumeBlocks[i].Memory == 0 { all.Block = i }
+        }
+        if all.Block >= 0 { VolumeBlocks[all.Block] = block }
+        else {
+            all.Block = (int)VolumeBlocks.Len
+            VolumeBlocks += block
+        }
+        VolumeFree += all
+        return true
+    }
+
+    // The GPU is done with a volume: its place is free, joined with the free
+    // places on either side.
+    -GiveBackVolumeMemory(VkStorage& storage)
+    {
+        VkFreeRange freed
+        freed.Block = storage.Block - 1
+        freed.Offset = storage.Offset
+        freed.Size = storage.AllocationBytes
+        for i : (int)VolumeFree.Len - 1; i >= 0; i-- {
+            if VolumeFree[i].Block != freed.Block { continue }
+            bool before = VolumeFree[i].Offset + VolumeFree[i].Size == freed.Offset
+            bool after = freed.Offset + freed.Size == VolumeFree[i].Offset
+            if !before && !after { continue }
+            if before { freed.Offset = VolumeFree[i].Offset }
+            freed.Size += VolumeFree[i].Size
+            VolumeFree -= [i]
+        }
+        VolumeBlocks[freed.Block].Used = VolumeBlocks[freed.Block].Used - 1
+        if VolumeBlocks[freed.Block].Used == 0 && HasOtherEmptyBlock(freed.Block) {
+            Vk.FreeMemory(Device, VolumeBlocks[freed.Block].Memory, null)
+            VkMemoryBlock gone
+            VolumeBlocks[freed.Block] = gone
+            return
+        }
+        VolumeFree += freed
+    }
+
+    -bool HasOtherEmptyBlock(int block)
+    {
+        for i : 0; i < (int)VolumeBlocks.Len; i++ {
+            if i != block && VolumeBlocks[i].Memory != 0 && VolumeBlocks[i].Used == 0 { return true }
+        }
+        return false
+    }
+
+    // With the device, after every volume is released.
+    -ReleaseVolumeMemory()
+    {
+        for i : 0; i < (int)VolumeBlocks.Len; i++ {
+            if VolumeBlocks[i].Memory != 0 { Vk.FreeMemory(Device, VolumeBlocks[i].Memory, null) }
+        }
+        VolumeBlocks.Clear()
+        VolumeFree.Clear()
+    }
+}
