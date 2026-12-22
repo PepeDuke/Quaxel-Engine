@@ -70,7 +70,7 @@ The x64 Windows backend supports one main window per process.
 | `IsWindowOpen()` | True while the main window exists, including between runs when a game restarted. |
 | `SetWindowIcon(path)` | Shows a `.ico` file on the title bar and taskbar button. A game names one with `WindowIcon()`, and the engine sets it once the window opens. Headless returns false. |
 | `CloseWindow()` | Destroys the window immediately and releases its class. Safe to repeat. |
-| `SetRedrawHandler(handler)` | Sets a function called during live resize, while the normal loop is blocked. `ClearRedrawHandler()` removes it. |
+| `SetRedrawHandler(handler)` | Sets a function called during live resize, while the normal loop is blocked. `ClearRedrawHandler()` removes it. The engine uses it to redraw; a game can return a function from `ResizeUi()` to lay out its UI before each redraw. |
 | `ConsumeWindowStall()` | Returns true once after a window drag blocked the loop, so that time is not simulated. |
 
 Headless reports false for window capability and operations and zero for size.

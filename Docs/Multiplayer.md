@@ -2097,6 +2097,36 @@ without the `.env` file too.
   written in turn to two copies; a crash during a write keeps the last good
   copy. A registration that can't be saved is undone.
 
+### Stay logged in (2026-12-21)
+
+- The login and register forms have a **Stay logged in** box. Ticked, an Ok
+  answer carries a random 32-byte token (`QuaxelAccountToken`), which the
+  game keeps in `Saves/login.bin` with a hash of the server's address, port
+  and key, so it only ever goes back to that server. On the next connect
+  the game sends it (`QuaxelAccountCodec.Resume`) instead of showing the
+  form. It never holds her password.
+- The server keeps only a BLAKE2b hash of each token, its account and when it
+  runs out (`AccountSessions.dk`): 30 days from its last use, at most 10 per
+  account (the oldest goes). A token works once: logging in with it gives a
+  new one. One the server doesn't know answers `SessionExpired` and counts
+  as a failed login from that address; the game deletes it and shows the
+  form. One made for a login that can't reach her, or that ends as
+  AlreadyPlaying, is revoked at once.
+- **Log out** on the online character list sends `Forget` with the token
+  and deletes the file. Escape (Back) leaves it, as does quitting.
+- Stored in the `account_sessions` table (a row each, written as they
+  change) or, without a database, in `sessions.a.bin`/`sessions.b.bin` in the
+  accounts folder. Logins from older games, without the flag, still decode.
+- The game keeps one kept login. Logging in without the box ticked deletes
+  it only if it was for that same server, so a login to a test or staging
+  server never logs her out of the one she plays on.
+- Tests: `QuaxelAccountCodec` and `Account`/`Session` filters in
+  `Quaxel.Server.dkp` (rotation, expiry, cap, restart from files and from
+  sqlite), `AKeptLoginBelongsToItsServer`, and live
+  `Hellfeather/Tests/kept_login_udp.py`: a hidden client registers with
+  `login register remember` (the script's way to tick the box), then a fresh
+  client with no test user gets in on the kept login alone.
+
 **Checked by tests.** Field rules against injection strings, quotes,
 control bytes, non-ASCII and over-long fields; messages with every possible
 lying length byte; registration limits by address and day; lockouts and

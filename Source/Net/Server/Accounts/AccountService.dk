@@ -193,7 +193,8 @@ QuaxelAccountService
             QuaxelAccountField password
             QuaxelAccountField confirm
             bool terms = false
-            if !QuaxelAccountCodec.DecodeRegister(data, length, email, userName, password, confirm, terms) {
+            bool remember = false
+            if !QuaxelAccountCodec.DecodeRegister(data, length, email, userName, password, confirm, terms, remember) {
                 password.Wipe()
                 confirm.Wipe()
                 Refused++
@@ -206,7 +207,8 @@ QuaxelAccountService
         if data[0] == QuaxelAccountCodec.Login {
             QuaxelAccountField loginName
             QuaxelAccountField password
-            if !QuaxelAccountCodec.DecodeLogin(data, length, loginName, password) {
+            bool remember = false
+            if !QuaxelAccountCodec.DecodeLogin(data, length, loginName, password, remember) {
                 password.Wipe()
                 Refused++
                 return QuaxelAccountResultCode.Malformed

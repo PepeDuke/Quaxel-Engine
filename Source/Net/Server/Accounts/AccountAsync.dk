@@ -26,6 +26,8 @@ QuaxelAccountPending
     uint8 [16] Salt
     int MemoryKiB
     int Passes
+    // She ticked "Stay logged in": an Ok answer carries a token to keep.
+    bool Remember
 }
 
 // A request's answer, as Answer gives it.
@@ -35,6 +37,8 @@ QuaxelAccountDone
     QuaxelAccountResultCode Code
     uint64 Id
     QuaxelAccountField UserName
+    // The kept login to send her, when she asked for one (AccountSessions.dk).
+    QuaxelAccountToken Token
 }
 
 QuaxelAccountService
@@ -64,9 +68,12 @@ QuaxelAccountService
         return ticket
     }
 
-    // The next answered request, if there is one.
-    bool Answered(int& ticket, QuaxelAccountResultCode& code, uint64& outId, QuaxelAccountField& outUserName)
+    // The next answered request, if there is one. outToken, when it Has one,
+    // goes to her with the answer; one that can't reach her is revoked
+    // (RevokeSession).
+    bool Answered(int& ticket, QuaxelAccountResultCode& code, uint64& outId, QuaxelAccountField& outUserName, QuaxelAccountToken& outToken)
     {
+        outToken.Wipe()
         QuaxelPasswordJob job
         if QuaxelPasswordWorker.IsRunning() {
             while QuaxelPasswordWorker.Take(job) { Finish(job) }
@@ -80,6 +87,8 @@ QuaxelAccountService
         code = Done[0].Code
         outId = Done[0].Id
         outUserName = Done[0].UserName
+        outToken = Done[0].Token
+        Done[0].Token.Wipe()
         Done -= [0]
         return true
     }
@@ -91,6 +100,21 @@ QuaxelAccountService
         if alreadyIn { return QuaxelAccountResultCode.AlreadyPlaying }
         if !encrypted { return QuaxelAccountResultCode.NotEncrypted }
         if !HasPepper { return QuaxelAccountResultCode.ServerError }
+        // A kept login needs no hash: answered at once.
+        if data[0] == QuaxelAccountCodec.Resume {
+            QuaxelAccountToken token
+            if !QuaxelAccountCodec.DecodeToken(QuaxelAccountCodec.Resume, data, length, token) { return QuaxelAccountResultCode.Malformed }
+            uint8 [16] key
+            AddressKey(from, key)
+            QuaxelAccountDone done
+            done.Ticket = ticket
+            done.Code = ResumeSession(key, now, token, done.Id, done.UserName, done.Token)
+            token.Wipe()
+            if done.Code != QuaxelAccountResultCode.Ok { return done.Code }
+            LoggedIn++
+            Done += done
+            return QuaxelAccountResultCode.Ok
+        }
         QuaxelAccountPending pending
         pending.Ticket = ticket
         pending.Now = now
@@ -99,7 +123,7 @@ QuaxelAccountService
         if data[0] == QuaxelAccountCodec.Register {
             QuaxelAccountField confirm
             bool terms = false
-            if !QuaxelAccountCodec.DecodeRegister(data, length, pending.Email, pending.UserName, password, confirm, terms) {
+            if !QuaxelAccountCodec.DecodeRegister(data, length, pending.Email, pending.UserName, password, confirm, terms, pending.Remember) {
                 password.Wipe()
                 confirm.Wipe()
                 return QuaxelAccountResultCode.Malformed
@@ -120,7 +144,7 @@ QuaxelAccountService
             }
         } else if data[0] == QuaxelAccountCodec.Login {
             QuaxelAccountField loginName
-            if !QuaxelAccountCodec.DecodeLogin(data, length, loginName, password) {
+            if !QuaxelAccountCodec.DecodeLogin(data, length, loginName, password, pending.Remember) {
                 password.Wipe()
                 return QuaxelAccountResultCode.Malformed
             }
@@ -235,6 +259,7 @@ QuaxelAccountService
             }
             done.Id = made.Id
             done.UserName = p.UserName
+            if p.Remember { IssueSession(made.Id, p.Now, done.Token) }
             return QuaxelAccountResultCode.Ok
         }
         int i = -1
@@ -260,6 +285,7 @@ QuaxelAccountService
         Accounts[i].WrongPasswords = 0
         done.Id = Accounts[i].Id
         done.UserName = Accounts[i].UserName
+        if p.Remember { IssueSession(done.Id, p.Now, done.Token) }
         return QuaxelAccountResultCode.Ok
     }
 }
@@ -281,39 +307,71 @@ T{
         user.Set("Raven")
         pass.Set("feathers and ash")
         uint8 [256] reg
-        int regLen = QuaxelAccountCodec.EncodeRegister(mail, user, pass, pass, true, reg)
+        int regLen = QuaxelAccountCodec.EncodeRegister(mail, user, pass, pass, true, false, reg)
         int first = accounts.Ask(reg, regLen, from, true, false, t)
         T.AreEqual(accounts.PendingCount(), 1)
         int ticket = 0
         QuaxelAccountResultCode code = QuaxelAccountResultCode.Malformed
         uint64 id = (uint64)0
         QuaxelAccountField who
-        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        QuaxelAccountToken kept
+        T.IsTrue(accounts.Answered(ticket, code, id, who, kept))
         T.AreEqual(ticket, first)
         T.AreEqual(code, QuaxelAccountResultCode.Ok)
         T.AreEqual(accounts.PendingCount(), 0)
 
         uint8 [256] good
-        int goodLen = QuaxelAccountCodec.EncodeLogin(user, pass, good)
+        int goodLen = QuaxelAccountCodec.EncodeLogin(user, pass, false, good)
         uint8 [256] bad
         QuaxelAccountField wrong
         wrong.Set("feathers and smoke")
-        int badLen = QuaxelAccountCodec.EncodeLogin(user, wrong, bad)
+        int badLen = QuaxelAccountCodec.EncodeLogin(user, wrong, false, bad)
         uint8 [256] plain
         for i : 0; i < goodLen; i++ { plain[i] = good[i] }
         // Unencrypted: refused at once, without a hash.
         int refused = accounts.Ask(plain, goodLen, from, false, false, t)
         T.AreEqual(accounts.PendingCount(), 0)
-        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.IsTrue(accounts.Answered(ticket, code, id, who, kept))
         T.AreEqual(ticket, refused)
         T.AreEqual(code, QuaxelAccountResultCode.NotEncrypted)
         accounts.Ask(bad, badLen, from, true, false, t)
-        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.IsTrue(accounts.Answered(ticket, code, id, who, kept))
         T.AreEqual(code, QuaxelAccountResultCode.WrongLogin)
         accounts.Ask(good, goodLen, from, true, false, t)
-        T.IsTrue(accounts.Answered(ticket, code, id, who))
+        T.IsTrue(accounts.Answered(ticket, code, id, who, kept))
         T.AreEqual(code, QuaxelAccountResultCode.Ok)
         T.AreEqual(who.Text(), "Raven")
-        T.IsFalse(accounts.Answered(ticket, code, id, who))
+        T.IsFalse(kept.Has)
+        T.IsFalse(accounts.Answered(ticket, code, id, who, kept))
+
+        // Staying logged in: the login gives a token, and the token logs in
+        // without a hash, giving the next one.
+        uint8 [256] stay
+        int stayLen = QuaxelAccountCodec.EncodeLogin(user, pass, true, stay)
+        accounts.Ask(stay, stayLen, from, true, false, t)
+        T.IsTrue(accounts.Answered(ticket, code, id, who, kept))
+        T.AreEqual(code, QuaxelAccountResultCode.Ok)
+        T.IsTrue(kept.Has)
+        uint8 [256] resume
+        int resumeLen = QuaxelAccountCodec.EncodeToken(QuaxelAccountCodec.Resume, kept, resume)
+        accounts.Ask(resume, resumeLen, from, true, false, t)
+        T.AreEqual(accounts.PendingCount(), 0)
+        QuaxelAccountToken next
+        T.IsTrue(accounts.Answered(ticket, code, id, who, next))
+        T.AreEqual(code, QuaxelAccountResultCode.Ok)
+        T.AreEqual(who.Text(), "Raven")
+        T.IsTrue(next.Has)
+        // The used one is gone; asking while already in is refused first.
+        resumeLen = QuaxelAccountCodec.EncodeToken(QuaxelAccountCodec.Resume, kept, resume)
+        accounts.Ask(resume, resumeLen, from, true, false, t)
+        T.IsTrue(accounts.Answered(ticket, code, id, who, kept))
+        T.AreEqual(code, QuaxelAccountResultCode.SessionExpired)
+        // Logging out forgets the new one.
+        uint8 [256] forget
+        int forgetLen = QuaxelAccountCodec.EncodeToken(QuaxelAccountCodec.Forget, next, forget)
+        T.IsFalse(accounts.AnswerForget(forget, forgetLen, false))
+        forgetLen = QuaxelAccountCodec.EncodeToken(QuaxelAccountCodec.Forget, next, forget)
+        T.IsTrue(accounts.AnswerForget(forget, forgetLen, true))
+        T.AreEqual(accounts.SessionCount(), 0)
     }
 }

@@ -357,11 +357,34 @@ QuaxelTerrain
     }
 
     // Generates the layout and routes the modules. Returns false if no layout fits.
+    //
+    // A route stop with a Funnel or MinGap rule (Route.dk) needs a layout with
+    // a fitting bottleneck, which not every seed's clearings have. Such a
+    // layout is laid out again from seeds derived from the given one, the
+    // same on every machine, and only if none fits does the stop go to an
+    // ordinary clearing. A stop is never left out: a story landmark such as
+    // a hospice must always be somewhere. Seeds that fit at once keep their
+    // layout exactly.
     bool Configure(QuaxelTerrainConfig config)
+    {
+        uint given = config.Seed
+        for attempt : 0; attempt < QuaxelTerrain.RouteAttempts; attempt++ {
+            config.Seed = QuaxelTerrain.RouteSeed(given, attempt)
+            if ConfigureOnce(config, false) && RoutesKept { return true }
+        }
+        config.Seed = given
+        return ConfigureOnce(config, true)
+    }
+
+    // Whether the last Route met every Funnel and MinGap rule.
+    bool RoutesKept
+
+    -bool ConfigureOnce(QuaxelTerrainConfig config, bool settle)
     {
         Config = config
         LayoutVersion++
         Carves.Clear()
+        RoutesKept = false
         if !Layout.Build(config) { return false }
         WarpSeedX = config.Seed * (uint)0x1B873593 + (uint)11
         WarpSeedZ = config.Seed * (uint)0xCC9E2D51 + (uint)23
@@ -371,7 +394,9 @@ QuaxelTerrain
         RidgeSeed = config.Seed * (uint)0x27D4EB2F + (uint)67
         ChooseSpawn()
         Layout.MeasureDepths(SpawnSite)
-        Route()
+        RoutesKept = Route(settle)
+        // Not kept: the caller tries another seed, so skip the expensive rest.
+        if !RoutesKept && !settle { return true }
         Allocate()
         FindOrigin()
         ResolvePlacements()
@@ -392,7 +417,9 @@ QuaxelTerrain
 
     // Visits clearings in seeded order and gives each to the first module that
     // still wants one and whose rules it meets. The spawn clearing stays module 0.
-    -Route()
+    // settle: a stop whose Funnel or MinGap can't be met goes to an ordinary
+    // clearing instead of failing. Returns whether every such rule was met.
+    -bool Route(bool settle)
     {
         QuaxelRandom random
         random.Begin(Config.Seed ^ (uint)0x5851F42D)
@@ -413,7 +440,8 @@ QuaxelTerrain
             wanted += id == 0 ? 0 | Math.Min(share, rules.MaxCount)
         }
         Placements.Clear()
-        ReserveRoutes(order, wanted)
+        bool kept = ReserveRoutes(order, wanted, settle)
+        if !kept && !settle { return false }
         for i : 0; i < sites; i++ {
             int index = order[i]
             if Layout.Sites[index].Module != 0 { continue }
@@ -438,6 +466,7 @@ QuaxelTerrain
             int deepest = DeepestSite()
             Layout.Sites[deepest].Radius = Math.Max(Layout.Sites[deepest].Radius, Config.DeepestRadius)
         }
+        return kept
     }
 
     // The clearing the most passes from the spawn; the first of any tied,

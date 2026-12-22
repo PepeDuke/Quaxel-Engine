@@ -44,7 +44,10 @@ QuaxelAccountResultCode : uint8
     ServerError,
     // The client's own refusal: the server's key isn't pinned, so the
     // password stays unsent.
-    UnknownServer
+    UnknownServer,
+    // A kept login (QuaxelAccountToken) the server no longer knows: it ran
+    // out, was used already, or she logged out. Her password is needed again.
+    SessionExpired
 }
 
 // One field's bytes. Never longer than QuaxelAccountRules.MaxField.
@@ -89,6 +92,45 @@ QuaxelAccountField
     {
         for i : 0; i < 100; i++ { Bytes[i] = (uint8)0 }
         Length = 0
+    }
+}
+
+// A kept login: 32 random bytes the server gives when she ticks "Stay logged
+// in", and takes back instead of her password next time. The server keeps
+// only a hash of it (QuaxelAccountSession), and each one works once: using
+// it gives a new one.
+QuaxelAccountToken
+{
+    uint8 [32] Bytes
+    bool Has
+
+    Wipe()
+    {
+        for i : 0; i < 32; i++ { Bytes[i] = (uint8)0 }
+        Has = false
+    }
+
+    // A new random token. False when there is no randomness to be had.
+    bool Make()
+    {
+        Wipe()
+        uint8 [32] fresh
+        if !Crypto.Random((byte*)&fresh[0], 32) { return false }
+        Bytes = fresh
+        Crypto.Wipe((byte*)&fresh[0], 32)
+        Has = true
+        return true
+    }
+
+    // The hash the server keeps: BLAKE2b of the bytes. The token is random
+    // and long, so a plain hash can't be turned back.
+    bool HashInto(uint8 [32]& outHash)
+    {
+        if !Has { return false }
+        uint8 [32] bytes = Bytes
+        bool ok = Crypto.Hash((byte*)&outHash[0], 32, (byte*)&bytes[0], 32)
+        Crypto.Wipe((byte*)&bytes[0], 32)
+        return ok
     }
 }
 
@@ -213,6 +255,7 @@ QuaxelAccountRules
         if code == QuaxelAccountResultCode.NotEncrypted { return "The connection isn't secure" }
         if code == QuaxelAccountResultCode.Malformed { return "The request was malformed" }
         if code == QuaxelAccountResultCode.UnknownServer { return "This server can't be verified, so your password wasn't sent" }
+        if code == QuaxelAccountResultCode.SessionExpired { return "Your saved login ran out. Please log in again" }
         return "The server couldn't do that. Try again later"
     }
 
@@ -231,6 +274,10 @@ QuaxelAccountCodec
 #{
     #uint8 Register = 1
     #uint8 Login = 2
+    // Logging in with a kept token instead of a password.
+    #uint8 Resume = 3
+    // Logging out: the server forgets the token, so it can't be used again.
+    #uint8 Forget = 4
 
     -bool PutField(uint8 [256]& buf, int& at, QuaxelAccountField& f, int max)
     {
@@ -259,8 +306,43 @@ QuaxelAccountCodec
         return true
     }
 
-    // Register: email, user name, password, the password again, terms.
-    int EncodeRegister(QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool acceptedTerms, uint8 [256]& outBuf)
+    // A token: its 32 bytes.
+    -bool PutToken(uint8 [256]& buf, int& at, QuaxelAccountToken& token)
+    {
+        if !token.Has || at + 32 > 256 { return false }
+        for i : 0; i < 32; i++ {
+            buf[at] = token.Bytes[i]
+            at++
+        }
+        return true
+    }
+
+    -bool GetToken(uint8 [256]& buf, int length, int& at, QuaxelAccountToken& token)
+    {
+        token.Wipe()
+        if at < 0 || at + 32 > length { return false }
+        for i : 0; i < 32; i++ {
+            token.Bytes[i] = buf[at]
+            at++
+        }
+        token.Has = true
+        return true
+    }
+
+    // The last byte of a register or login: whether she wants to stay logged
+    // in. A message without it (from an older game) means no.
+    -bool GetRemember(uint8 [256]& buf, int length, int at, bool& remember)
+    {
+        remember = false
+        if at == length { return true }
+        if at + 1 != length || buf[at] > (uint8)1 { return false }
+        remember = buf[at] == (uint8)1
+        return true
+    }
+
+    // Register: email, user name, password, the password again, terms, and
+    // whether to stay logged in.
+    int EncodeRegister(QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool acceptedTerms, bool remember, uint8 [256]& outBuf)
     {
         int at = 0
         outBuf[at] = QuaxelAccountCodec.Register
@@ -271,11 +353,15 @@ QuaxelAccountCodec
         if !PutField(outBuf, at, userName, QuaxelAccountRules.MaxUserName) { return 0 }
         if !PutField(outBuf, at, password, QuaxelAccountRules.MaxPassword) { return 0 }
         if !PutField(outBuf, at, confirm, QuaxelAccountRules.MaxPassword) { return 0 }
+        if at >= 256 { return 0 }
+        outBuf[at] = remember ? (uint8)1 | (uint8)0
+        at++
         return at
     }
 
-    bool DecodeRegister(uint8 [256]& buf, int length, QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool& acceptedTerms)
+    bool DecodeRegister(uint8 [256]& buf, int length, QuaxelAccountField& email, QuaxelAccountField& userName, QuaxelAccountField& password, QuaxelAccountField& confirm, bool& acceptedTerms, bool& remember)
     {
+        remember = false
         if length < 2 || length > 256 || buf[0] != QuaxelAccountCodec.Register { return false }
         if buf[1] > (uint8)1 { return false }
         acceptedTerms = buf[1] == (uint8)1
@@ -284,43 +370,68 @@ QuaxelAccountCodec
         if !GetField(buf, length, at, userName, QuaxelAccountRules.MaxUserName) { return false }
         if !GetField(buf, length, at, password, QuaxelAccountRules.MaxPassword) { return false }
         if !GetField(buf, length, at, confirm, QuaxelAccountRules.MaxPassword) { return false }
-        return at == length
+        return GetRemember(buf, length, at, remember)
     }
 
-    // Login: user name or email, and password.
-    int EncodeLogin(QuaxelAccountField& loginName, QuaxelAccountField& password, uint8 [256]& outBuf)
+    // Login: user name or email, password, and whether to stay logged in.
+    int EncodeLogin(QuaxelAccountField& loginName, QuaxelAccountField& password, bool remember, uint8 [256]& outBuf)
     {
         int at = 0
         outBuf[at] = QuaxelAccountCodec.Login
         at++
         if !PutField(outBuf, at, loginName, QuaxelAccountRules.MaxEmail) { return 0 }
         if !PutField(outBuf, at, password, QuaxelAccountRules.MaxPassword) { return 0 }
+        outBuf[at] = remember ? (uint8)1 | (uint8)0
+        at++
         return at
     }
 
-    bool DecodeLogin(uint8 [256]& buf, int length, QuaxelAccountField& loginName, QuaxelAccountField& password)
+    bool DecodeLogin(uint8 [256]& buf, int length, QuaxelAccountField& loginName, QuaxelAccountField& password, bool& remember)
     {
+        remember = false
         if length < 1 || length > 256 || buf[0] != QuaxelAccountCodec.Login { return false }
         int at = 1
         if !GetField(buf, length, at, loginName, QuaxelAccountRules.MaxEmail) { return false }
         if !GetField(buf, length, at, password, QuaxelAccountRules.MaxPassword) { return false }
-        return at == length
+        return GetRemember(buf, length, at, remember)
     }
 
-    // The answer: a result code, and on success her user name.
-    int EncodeResult(QuaxelAccountResultCode code, QuaxelAccountField& userName, uint8 [256]& outBuf)
+    // Resume and Forget: the kind, and the token's 32 bytes.
+    int EncodeToken(uint8 kind, QuaxelAccountToken& token, uint8 [256]& outBuf)
+    {
+        if kind != QuaxelAccountCodec.Resume && kind != QuaxelAccountCodec.Forget { return 0 }
+        outBuf[0] = kind
+        int at = 1
+        if !PutToken(outBuf, at, token) { return 0 }
+        return at
+    }
+
+    bool DecodeToken(uint8 kind, uint8 [256]& buf, int length, QuaxelAccountToken& token)
+    {
+        token.Wipe()
+        if length != 33 || buf[0] != kind { return false }
+        if kind != QuaxelAccountCodec.Resume && kind != QuaxelAccountCodec.Forget { return false }
+        int at = 1
+        return GetToken(buf, length, at, token) && at == length
+    }
+
+    // The answer: a result code; on success her user name, and the token to
+    // keep when she asked to stay logged in.
+    int EncodeResult(QuaxelAccountResultCode code, QuaxelAccountField& userName, QuaxelAccountToken& token, uint8 [256]& outBuf)
     {
         outBuf[0] = (uint8)code
         int at = 1
         if code == QuaxelAccountResultCode.Ok {
             if !PutField(outBuf, at, userName, QuaxelAccountRules.MaxUserName) { return 0 }
+            if token.Has && !PutToken(outBuf, at, token) { return 0 }
         }
         return at
     }
 
-    bool DecodeResult(uint8 [256]& buf, int length, QuaxelAccountResultCode& outCode, QuaxelAccountField& outUserName)
+    bool DecodeResult(uint8 [256]& buf, int length, QuaxelAccountResultCode& outCode, QuaxelAccountField& outUserName, QuaxelAccountToken& outToken)
     {
         outUserName.Wipe()
+        outToken.Wipe()
         if length < 1 || length > 256 { return false }
         int raw = (int)buf[0]
         if !IsValid((QuaxelAccountResultCode)raw) { return false }
@@ -328,7 +439,9 @@ QuaxelAccountCodec
         if outCode != QuaxelAccountResultCode.Ok { return length == 1 }
         int at = 1
         if !GetField(buf, length, at, outUserName, QuaxelAccountRules.MaxUserName) { return false }
-        return at == length && QuaxelAccountRules.ValidUserName(outUserName)
+        if !QuaxelAccountRules.ValidUserName(outUserName) { return false }
+        if at == length { return true }
+        return GetToken(buf, length, at, outToken) && at == length
     }
 }
 T{
@@ -402,45 +515,95 @@ T{
         user.Set("Raven")
         pass.Set("feathers and ash")
         uint8 [256] buf
-        int n = QuaxelAccountCodec.EncodeRegister(email, user, pass, pass, true, buf)
+        int n = QuaxelAccountCodec.EncodeRegister(email, user, pass, pass, true, false, buf)
         T.IsTrue(n > 0)
         QuaxelAccountField e2
         QuaxelAccountField userBack
         QuaxelAccountField p2
         QuaxelAccountField c2
         bool terms = false
-        T.IsTrue(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        bool stay = true
+        T.IsTrue(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms, stay))
+        T.IsFalse(stay)
         T.IsTrue(terms && userBack.SameAs(user) && e2.SameAs(email))
         // Cut short, padded, a length past the message, a length past the field.
-        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n - 1, e2, userBack, p2, c2, terms))
-        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n + 1, e2, userBack, p2, c2, terms))
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n - 2, e2, userBack, p2, c2, terms, stay))
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n + 1, e2, userBack, p2, c2, terms, stay))
         uint8 saved = buf[2]
         buf[2] = (uint8)250
-        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms, stay))
         buf[2] = saved
         int userAt = 2 + 1 + (int)buf[2]
         buf[userAt] = (uint8)60
-        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms, stay))
         // A terms byte other than 0 or 1, and a field too long to send at all.
         buf[userAt] = (uint8)user.Length
         buf[1] = (uint8)7
-        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms))
+        T.IsFalse(QuaxelAccountCodec.DecodeRegister(buf, n, e2, userBack, p2, c2, terms, stay))
         QuaxelAccountField huge
         huge.Set("abcdefghijklmnopqrstuvwxyz")
-        T.AreEqual(QuaxelAccountCodec.EncodeRegister(email, huge, pass, pass, true, buf), 0)
+        T.AreEqual(QuaxelAccountCodec.EncodeRegister(email, huge, pass, pass, true, false, buf), 0)
         // Every length byte from 0 to 255 in a login: never a crash, and only
         // the honest one decodes.
         QuaxelAccountField loginField
         loginField.Set("Raven")
-        int m = QuaxelAccountCodec.EncodeLogin(loginField, pass, buf)
+        int m = QuaxelAccountCodec.EncodeLogin(loginField, pass, true, buf)
         int honest = 0
         for v : 0; v < 256; v++ {
             buf[1] = (uint8)v
-            if QuaxelAccountCodec.DecodeLogin(buf, m, e2, p2) { honest++ }
+            if QuaxelAccountCodec.DecodeLogin(buf, m, e2, p2, stay) { honest++ }
         }
         T.AreEqual(honest, 1)
         QuaxelAccountResultCode code = QuaxelAccountResultCode.Ok
         buf[0] = (uint8)200
-        T.IsFalse(QuaxelAccountCodec.DecodeResult(buf, 1, code, userBack))
+        QuaxelAccountToken tokenBack
+        T.IsFalse(QuaxelAccountCodec.DecodeResult(buf, 1, code, userBack, tokenBack))
+    }
+
+    // Stay logged in: the flag rides at the end of a login, a message without
+    // it still decodes, and a token goes there and back whole or not at all.
+    KeptLoginsGoThereAndBack()
+    {
+        QuaxelAccountField user
+        QuaxelAccountField pass
+        user.Set("Raven")
+        pass.Set("feathers and ash")
+        uint8 [256] buf
+        QuaxelAccountField nameBack
+        QuaxelAccountField passBack
+        bool stay = false
+        int n = QuaxelAccountCodec.EncodeLogin(user, pass, true, buf)
+        T.IsTrue(QuaxelAccountCodec.DecodeLogin(buf, n, nameBack, passBack, stay))
+        T.IsTrue(stay)
+        // An older game's login, without the flag.
+        T.IsTrue(QuaxelAccountCodec.DecodeLogin(buf, n - 1, nameBack, passBack, stay))
+        T.IsFalse(stay)
+        // A flag other than 0 or 1.
+        buf[n - 1] = (uint8)2
+        T.IsFalse(QuaxelAccountCodec.DecodeLogin(buf, n, nameBack, passBack, stay))
+
+        QuaxelAccountToken token
+        T.IsTrue(token.Make())
+        int t = QuaxelAccountCodec.EncodeToken(QuaxelAccountCodec.Resume, token, buf)
+        T.AreEqual(t, 33)
+        QuaxelAccountToken back
+        T.IsTrue(QuaxelAccountCodec.DecodeToken(QuaxelAccountCodec.Resume, buf, t, back))
+        T.IsTrue(back.Has && back.Bytes[0] == token.Bytes[0] && back.Bytes[31] == token.Bytes[31])
+        // Short, long, or of the other kind.
+        T.IsFalse(QuaxelAccountCodec.DecodeToken(QuaxelAccountCodec.Resume, buf, t - 1, back))
+        T.IsFalse(QuaxelAccountCodec.DecodeToken(QuaxelAccountCodec.Resume, buf, t + 1, back))
+        T.IsFalse(QuaxelAccountCodec.DecodeToken(QuaxelAccountCodec.Forget, buf, t, back))
+        QuaxelAccountToken none
+        T.AreEqual(QuaxelAccountCodec.EncodeToken(QuaxelAccountCodec.Resume, none, buf), 0)
+
+        // The answer, with the token and without.
+        QuaxelAccountResultCode code = QuaxelAccountResultCode.Malformed
+        int r = QuaxelAccountCodec.EncodeResult(QuaxelAccountResultCode.Ok, user, token, buf)
+        T.IsTrue(QuaxelAccountCodec.DecodeResult(buf, r, code, nameBack, back))
+        T.IsTrue(code == QuaxelAccountResultCode.Ok && back.Has && nameBack.SameAs(user))
+        T.IsFalse(QuaxelAccountCodec.DecodeResult(buf, r - 1, code, nameBack, back))
+        int plain = QuaxelAccountCodec.EncodeResult(QuaxelAccountResultCode.Ok, user, none, buf)
+        T.IsTrue(QuaxelAccountCodec.DecodeResult(buf, plain, code, nameBack, back))
+        T.IsFalse(back.Has)
     }
 }

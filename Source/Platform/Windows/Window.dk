@@ -240,6 +240,11 @@ QuaxelPlatformBackend
             // Alt pressed and released alone would enter the menu loop, which
             // swallows the next key and stalls the game. Alt is a game key here.
             if message == 0x0112 && (wParam & (uint64)0xFFF0) == (uint64)0xF100 && lParam == 0 { return 0 } // WM_SYSCOMMAND, SC_KEYMENU from the keyboard
+            // Alt with a letter (Alt+A, Alt+D) is a game chord too. Left to
+            // Windows it looks for a menu mnemonic, finds none and beeps.
+            // Alt+Space still opens the window menu; Alt+F4 comes from
+            // WM_SYSKEYDOWN, not here, and still closes.
+            if message == 0x0106 && wParam != (uint64)32 { return 0 } // WM_SYSCHAR
         }
         return QuaxelWindowsNative.DefWindowProcW(window, message, wParam, lParam)
     }

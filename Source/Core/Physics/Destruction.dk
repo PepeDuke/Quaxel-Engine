@@ -243,6 +243,47 @@ QuaxelTerrain
         return req.Origin
     }
 
+    // True only when no point of the sphere can be in the request, whatever
+    // the carve noise: PointInBreakRequest's largest scale is 1 + CarveNoise.
+    // Shapes without a cheap exact test (boxes, cones) never miss.
+    bool BreakRequestMissesSphere(QuaxelBreakRequest req, vec3 center, float radius)
+    {
+        float scale = 1.0 + Math.Max(0.0, req.CarveNoise)
+        if req.Shape == QuaxelBreakShape.Sphere {
+            return (center - req.Origin).Length() - radius > req.Radius * scale
+        }
+        if req.Shape == QuaxelBreakShape.Capsule {
+            vec3 ab = req.End - req.Origin
+            float abLenSq = ab.Dot(ab)
+            float t = abLenSq > 0.00001 ? Math.Clamp((center - req.Origin).Dot(ab) / abLenSq, 0.0, 1.0) | 0.0
+            return (center - (req.Origin + ab * t)).Length() - radius > req.Radius * scale
+        }
+        if req.Shape == QuaxelBreakShape.Ring {
+            if Math.Abs(center.Y - req.Origin.Y) - radius > req.Height * 0.5 * scale { return true }
+            float dist = Math.Hypot(center.X - req.Origin.X, center.Z - req.Origin.Z)
+            return dist + radius < req.InnerRadius || dist - radius > req.Radius * scale
+        }
+        return false
+    }
+
+    // Half the diagonal of an 8-voxel brick of a volume, an upper bound.
+    -float BrickReach(mat4 volModel, ivec3 dims)
+    {
+        float sx = vec3(volModel[0][0], volModel[0][1], volModel[0][2]).Length() / (float)dims.X
+        float sy = vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() / (float)dims.Y
+        float sz = vec3(volModel[2][0], volModel[2][1], volModel[2][2]).Length() / (float)dims.Z
+        return 4.0 * (sx + sy + sz)
+    }
+
+    // True when the 8-voxel brick holding (x, y, z) has no voxels or none of
+    // its space can be in the request, so a scan can step over all of it.
+    -bool SkipBrick(QuaxelWorld& world, int volume, QuaxelBreakRequest req, mat4 volModel, ivec3 dims, float reach, int x, int y, int z)
+    {
+        if OccupancyOf(world, volume, x, y, z, 8) == 0 { return true }
+        vec3 center = VoxelCenterWorld(volModel, dims, (float)((x / 8) * 8) + 4.0, (float)((y / 8) * 8) + 4.0, (float)((z / 8) * 8) + 4.0)
+        return BreakRequestMissesSphere(req, center, reach)
+    }
+
     bool PointInBreakRequest(QuaxelBreakRequest req, vec3 point, float noiseUnit)
     {
         float scale = 1.0 + req.CarveNoise * (noiseUnit * 2.0 - 1.0)
@@ -1227,11 +1268,18 @@ QuaxelTerrain
         int [] carvedY
         int [] carvedZ
         int [] carvedC
+        float reach = BrickReach(volModel, dims)
         for z : z0; z <= z1; z++ {
             for y : y0; y <= y1; y++ {
+                int brick = -1
+                bool skip = false
                 for x : x0; x <= x1; x++ {
-                    if OccupancyOf(world, activeVol, x, y, z, 8) == 0 {
-                        x = (x / 8) * 8 + 7
+                    if x / 8 != brick {
+                        brick = x / 8
+                        skip = SkipBrick(world, activeVol, req, volModel, dims, reach, x, y, z)
+                    }
+                    if skip {
+                        x = brick * 8 + 7
                         continue
                     }
                     int color = VoxelOf(world, activeVol, x, y, z)
@@ -1329,6 +1377,11 @@ QuaxelTerrain
         if dims.X <= 0 || dims.Y <= 0 || dims.Z <= 0 { return false }
         mat4 volModel = CarvedVolumeModel(world, node, placement)
         if Math.Abs(volModel.Determinant()) < 0.0000001 { return false }
+        // A volume wholly inside a ring's hole or beyond its rim is common in
+        // the request's box; reject it before scanning every voxel.
+        vec3 volCenter = vec3(volModel[3][0], volModel[3][1], volModel[3][2])
+        float volReach = 0.5 * (vec3(volModel[0][0], volModel[0][1], volModel[0][2]).Length() + vec3(volModel[1][0], volModel[1][1], volModel[1][2]).Length() + vec3(volModel[2][0], volModel[2][1], volModel[2][2]).Length())
+        if BreakRequestMissesSphere(req, volCenter, volReach) { return false }
         mat4 invVol = volModel.Inverse()
         int x0 = dims.X
         int x1 = -1
@@ -1356,11 +1409,18 @@ QuaxelTerrain
         z0 = Math.Max(0, z0 - 1)
         z1 = Math.Min(dims.Z - 1, z1 + 1)
         if x0 > x1 || y0 > y1 || z0 > z1 { return false }
+        float reach = BrickReach(volModel, dims)
         for z : z0; z <= z1; z++ {
             for y : y0; y <= y1; y++ {
+                int brick = -1
+                bool skip = false
                 for x : x0; x <= x1; x++ {
-                    if OccupancyOf(world, curVol, x, y, z, 8) == 0 {
-                        x = (x / 8) * 8 + 7
+                    if x / 8 != brick {
+                        brick = x / 8
+                        skip = SkipBrick(world, curVol, req, volModel, dims, reach, x, y, z)
+                    }
+                    if skip {
+                        x = brick * 8 + 7
                         continue
                     }
                     if VoxelOf(world, curVol, x, y, z) < 0 { continue }

@@ -39,8 +39,12 @@ QuaxelTerrain
     // Reserve the pair together, ahead of ordinary scatter. On a loopy map
     // prefer a cut vertex. Otherwise keep a junction on a shortest path.
     // The shuffled order breaks ties deterministically for the same seed.
-    -ReserveRoutes(int []& order, int []& wanted)
+    // Returns false if a Funnel or MinGap stop found no fitting pair. Settling,
+    // that stop and its target are then left to ordinary scatter, so both
+    // are still placed; otherwise Configure tries another layout.
+    -bool ReserveRoutes(int []& order, int []& wanted, bool settle)
     {
+        bool kept = true
         for via : 1; via < wanted.Len; via++ {
             if wanted[via] != 1 { continue }
             QuaxelTerrainModuleRules stop = ModuleRules(via)
@@ -84,7 +88,8 @@ QuaxelTerrain
                 }
             }
             if junction < 0 {
-                if stop.Funnel || stop.MinGap > 0 { wanted[via] = 0 }
+                if stop.Funnel || stop.MinGap > 0 { kept = false }
+                if !kept && !settle { return false }
                 continue
             }
             Layout.Sites[junction].Module = via
@@ -94,5 +99,20 @@ QuaxelTerrain
             wanted[via]--
             wanted[target]--
         }
+        return kept
+    }
+}
+#{
+    // Layouts tried, each from its own seed, before a route rule is relaxed.
+    #int RouteAttempts = 8
+
+    // The seed for one attempt: the given seed first, then fixed mixes of it.
+    uint RouteSeed(uint given, int attempt)
+    {
+        if attempt == 0 { return given }
+        uint mixed = given ^ ((uint)attempt * (uint)0x9E3779B9)
+        mixed = (mixed ^ (mixed >> (uint)16)) * (uint)0x85EBCA6B
+        mixed = mixed ^ (mixed >> (uint)13)
+        return mixed == (uint)0 ? (uint)1 | mixed
     }
 }

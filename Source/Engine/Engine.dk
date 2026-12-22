@@ -27,6 +27,8 @@ QuaxelEngine
     -QuaxelUi Ui
     -bool Rendering
     -bool RedrawFailed
+    // What the running game wants called before each live-resize redraw.
+    -QuaxelResizeUi ResizeUi
     // Reused every frame so ordering the traces allocates nothing.
     -QuaxelTraceItem [] TraceOrder
     // Indexed by renderer volume handle.
@@ -232,6 +234,7 @@ QuaxelEngine
         uint32 tick = (uint32)0
         Rendering = true
         RedrawFailed = false
+        ResizeUi.Update = game.ResizeUi()
         QuaxelPlatform.SetRedrawHandler(RedrawDuringResize)
         QuaxelPlatform.ConsumeWindowStall()
 
@@ -351,7 +354,7 @@ QuaxelEngine
 
             // Held, the last step is drawn as it ended, as a replay draws it.
             if RedrawFailed || !Render(world, ui, width, height) {
-                Print("Rendering failed")
+                Print("Rendering failed: " + (Length(RenderFailure) > 0 ? RenderFailure | "the window's redraw") + " (" + QuaxelUi.FormatInt(world.VolumeCount) + " volumes in the world)")
                 success = false
                 break
             }
@@ -371,6 +374,7 @@ QuaxelEngine
         QuaxelAudioThread.Stop()
         QuaxelAudioOutput.Close()
         QuaxelPlatform.ClearRedrawHandler()
+        ResizeUi.Update = null
         Rendering = false
         return success
     }
@@ -440,6 +444,7 @@ QuaxelEngine
         int width = 0
         int height = 0
         if !QuaxelPlatform.GetWindowSize(width, height) || width == 0 || height == 0 { return }
+        if ResizeUi.Update != null { ResizeUi.Update(Ui, World) }
         Ui.Relayout(width, height)
         if !Render(World, Ui, width, height) { RedrawFailed = true }
     }
@@ -448,9 +453,20 @@ QuaxelEngine
     // stall skips the rest, so a slow frame cannot snowball.
     -int MaxEffectStepsPerFrame() { return 10 }
 
+    // What the last failed Render could not do, for its "Rendering failed" line.
+    string RenderFailure = ""
+
+    // The deepest reason wins: an upload that names why keeps its words.
+    -bool RenderFailed(string why)
+    {
+        if Length(RenderFailure) == 0 { RenderFailure = why }
+        return false
+    }
+
     // Draws one frame. Public so GPU tests can render without the main loop.
     bool Render(QuaxelWorld& world, QuaxelUi& ui, int width, int height)
     {
+        RenderFailure = ""
         // Its parts are scopes of the performance trace (QuaxelPerfRecorder);
         // a return on failure leaves them to the next section to close.
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.CameraAndVoxelUploads)
@@ -468,16 +484,16 @@ QuaxelEngine
         int mask = QuaxelComponents.Transform | QuaxelComponents.Voxels
         for id : world.NextWith(0, mask); id != 0; id = world.NextWith(id, mask) {
             int volume = world.VolumeOf(id)
-            if world.NeedsVolumeUpload(volume) && !UploadVolume(world, volume) { return false }
+            if world.NeedsVolumeUpload(volume) && !UploadVolume(world, volume) { return RenderFailed("a voxel volume upload (the GPU volume pool may be full)") }
         }
         QuaxelPerfRecorder.End()
         QuaxelPerfRecorder.Begin("Volume preloads")
-        if !PreloadVolumes(world) { return false }
+        if !PreloadVolumes(world) { return RenderFailed("preloading voxel volumes") }
         QuaxelPerfRecorder.End()
         QuaxelPerfRecorder.Begin("UI atlas upload")
         if ui.AtlasDirty {
             void* mappedAtlas = null
-            if !QuaxelRenderer.MapUiAtlas(ui.AtlasWords, mappedAtlas) { return false }
+            if !QuaxelRenderer.MapUiAtlas(ui.AtlasWords, mappedAtlas) { return RenderFailed("mapping the UI atlas") }
             ui.CopyAtlas(mappedAtlas)
             QuaxelRenderer.UnmapUiAtlas()
             ui.MarkAtlasUploaded()
@@ -485,15 +501,15 @@ QuaxelEngine
         QuaxelPerfRecorder.End()
         QuaxelPerfRecorder.Begin("Effect pages")
         int pages = world.EffectPageCount()
-        if pages > 0 && !QuaxelRenderer.EnsureEffectPages(pages) { return false }
+        if pages > 0 && !QuaxelRenderer.EnsureEffectPages(pages) { return RenderFailed("effect pages") }
         QuaxelPerfRecorder.End()
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.VulkanFrameAcquireAndBegin)
         float [64] windows
         int windowCount = world.SeeThroughWindows(viewProjection, windows)
         QuaxelRenderer.SetSeeThroughWindows(&windows[0], windowCount)
-        if !QuaxelRenderer.BeginVoxelFrame() { return false }
+        if !QuaxelRenderer.BeginVoxelFrame() { return RenderFailed("beginning the frame (swapchain or device)") }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.EffectRecording)
-        if !RunEffects(world) { return false }
+        if !RunEffects(world) { return RenderFailed("recording effects") }
         // Trace near volumes first. Each trace stops at the depth already
         // written, so whatever they hide costs almost nothing. The order only
         // affects speed: every pixel still keeps its nearest hit.
@@ -553,20 +569,20 @@ QuaxelEngine
                 float [6] bounds = {item.BoundsCenter.X, item.BoundsCenter.Y, item.BoundsCenter.Z,
                     item.BoundsHalf.X, item.BoundsHalf.Y, item.BoundsHalf.Z}
                 bool actor = world.Ddgi && ActorGeometry(world,item.Node,focusParent)
-                if !QuaxelRenderer.SubmitBoundedCaster(item.Handle, &boxFromWorld, &bounds[0], actor) { return false }
+                if !QuaxelRenderer.SubmitBoundedCaster(item.Handle, &boxFromWorld, &bounds[0], actor) { return RenderFailed("a shadow caster") }
             }
         }
         if !sortBeforeCasters { SortByNear(TraceOrder) }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.CullAndRecordVolumeTraces)
         for item : TraceOrder {
-            if !Trace(item.Clip, item.OccupiedClip, item.BoxFromWorld, item.Handle, item.Slot, item.Fade) { return false }
+            if !Trace(item.Clip, item.OccupiedClip, item.BoxFromWorld, item.Handle, item.Slot, item.Fade) { return RenderFailed("tracing a volume") }
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.LightingAndShadowUpdates)
-        if !Light(world, viewProjection) { return false }
+        if !Light(world, viewProjection) { return RenderFailed("lighting and presenting") }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.QueueHudDrawCommands)
         for i : 0; i < ui.CommandCount; i++ {
             QuaxelUiCommand command = ui.GetCommand(i)
-            if !QuaxelRenderer.DrawUi(command.X, command.Y, command.Width, command.Height, command.Color, command.GlyphFirst, command.GlyphLast, command.Cell) { return false }
+            if !QuaxelRenderer.DrawUi(command.X, command.Y, command.Width, command.Height, command.Color, command.GlyphFirst, command.GlyphLast, command.Cell) { return RenderFailed("drawing the UI") }
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.FinishCommandBuffer)
         return QuaxelRenderer.EndFrame()
@@ -591,7 +607,7 @@ QuaxelEngine
         QuaxelPerfRecorder.Begin("Map new GPU buffer")
         void* mapped = null
         int handle = QuaxelRenderer.MapVolume(world.VolumeHandle(volume), world.VolumeWords(volume), mapped)
-        if handle < 0 { return false }
+        if handle < 0 { return RenderFailed("a voxel volume upload: no GPU room for it") }
         QuaxelPerfRecorder.End()
         QuaxelPerfRecorder.Begin("Copy and pack bricks")
         world.CopyVolume(volume, mapped)

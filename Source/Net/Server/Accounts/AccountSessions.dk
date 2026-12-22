@@ -1,0 +1,463 @@
+// Kept logins ("Stay logged in", Multiplayer.md section 23). When she ticks
+// the box, a login gives her game a random 32-byte token (QuaxelAccountToken)
+// to keep; next time the game sends it instead of her password.
+//
+// - The server keeps only a hash of each token, with its account and when it
+//   runs out, so a copy of the accounts can't be used to log in.
+// - A token works once: logging in with it gives a new one and forgets the
+//   old, so a token copied from her disk stops working the next time she
+//   plays. Each lasts SessionSeconds (30 days) from its last use.
+// - Logging out (Forget) forgets her token. An account keeps at most
+//   SessionsPerAccount, one per computer she stays logged in on; a new one
+//   past that pushes out the oldest.
+// - A token that isn't known counts as a failed login from that address
+//   (NoteFailure), like a wrong password, so guessing is capped too.
+// - Kept in the database (table account_sessions, one row each, written as
+//   they change) or, without one, in sessions.a.bin / sessions.b.bin in the
+//   accounts folder, written whole in turn like the accounts.
+
+QuaxelAccountSession
+{
+    uint8 [32] TokenHash
+    uint64 AccountId
+    long CreatedSeconds
+    long ExpiresSeconds
+}
+
+QuaxelAccountService
+{
+    -QuaxelAccountSession [] Sessions
+    -uint64 SessionGeneration
+
+    int SessionCount() { return (int)Sessions.Len }
+
+    // A new kept login for an account, in outToken. False (and no token) when
+    // it couldn't be made or stored; the login itself still stands.
+    bool IssueSession(uint64 accountId, long now, QuaxelAccountToken& outToken)
+    {
+        outToken.Wipe()
+        if accountId == (uint64)0 { return false }
+        PruneSessions(now)
+        // Past the cap, the account's oldest goes.
+        int mine = 0
+        int oldest = -1
+        for i : 0; i < (int)Sessions.Len; i++ {
+            if Sessions[i].AccountId != accountId { continue }
+            mine++
+            if oldest < 0 || Sessions[i].ExpiresSeconds < Sessions[oldest].ExpiresSeconds { oldest = i }
+        }
+        if mine >= QuaxelAccountService.SessionsPerAccount && oldest >= 0 {
+            uint8 [32] gone = Sessions[oldest].TokenHash
+            Sessions -= [oldest]
+            DropStoredSession(gone)
+        }
+        if (int)Sessions.Len >= QuaxelAccountService.MaxSessions { return false }
+        QuaxelAccountToken token
+        if !token.Make() { return false }
+        QuaxelAccountSession s
+        if !token.HashInto(s.TokenHash) {
+            token.Wipe()
+            return false
+        }
+        s.AccountId = accountId
+        s.CreatedSeconds = now
+        s.ExpiresSeconds = now + QuaxelAccountService.SessionSeconds
+        Sessions += s
+        if !StoreSession(s) {
+            Sessions -= [Sessions.Len - 1]
+            token.Wipe()
+            return false
+        }
+        outToken = token
+        token.Wipe()
+        return true
+    }
+
+    // Logging in with a kept token: on Ok, whose account it is, and the new
+    // token that replaces it.
+    QuaxelAccountResultCode ResumeSession(uint8 [16]& key, long now, QuaxelAccountToken& token, uint64& outId, QuaxelAccountField& outUserName, QuaxelAccountToken& outNewToken)
+    {
+        outId = (uint64)0
+        outUserName.Wipe()
+        outNewToken.Wipe()
+        if FailuresSince(key, now - QuaxelAccountService.AddressWindow) >= QuaxelAccountService.AddressFailures { return QuaxelAccountResultCode.TooManyAttempts }
+        int at = FindSession(token)
+        if at < 0 || Sessions[at].ExpiresSeconds <= now {
+            if at >= 0 { RevokeAt(at) }
+            NoteFailure(key, now)
+            return QuaxelAccountResultCode.SessionExpired
+        }
+        uint64 id = Sessions[at].AccountId
+        int a = -1
+        for i : 0; i < (int)Accounts.Len; i++ {
+            if Accounts[i].Id == id {
+                a = i
+                break
+            }
+        }
+        // Used once, whatever happens next.
+        RevokeAt(at)
+        if a < 0 { return QuaxelAccountResultCode.SessionExpired }
+        outId = id
+        outUserName = Accounts[a].UserName
+        // Without a new one she is still in, and logs in by password next time.
+        IssueSession(id, now, outNewToken)
+        return QuaxelAccountResultCode.Ok
+    }
+
+    // Forgets a token (logging out, or a token that never reached her).
+    // True when it was known.
+    bool RevokeSession(QuaxelAccountToken& token)
+    {
+        int at = FindSession(token)
+        if at < 0 { return false }
+        RevokeAt(at)
+        return true
+    }
+
+    // A Forget message from a peer: forgets the token in it. Only over an
+    // encrypted connection, as tokens are secrets.
+    bool AnswerForget(uint8 [256]& data, int length, bool encrypted)
+    {
+        QuaxelAccountToken token
+        bool known = encrypted && QuaxelAccountCodec.DecodeToken(QuaxelAccountCodec.Forget, data, length, token) && RevokeSession(token)
+        token.Wipe()
+        for i : 0; i < 256; i++ { data[i] = (uint8)0 }
+        return known
+    }
+
+    -int FindSession(QuaxelAccountToken& token)
+    {
+        uint8 [32] hash
+        if !token.HashInto(hash) { return -1 }
+        for i : 0; i < (int)Sessions.Len; i++ {
+            uint8 [32] kept = Sessions[i].TokenHash
+            if Crypto.Equal((byte*)&kept[0], (byte*)&hash[0], 32) { return i }
+        }
+        return -1
+    }
+
+    -RevokeAt(int at)
+    {
+        uint8 [32] gone = Sessions[at].TokenHash
+        Sessions -= [at]
+        DropStoredSession(gone)
+    }
+
+    // Forgets every session past its time.
+    -PruneSessions(long now)
+    {
+        bool any = false
+        for i : (int)Sessions.Len - 1; i >= 0; i-- {
+            if Sessions[i].ExpiresSeconds > now { continue }
+            uint8 [32] gone = Sessions[i].TokenHash
+            Sessions -= [i]
+            if Length(DbUrl) > 0 { DropStoredSession(gone) }
+            else { any = true }
+        }
+        if any { SaveSessionsFile() }
+    }
+
+    // -- Storage ---------------------------------------------------------------
+
+    -bool StoreSession(QuaxelAccountSession& s)
+    {
+        if Length(DbUrl) == 0 { return SaveSessionsFile() }
+        if !EnsureDbOpen() { return false }
+        db : Db
+        byte [32] hash
+        for i : 0; i < 32; i++ { hash[i] = (byte)s.TokenHash[i] }
+        stmt :: db.Prepare("INSERT INTO account_sessions (token_hash, account_id, created_sec, expires_sec) VALUES (?, ?, ?, ?)")
+        if !stmt.IsReady() { return false }
+        stmt.AddBytes(&hash[0], 32)
+        stmt.AddLong((long)s.AccountId)
+        stmt.AddLong(s.CreatedSeconds)
+        stmt.AddLong(s.ExpiresSeconds)
+        return stmt.Execute() >= 0
+    }
+
+    -bool DropStoredSession(uint8 [32]& tokenHash)
+    {
+        if Length(DbUrl) == 0 { return SaveSessionsFile() }
+        if !EnsureDbOpen() { return false }
+        db : Db
+        byte [32] hash
+        for i : 0; i < 32; i++ { hash[i] = (byte)tokenHash[i] }
+        stmt :: db.Prepare("DELETE FROM account_sessions WHERE token_hash = ?")
+        if !stmt.IsReady() { return false }
+        stmt.AddBytes(&hash[0], 32)
+        return stmt.Execute() >= 0
+    }
+
+    string SessionFilePath(int which) { return Folder + (which == 0 ? "/sessions.a.bin" | "/sessions.b.bin") }
+
+    // Without a database: every session, written over the older copy.
+    -bool SaveSessionsFile()
+    {
+        if Length(DbUrl) > 0 || Length(Folder) == 0 { return true }
+        SessionGeneration = SessionGeneration + (uint64)1
+        uint8 [] bytes
+        QuaxelLedgerRecordFormat.PutU32(bytes, QuaxelAccountService.SessionMagic)
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)1)
+        QuaxelLedgerRecordFormat.PutU64(bytes, SessionGeneration)
+        QuaxelLedgerRecordFormat.PutU32(bytes, (uint32)Sessions.Len)
+        for s : Sessions {
+            for i : 0; i < 32; i++ { bytes += s.TokenHash[i] }
+            QuaxelLedgerRecordFormat.PutU64(bytes, s.AccountId)
+            QuaxelLedgerRecordFormat.PutU64(bytes, (uint64)s.CreatedSeconds)
+            QuaxelLedgerRecordFormat.PutU64(bytes, (uint64)s.ExpiresSeconds)
+        }
+        QuaxelFiles.MakeFolders(Folder)
+        int newest = NewestSessionFile()
+        int target = newest == 0 ? 1 | 0
+        return QuaxelFiles.WriteBytes(SessionFilePath(target), bytes)
+    }
+
+    -int NewestSessionFile()
+    {
+        int best = -1
+        uint64 bestGeneration = (uint64)0
+        for which : 0; which < 2; which++ {
+            uint8 [] bytes
+            if !QuaxelFiles.ReadBytes(SessionFilePath(which), bytes) { continue }
+            QuaxelAccountSession [] probe
+            uint64 generation = (uint64)0
+            if !ReadSessions(bytes, probe, generation) { continue }
+            if best < 0 || generation > bestGeneration {
+                best = which
+                bestGeneration = generation
+            }
+        }
+        return best
+    }
+
+    // Reads a sessions file, every length checked against what's left.
+    -bool ReadSessions(uint8 []& bytes, QuaxelAccountSession []& outSessions, uint64& outGeneration)
+    {
+        long len = bytes.Len
+        int at = 0
+        if !QuaxelAccountStore.Has(len, at, 4 + 4 + 8 + 4) { return false }
+        if QuaxelLedgerRecordFormat.GetU32(bytes, at) != QuaxelAccountService.SessionMagic { return false }
+        if QuaxelLedgerRecordFormat.GetU32(bytes, at) != (uint32)1 { return false }
+        outGeneration = QuaxelLedgerRecordFormat.GetU64(bytes, at)
+        uint32 count = QuaxelLedgerRecordFormat.GetU32(bytes, at)
+        if count > (uint32)QuaxelAccountService.MaxSessions { return false }
+        for n : 0; n < (int)count; n++ {
+            if !QuaxelAccountStore.Has(len, at, 32 + 8 + 8 + 8) { return false }
+            QuaxelAccountSession s
+            for i : 0; i < 32; i++ {
+                s.TokenHash[i] = bytes[at]
+                at++
+            }
+            s.AccountId = QuaxelLedgerRecordFormat.GetU64(bytes, at)
+            s.CreatedSeconds = (long)QuaxelLedgerRecordFormat.GetU64(bytes, at)
+            s.ExpiresSeconds = (long)QuaxelLedgerRecordFormat.GetU64(bytes, at)
+            outSessions += s
+        }
+        return (long)at == len
+    }
+
+    // At start, after the accounts: the sessions still running, of accounts
+    // that still exist.
+    bool LoadSessions(long now)
+    {
+        Sessions.Clear()
+        QuaxelAccountSession [] loaded
+        if Length(DbUrl) > 0 {
+            if !EnsureDbOpen() { return false }
+            db : Db
+            pruneStmt :: db.Prepare("DELETE FROM account_sessions WHERE expires_sec <= ?")
+            if !pruneStmt.IsReady() { return false }
+            pruneStmt.AddLong(now)
+            if pruneStmt.Execute() < 0 { return false }
+            rows :: db.Query("SELECT token_hash, account_id, created_sec, expires_sec FROM account_sessions")
+            byte [32] hash
+            while rows.Next() {
+                QuaxelAccountSession s
+                if rows.GetBytes(0, &hash[0], 32) != 32 { continue }
+                for i : 0; i < 32; i++ { s.TokenHash[i] = (uint8)hash[i] }
+                s.AccountId = (uint64)rows.GetLong(1)
+                s.CreatedSeconds = rows.GetLong(2)
+                s.ExpiresSeconds = rows.GetLong(3)
+                loaded += s
+            }
+            if rows.Failed() { return false }
+        } else if Length(Folder) > 0 {
+            int which = NewestSessionFile()
+            if which >= 0 {
+                uint8 [] bytes
+                if !QuaxelFiles.ReadBytes(SessionFilePath(which), bytes) { return false }
+                uint64 generation = (uint64)0
+                if !ReadSessions(bytes, loaded, generation) { return false }
+                SessionGeneration = generation
+            }
+        }
+        for s : loaded {
+            if s.ExpiresSeconds <= now || (int)Sessions.Len >= QuaxelAccountService.MaxSessions { continue }
+            bool known = false
+            for a : Accounts {
+                if a.Id == s.AccountId {
+                    known = true
+                    break
+                }
+            }
+            if known { Sessions += s }
+        }
+        return true
+    }
+}
+#{
+    // 30 days from the last use.
+    #long SessionSeconds = 2592000
+    #int SessionsPerAccount = 10
+    #int MaxSessions = 1000000
+    #uint32 SessionMagic = 0x53415851
+}
+T{
+    // A kept login works once, gives a new one, runs out, and is gone after
+    // logging out; an unknown one counts as a failed login.
+    KeptLoginsWorkOnceAndRunOut()
+    {
+        QuaxelAccountService accounts
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 3)
+        long t = (long)9000
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        uint64 id = accounts.Accounts[0].Id
+        uint8 [16] key
+        accounts.AddressKey(QuaxelAccountTesting.Address(1), key)
+
+        QuaxelAccountToken first
+        T.IsTrue(accounts.IssueSession(id, t, first))
+        T.AreEqual(accounts.SessionCount(), 1)
+        uint64 who = (uint64)0
+        QuaxelAccountField who2
+        QuaxelAccountToken second
+        T.AreEqual(accounts.ResumeSession(key, t + (long)60, first, who, who2, second), QuaxelAccountResultCode.Ok)
+        T.IsTrue(who == id && second.Has)
+        T.AreEqual(who2.Text(), "Raven")
+        T.AreEqual(accounts.SessionCount(), 1)
+        // The first was used up.
+        QuaxelAccountToken third
+        T.AreEqual(accounts.ResumeSession(key, t + (long)60, first, who, who2, third), QuaxelAccountResultCode.SessionExpired)
+        T.IsFalse(third.Has)
+        // Past its time.
+        T.AreEqual(accounts.ResumeSession(key, t + (long)60 + QuaxelAccountService.SessionSeconds + (long)1, second, who, who2, third), QuaxelAccountResultCode.SessionExpired)
+        T.AreEqual(accounts.SessionCount(), 0)
+        // Logged out.
+        T.IsTrue(accounts.IssueSession(id, t, first))
+        T.IsTrue(accounts.RevokeSession(first))
+        T.AreEqual(accounts.ResumeSession(key, t, first, who, who2, third), QuaxelAccountResultCode.SessionExpired)
+        // Kept for a week at least.
+        T.IsTrue(QuaxelAccountService.SessionSeconds >= (long)7 * QuaxelAccountService.Day)
+    }
+
+    // One per computer, up to the cap: the oldest goes first.
+    SessionsPerAccountAreCapped()
+    {
+        QuaxelAccountService accounts
+        accounts.MemoryKiB = 64
+        accounts.Passes = 1
+        QuaxelAccountTesting.Pepper(accounts, 4)
+        long t = (long)9000
+        T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+        uint64 id = accounts.Accounts[0].Id
+        QuaxelAccountToken oldest
+        T.IsTrue(accounts.IssueSession(id, t, oldest))
+        for i : 1; i < QuaxelAccountService.SessionsPerAccount + 3; i++ {
+            QuaxelAccountToken more
+            T.IsTrue(accounts.IssueSession(id, t + (long)i, more))
+        }
+        T.AreEqual(accounts.SessionCount(), QuaxelAccountService.SessionsPerAccount)
+        T.IsFalse(accounts.RevokeSession(oldest))
+    }
+
+    // Saved and read back from the accounts folder, without a database.
+    SessionsSurviveARestart()
+    {
+        string folder = ".duck/test-account-sessions"
+        QuaxelFiles.Remove(folder + "/accounts.a.bin")
+        QuaxelFiles.Remove(folder + "/accounts.b.bin")
+        QuaxelFiles.Remove(folder + "/sessions.a.bin")
+        QuaxelFiles.Remove(folder + "/sessions.b.bin")
+        QuaxelAccountToken token
+        long t = (long)9000
+        {
+            QuaxelAccountService accounts
+            accounts.Folder = folder
+            accounts.MemoryKiB = 64
+            accounts.Passes = 1
+            QuaxelAccountTesting.Pepper(accounts, 5)
+            T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+            T.IsTrue(accounts.IssueSession(accounts.Accounts[0].Id, t, token))
+        }
+        QuaxelAccountService again
+        again.Folder = folder
+        again.MemoryKiB = 64
+        again.Passes = 1
+        QuaxelAccountTesting.Pepper(again, 5)
+        T.IsTrue(again.Load())
+        T.IsTrue(again.LoadSessions(t + (long)10))
+        T.AreEqual(again.SessionCount(), 1)
+        uint8 [16] key
+        again.AddressKey(QuaxelAccountTesting.Address(1), key)
+        uint64 who = (uint64)0
+        QuaxelAccountField who2
+        QuaxelAccountToken next
+        T.AreEqual(again.ResumeSession(key, t + (long)10, token, who, who2, next), QuaxelAccountResultCode.Ok)
+        // Run out by the time of a later start: not loaded.
+        QuaxelAccountService later
+        later.Folder = folder
+        T.IsTrue(later.Load())
+        T.IsTrue(later.LoadSessions(t + QuaxelAccountService.SessionSeconds + (long)100))
+        T.AreEqual(later.SessionCount(), 0)
+    }
+
+    // The same through a database: a row each, written as they change.
+    SessionsSurviveARestartInTheDatabase()
+    {
+        string folder = ".duck/test-account-sessions-db"
+        QuaxelFiles.MakeFolders(folder)
+        QuaxelFiles.Remove(folder + "/accounts.db")
+        string url = "sqlite:" + folder + "/accounts.db"
+        QuaxelAccountToken token
+        QuaxelAccountToken used
+        long t = (long)9000
+        {
+            QuaxelAccountService accounts
+            accounts.DbUrl = url
+            accounts.MemoryKiB = 64
+            accounts.Passes = 1
+            QuaxelAccountTesting.Pepper(accounts, 6)
+            T.IsTrue(accounts.Load())
+            T.AreEqual(QuaxelAccountTesting.TryRegister(accounts, 1, t, "raven@example.com", "Raven", "feathers and ash"), QuaxelAccountResultCode.Ok)
+            T.IsTrue(accounts.IssueSession(accounts.Accounts[0].Id, t, token))
+            T.IsTrue(accounts.IssueSession(accounts.Accounts[0].Id, t, used))
+            T.IsTrue(accounts.RevokeSession(used))
+            accounts.CloseDatabase()
+        }
+        QuaxelAccountService again
+        again.DbUrl = url
+        QuaxelAccountTesting.Pepper(again, 6)
+        T.IsTrue(again.Load())
+        T.IsTrue(again.LoadSessions(t + (long)10))
+        T.AreEqual(again.SessionCount(), 1)
+        uint8 [16] key
+        again.AddressKey(QuaxelAccountTesting.Address(1), key)
+        uint64 who = (uint64)0
+        QuaxelAccountField who2
+        QuaxelAccountToken next
+        T.AreEqual(again.ResumeSession(key, t + (long)10, used, who, who2, next), QuaxelAccountResultCode.SessionExpired)
+        T.AreEqual(again.ResumeSession(key, t + (long)10, token, who, who2, next), QuaxelAccountResultCode.Ok)
+        T.IsTrue(next.Has)
+        again.CloseDatabase()
+        QuaxelAccountService third
+        third.DbUrl = url
+        T.IsTrue(third.Load())
+        T.IsTrue(third.LoadSessions(t + (long)20))
+        // The used token's row went; the new one's is there.
+        T.AreEqual(third.SessionCount(), 1)
+        third.CloseDatabase()
+    }
+}

@@ -1440,6 +1440,12 @@ T{
     }
 }
 
+// Holds the running game's ResizeUi function for the redraw handler.
+QuaxelResizeUi
+{
+    func void(QuaxelUi&, QuaxelWorld&) Update
+}
+
 // The game derives from this and overrides what it needs. It outlives its worlds.
 QuaxelGameInstance
 {
@@ -1537,6 +1543,13 @@ QuaxelGameInstance
 
     // Runs once per frame, after fixed steps and before the UI is drawn.
     UpdateUi(QuaxelUi& ui, QuaxelWorld& world) {}
+
+    // A function to call before every redraw while the user drags the window's
+    // edge, when the normal loop is blocked; null for none. A game that places
+    // its overlay by window size needs one, or the overlay keeps its old layout
+    // until the drag ends. It outlives this call, so it cannot use `this`: keep
+    // the game in a static and call its UpdateUi there.
+    func void(QuaxelUi&, QuaxelWorld&) ResizeUi() { return null }
 
     // Runs after the world has been released.
     Stopped() {}
