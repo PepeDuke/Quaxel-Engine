@@ -47,7 +47,9 @@ QuaxelRenderer
     // +X, +Y and +Z faces. Fade makes it see-through in a fine pixel
     // pattern: its low byte is how much of it to leave out (255 is all), and
     // 256 lets this frame's see-through windows cut into it at their first
-    // strength, 512 at their second. 0 is solid.
+    // strength, 512 at their second. 0 is solid. Bit 17 marks HUD.
+    // Bits 18..29 hold a conservative lower depth in 1/4096 units.
+    // Bit 30 requests the current frame's 8x8 depth level before this draw.
     bool TraceVolume(int handle, void* boxFromClip, float left, float top, float right, float bottom, void* axes, int fade)
     {
         return QuaxelPlatformBackend.TraceVolume(handle, boxFromClip, left, top, right, bottom, axes, fade)

@@ -1,0 +1,62 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Freeze one level of current-frame depth. Clear pixels (1) leave holes open.
+// Ignore lanes outside the viewport when reducing partial edge tiles.
+// Each of 64 lanes reads one column. Eight adjacent tiles share a
+// workgroup, with one barrier between column and tile reduction.
+layout(local_size_x=64) in;
+#ifdef WEB
+layout(set=0,binding=0) uniform texture2D sceneDepth;
+layout(set=0,binding=1,std430) buffer Snapshot { float depths[]; };
+#else
+layout(push_constant) uniform Params { ivec2 extent; int tileBase; } pc;
+layout(set=0,binding=0,std430) buffer Output { uint frame[]; };
+#endif
+shared float block[64];
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_WorkGroupID.y) * 8;
+#ifdef WEB
+    ivec2 size = textureSize(sceneDepth, 0);
+    int width = size.x;
+    int height = size.y;
+#else
+    int width = pc.extent.x;
+    int height = pc.extent.y;
+#endif
+    uint lane = gl_LocalInvocationIndex;
+    float z = 0.0;
+    if (x < width) {
+#ifdef WEB
+        // WebGPU cannot sample the live depth attachment during the next
+        // render pass. Save every pixel, even after finding a clear one.
+        int base = width * y + x;
+#else
+        int base = width * (height + y) + x;
+#endif
+        for (int i=0; i<8; ++i) {
+            if (y + i < height) {
+#ifdef WEB
+                float pixel = texelFetch(sceneDepth, ivec2(x, y + i), 0).x;
+                depths[base + i * width] = pixel;
+#else
+                float pixel = uintBitsToFloat(frame[base + i * width]);
+#endif
+                z = max(z, pixel);
+            }
+        }
+    }
+    block[lane] = z;
+    int first = int(lane & ~7u);
+    barrier();
+    if (int(lane) == first && x < width) {
+        float farthest = block[first];
+        for (int i=1; i<8; ++i) farthest = max(farthest, block[first + i]);
+        int tile = (x >> 3) + ((width + 7) >> 3) * int(gl_WorkGroupID.y);
+#ifdef WEB
+        depths[width * height + tile] = farthest;
+#else
+        frame[pc.tileBase + tile] = floatBitsToUint(farthest);
+#endif
+    }
+}

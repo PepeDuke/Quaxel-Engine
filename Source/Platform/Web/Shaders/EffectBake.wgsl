@@ -94,7 +94,7 @@ fn main_1() {
     let _e124 = unnamed.grid[((3i + _e108) + (_e111 * (_e113 + (_e115 * _e117))))];
     offset = _e124;
     let _e125 = offset;
-    if (_e125 == 0i) {
+    if (_e125 <= 0i) {
         return;
     }
     let _e127 = v;

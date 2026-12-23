@@ -36,6 +36,7 @@ VkVoxelParams
     int High
     // How see-through it is; see QuaxelRenderer.TraceVolume.
     int Fade
+    int TileBase
 }
 
 // Push constants of Shaders/VoxelLight.comp.
@@ -102,6 +103,8 @@ QuaxelVulkan
     -long StorageLayout
     -long ComputeLayout
     -long ComputePipeline
+    -long DepthPipeline
+    -bool DepthReady
     -VkVolumeBuffers Volumes
     -VkStorage Output
     -bool ComputeFrame
@@ -172,16 +175,24 @@ QuaxelVulkan
         layout.pushConstantRangeCount = 1
         layout.pPushConstantRanges = &params
         if Vk.CreatePipelineLayout(Device, &layout, null, &ComputeLayout) != 0 { return false }
-        long shader = VoxelShaders.Compute(Device)
-        if shader == 0 { return false }
+        ComputePipeline = MakeComputePipeline(ComputeLayout, VoxelShaders.Compute(Device))
+        DepthPipeline = MakeComputePipeline(ComputeLayout, VoxelShaders.Depth(Device))
+        return ComputePipeline != 0 && DepthPipeline != 0 && CreateUiPipeline() && CreateEffectPipelines() && CreateLightPipeline() && CreateGroundMarkPipeline()
+    }
+
+    // Takes ownership of the shader module. Returns 0 on failure.
+    -long MakeComputePipeline(long pipelineLayout, long shader)
+    {
+        if shader == 0 { return 0 }
         VkComputePipelineCreateInfo info
         info.vkStage.vkStage = 32
         info.vkStage.vkModule = shader
         info.vkStage.pName = "main"
-        info.vkLayout = ComputeLayout
-        int result = Vk.CreateComputePipelines(Device, 0, 1, &info, null, &ComputePipeline)
+        info.vkLayout = pipelineLayout
+        long pipeline = 0
+        int result = Vk.CreateComputePipelines(Device, 0, 1, &info, null, &pipeline)
         Vk.DestroyShaderModule(Device, shader, null)
-        return result == 0 && CreateUiPipeline() && CreateEffectPipelines() && CreateLightPipeline() && CreateGroundMarkPipeline()
+        return result == 0 ? pipeline | (long)0
     }
 
     -bool CreateLightPipeline()
@@ -350,6 +361,8 @@ QuaxelVulkan
         Vk.DestroyPipelineLayout(Device, UiLayout, null)
         UiPipeline = 0
         UiLayout = 0
+        Vk.DestroyPipeline(Device, DepthPipeline, null)
+        DepthPipeline = 0
         Vk.DestroyPipeline(Device, ComputePipeline, null)
         Vk.DestroyPipelineLayout(Device, ComputeLayout, null)
         Vk.DestroyDescriptorSetLayout(Device, StorageLayout, null)
@@ -491,7 +504,11 @@ QuaxelVulkan
 
     // Bytes of the output: per pixel color, depth and a packed world normal,
     // then the see-through windows.
-    -long OutputBytes(int width, int height) { return (long)width * height * 12 + MaxSeeWindows * SeeWindowBytes }
+    -int DepthBase(int width, int height) { return width * height * 3 + MaxSeeWindows * SeeWindowBytes / 4 }
+    -long OutputBytes(int width, int height)
+    {
+        return 4 * (long)(DepthBase(width, height) + ((width + 7) / 8) * ((height + 7) / 8))
+    }
 
     SetSeeThroughWindows(void* data, int count)
     {
@@ -519,6 +536,7 @@ QuaxelVulkan
         UiBound = false
         UiCount = 0
         TraceBatchCount = 0
+        DepthReady = false
         PendingSimCount = 0
         PendingDrawCount = 0
         EffectBound = false
@@ -560,7 +578,7 @@ QuaxelVulkan
         memcpy(&normals[0], axes, 36)
         for a : 0; a < 3; a++ { params.Axes[a] = PackNormal(normals[3 * a], normals[3 * a + 1], normals[3 * a + 2]) }
         // A frame without windows has none to count. Bit 17 marks 3D HUD voxels.
-        params.Fade = (fade & 255) | ((fade & 0x300) != 0 && SeeWindowCount > 0 ? ((SeeWindowCount << 8) | ((fade & 512) << 7)) | 0) | (fade & 0x20000)
+        params.Fade = (fade & 255) | ((fade & 0x300) != 0 && SeeWindowCount > 0 ? ((SeeWindowCount << 8) | ((fade & 512) << 7)) | 0) | (fade & 0x3ffe0000)
         if UiBound || EffectBound || LightBound {
             UiBound = false
             EffectBound = false
@@ -568,6 +586,19 @@ QuaxelVulkan
             Vk.CmdBindPipeline(Command, 1, ComputePipeline)
             Vk.CmdBindDescriptorSets(Command, 1, ComputeLayout, 0, 1, &Output.Descriptor, 0, null)
         }
+        if !DepthReady && (fade & 0x40000000) != 0 {
+            FlushTraceBatch()
+            int [3] depth = {Extent.width, Extent.height, DepthBase(Extent.width, Extent.height)}
+            GpuMark(2)
+            Vk.CmdBindPipeline(Command, 1, DepthPipeline)
+            Vk.CmdPushConstants(Command, ComputeLayout, 32, 0, 12, &depth[0])
+            Vk.CmdDispatch(Command, (Extent.width + 63) / 64, (Extent.height + 7) / 8, 1)
+            MemoryBarrier(0x800, 0x40, 0x800, 0x60)
+            Vk.CmdBindPipeline(Command, 1, ComputePipeline)
+            GpuMark(10)
+            DepthReady = true
+        }
+        params.TileBase = DepthReady ? DepthBase(Extent.width, Extent.height) | 0
         // A later volume compares against the depth an overlapping one wrote,
         // so only an overlap needs the barrier. Volumes with disjoint pixel
         // rectangles write disjoint pixels and can run together.
@@ -583,7 +614,7 @@ QuaxelVulkan
         for k : 0; k < 4; k++ { TraceBatch[4 * TraceBatchCount + k] = rect[k] }
         TraceBatchCount++
         Vk.CmdBindDescriptorSets(Command, 1, ComputeLayout, 1, 1, &descriptor, 0, null)
-        Vk.CmdPushConstants(Command, ComputeLayout, 32, 0, 108, &params)
+        Vk.CmdPushConstants(Command, ComputeLayout, 32, 0, 112, &params)
         Vk.CmdDispatch(Command, groupsX, groupsY, 1)
         return true
     }

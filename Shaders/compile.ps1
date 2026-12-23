@@ -32,6 +32,7 @@ foreach ($shader in 'Mesh', 'Voxel', 'VoxelLight', 'VoxelShadow', 'SunShadow', '
         $method = if ($stage -eq 'vert') { 'Vertex' } elseif ($stage -eq 'frag') { 'Fragment' } else { 'Compute' }
         $output += Compile (Join-Path $PSScriptRoot "$shader.$stage") $method
     }
+    if ($shader -eq 'Voxel') { $output += Compile (Join-Path $PSScriptRoot 'VoxelDepth.comp') 'Depth' }
     # The light pass again with phase timers, for performance traces.
     if ($shader -eq 'VoxelLight') { $output += Compile (Join-Path $PSScriptRoot 'VoxelLight.comp') 'ComputeProfiled' @('-DPROFILE') }
     $output += '}'

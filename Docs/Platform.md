@@ -96,6 +96,56 @@ the same in headless and Windows builds. `QuaxelAssets` searches the working
 directory and up to six parents for an asset, so games find their files when run
 from a build output directory.
 
+## Voxel occupancy mips
+
+Windows and WebGPU use the same upload directory. Each entry describes one
+8 x 8 x 8 brick. A positive entry points to its occupancy mask and colors.
+Zero means this brick is empty. A negative entry means the brick belongs to
+an empty, aligned cube whose side in cells is the absolute value of the entry.
+
+During the existing Morton traversal, a child is occupied if it contributed
+any payload. A parent is occupied if any child is occupied. The uploader
+writes the largest empty ancestor into each empty brick slot, clipping writes
+to the actual dimensions. A ray that enters an empty 32-cell cube can
+stop immediately if its clipped endpoint also lies in the cube. Otherwise
+it keeps the original brick crossings, including the face chosen when two
+planes meet. This flattened representation uses the existing directory
+allocation and rebuilds on the usual dirty upload.
+The CPU volume and saved model formats are unchanged.
+
+Primary and shadow rays read the empty region size with the brick lookup. They still
+use the original occupancy mask and exact voxel data inside populated bricks.
+Point lookups for ambient occlusion and effect collisions treat every
+nonpositive entry as empty. GPU-generated effects can still use zero for
+individual empty bricks.
+
+## Early voxel depth rejection
+
+Camera volumes still draw in stable nearest-first order. The upper bits of
+the trace flags carry the nearest corner depth rounded down to 1/4096,
+with one extra step toward the camera. The renderer compares this lower
+bound against previously drawn depth before reading the voxel grid.
+An equal depth continues to the original hit test.
+
+Once submitted rectangles total half a viewport, the next volume triggers
+one current-frame snapshot. Each 8×8 tile stores the farthest depth of its
+in-bounds pixels. Even one clear pixel keeps the tile open. The estimate
+schedules the reduction only. It never establishes visibility.
+
+Both backends reduce eight adjacent tiles in one 64-lane workgroup. Each
+lane reads one column of eight pixels. The group synchronizes once to
+combine column maxima. Out-of-bounds lanes still reach the barrier.
+Both profilers report this dispatch as `8x8 depth`.
+
+Vulkan stores tile depths after the see-through windows and keeps using
+live per-pixel depth. Add the depth pass to `Volume trace` when comparing
+with earlier combined timings. WebGPU ends the first scene pass and saves
+every pixel depth alongside the tile maxima in one compute pass. It then
+loads the color and depth attachments for the remaining draws. The normal depth test stays active.
+Depth only gets closer, so a snapshot can miss later opportunities but
+cannot hide a newly exposed pixel. Neither backend reuses previous-frame
+depth or removes camera-hidden objects from shadow passes.
+
 ## Vulkan renderer
 
 The engine starts Vulkan on the window-owning thread. It uploads new and

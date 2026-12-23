@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "VoxelMip.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 layout(push_constant) uniform Params {
     mat4 boxFromClip;
@@ -15,6 +17,7 @@ layout(push_constant) uniform Params {
     // is how much of it to leave out, the next how many see-through windows cut
     // into it, at their second strength where bit 16 is set. 0 for a solid volume.
     int fade;
+    int tileBase;
 } pc;
 // Per pixel: albedo RGB with ambient occlusion in the top byte, then depth,
 // then the world normal as signed bytes. VoxelLight.comp turns it into color.
@@ -47,7 +50,7 @@ int brickAt(ivec3 c) {
     if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, dims))) return 0;
     ivec3 b = c >> 3;
     int offset = words[pc.base + 3 + b.x + bricks.x * (b.y + bricks.y * b.z)];
-    return offset == 0 ? 0 : pc.base + offset;
+    return offset <= 0 ? 0 : pc.base + offset;
 }
 
 float solid(ivec3 c) {
@@ -112,12 +115,20 @@ float windowCut(vec2 xy, float level) {
 void main() {
     ivec2 pixel = pc.start + ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(pixel, pc.extent))) return;
+    int index = pixel.x + pc.extent.x * pixel.y;
+    int depthIndex = index + pc.extent.x * pc.extent.y;
+    float nearest = float(pc.fade >> 18) / 4096.0;
+    if (pc.tileBase != 0) {
+        int tile = (pixel.x >> 3) + ((pc.extent.x + 7) >> 3) * (pixel.y >> 3);
+        if (nearest > uintBitsToFloat(frame[pc.tileBase + tile])) return;
+    }
+    float previous = uintBitsToFloat(frame[depthIndex]);
+    if (nearest > previous) return;
     float level = 0.0;
     if ((pc.fade & 0x1FFFF) != 0) {
         level = ditherLevel(pixel);
         if (float(pc.fade & 255) > level * 255.0) return;
     }
-    int index = pixel.x + pc.extent.x * pixel.y;
     vec2 xy = (vec2(pixel) + 0.5) * (2.0 / vec2(pc.extent)) - 1.0;
     vec3 nearBox = (pc.boxFromClip * vec4(xy, 0, 1)).xyz + 0.5;
     vec3 ray = pc.boxFromClip[2].xyz;
@@ -129,7 +140,6 @@ void main() {
     bvec3 parallel = equal(stepDir, ivec3(0));
     vec3 invDir = 1.0 / mix(dir, vec3(1.0), parallel);
     ivec3 positive = max(stepDir, ivec3(0));
-    int depthIndex = index + pc.extent.x * pc.extent.y;
     int normalIndex = depthIndex + pc.extent.x * pc.extent.y;
     // Clip the ray to the occupied bricks. Everything outside them is empty,
     // so the hit, its depth and its face are the same as for the whole grid.
@@ -138,7 +148,7 @@ void main() {
         low = unpackBricks(pc.low) * 8;
         high = min(unpackBricks(pc.high) * 8, dims);
     }
-    float t = 0.0, end = uintBitsToFloat(frame[depthIndex]);
+    float t = 0.0, end = previous;
     int face = 1;
     for (int a = 0; a < 3; ++a) {
         if (dir[a] == 0.0) {
@@ -149,19 +159,22 @@ void main() {
             end = min(end, max(t0,t1));
         }
     }
-    float cut = pc.fade > 255 ? windowCut(xy, level) : 0.0;
+    if (t >= end) return;
+    float cut = (pc.fade & 0xFF00) != 0 ? windowCut(xy, level) : 0.0;
     if (cut > t) { t = cut; face = 1; }
     else cut = -1.0;
     if (t >= end) return;
+    ivec3 lastCell = enteringCell(origin + end * dir, dir);
     ivec3 cell = clamp(enteringCell(origin + t * dir, dir), low, high - 1);
     while (all(greaterThanEqual(cell, ivec3(0))) && all(lessThan(cell, dims))) {
         ivec3 brick = cell / 8;
         int offset = words[pc.base + 3 + brick.x + bricks.x * (brick.y + bricks.y * brick.z)];
+        if (emptyToEnd(offset, cell, lastCell)) break;
         ivec3 low = brick * 8;
         ivec3 edge = low + positive * 8;
         vec3 next = mix((vec3(edge) - origin) * invDir, vec3(2.0), parallel);
         float brickExit = min(next.x, min(next.y, next.z));
-        if (offset != 0) {
+        if (offset > 0) {
             // Amanatides & Woo DDA. Reinitialize at each brick to bound drift.
             vec3 tMax = mix((vec3(cell + positive) - origin) * invDir, vec3(2.0), parallel);
             vec3 tDelta = abs(invDir);
@@ -172,26 +185,6 @@ void main() {
                 // Test the occupancy bit; read the color only at the hit.
                 int m = mortonCell(local);
                 int word = words[brickBase + (m >> 5)];
-                // An empty 2^3 block is one zero byte of the mask, and an empty
-                // 4^3 block is a zero pair of words. Jump to the block's exit.
-                int size = 1;
-                if (((word >> (m & 24)) & 255) == 0)
-                    size = (word | words[brickBase + ((m >> 5) ^ 1)]) == 0 ? 4 : 2;
-                if (size > 1) {
-                    ivec3 blockLow = low + (local & ~(size - 1));
-                    ivec3 blockEdge = blockLow + positive * size;
-                    vec3 exits = mix((vec3(blockEdge) - origin) * invDir, vec3(2.0), parallel);
-                    t = min(exits.x, min(exits.y, exits.z));
-                    if (t >= stop) break;
-                    // Same reconstruction as a brick jump: tied axes all advance.
-                    ivec3 entered = clamp(enteringCell(origin + t * dir, dir), blockLow, blockLow + size - 1);
-                    bvec3 crossedBlock = equal(exits, vec3(t));
-                    entered = mix(entered, blockEdge + min(stepDir, ivec3(0)), crossedBlock);
-                    face = crossedBlock.x ? 0 : (crossedBlock.y ? 1 : 2);
-                    local = entered - low;
-                    tMax = mix((vec3(entered + positive) - origin) * invDir, vec3(2.0), parallel);
-                    continue;
-                }
                 if (((word >> (m & 31)) & 1) != 0) {
                     int raw = words[brickBase + MASK_WORDS + m];
                     int rgb = (raw & 0x03FFFFFF) - 1;
@@ -231,6 +224,26 @@ void main() {
                     frame[depthIndex] = floatBitsToUint(t);
                     frame[normalIndex] = packSnorm4x8(vec4(axis(face) * float(n[face]), tag));
                     return;
+                }
+                // An empty 2^3 block is one zero byte of the mask, and an empty
+                // 4^3 block is a zero pair of words. Jump to the block's exit.
+                int size = 1;
+                if (((word >> (m & 24)) & 255) == 0)
+                    size = (word | words[brickBase + ((m >> 5) ^ 1)]) == 0 ? 4 : 2;
+                if (size > 1) {
+                    ivec3 blockLow = low + (local & ~(size - 1));
+                    ivec3 blockEdge = blockLow + positive * size;
+                    vec3 exits = mix((vec3(blockEdge) - origin) * invDir, vec3(2.0), parallel);
+                    t = min(exits.x, min(exits.y, exits.z));
+                    if (t >= stop) break;
+                    // Same reconstruction as a brick jump: tied axes all advance.
+                    ivec3 entered = clamp(enteringCell(origin + t * dir, dir), blockLow, blockLow + size - 1);
+                    bvec3 crossedBlock = equal(exits, vec3(t));
+                    entered = mix(entered, blockEdge + min(stepDir, ivec3(0)), crossedBlock);
+                    face = crossedBlock.x ? 0 : (crossedBlock.y ? 1 : 2);
+                    local = entered - low;
+                    tMax = mix((vec3(entered + positive) - origin) * invDir, vec3(2.0), parallel);
+                    continue;
                 }
                 t = min(tMax.x, min(tMax.y, tMax.z));
                 if (t >= stop) break;

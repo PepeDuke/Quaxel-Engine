@@ -1,3 +1,4 @@
+#include "VoxelMip.glsl"
 struct Caster {
     mat4 boxFromWorld;  // World to the volume's unit box, centred on 0.
     ivec4 info;         // x: first word of the volume in its buffer. y: actor for probe tracing.
@@ -86,16 +87,18 @@ float firstHit(int g, vec3 start, vec3 toward, float rayEnd) {
         if (t >= end || any(lessThan(parallelCell, vec3(low))) ||
                         any(greaterThanEqual(parallelCell, vec3(high)))) return rayEnd;
     }
+    ivec3 lastCell = enteringCell(origin + end * dir, dir);
     ivec3 cell = clamp(enteringCell(origin + t * dir, dir), low, high - 1);
     int steps = 0;
     while (all(greaterThanEqual(cell, ivec3(0))) && all(lessThan(cell, dims)) && steps < MAX_STEPS) {
         ivec3 brick = cell >> 3;
         int offset = grids[g].words[base + 3 + brick.x + bricks.x * (brick.y + bricks.y * brick.z)];
+        if (emptyToEnd(offset, cell, lastCell)) break;
         ivec3 low = brick * 8;
         ivec3 edge = low + positive * 8;
         vec3 next = mix((vec3(edge) - origin) * invDir, vec3(FAR), parallel);
         float brickExit = min(next.x, min(next.y, next.z));
-        if (offset != 0) {
+        if (offset > 0) {
             int at = base + offset;
             float stop = min(end, brickExit);
             vec3 tDelta = abs(invDir);

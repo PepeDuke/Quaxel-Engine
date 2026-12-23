@@ -320,6 +320,24 @@ QuaxelVoxelVolume
         while span * 8 < Words[0] || span * 8 < Words[1] || span * 8 < Words[2] { span *= 2 }
         int next = PayloadStart
         PackBricks(upload, 0, 0, 0, span, next)
+        if next == PayloadStart { FillEmptyMip(upload, 0, 0, 0, span) }
+    }
+
+    // Flatten the occupancy mips into the uploaded directory. Positive entries
+    // are payload offsets, zero is one empty brick, and -N means the aligned
+    // N-cell cube is entirely empty. The CPU directory stays unchanged.
+    -FillEmptyMip(QuaxelVoxelUpload* upload, int x, int y, int z, int span)
+    {
+        int columns = (Words[0] + 7) / 8
+        int rows = (Words[1] + 7) / 8
+        int endX = Math.Min(x + span, columns)
+        int endY = Math.Min(y + span, rows)
+        int endZ = Math.Min(z + span, (Words[2] + 7) / 8)
+        int entry = span == 1 ? 0 | -8 * span
+        for k : z; k < endZ; k++ | j : y; j < endY; j++ {
+            int row = 3 + columns * (j + rows * k)
+            for i : x; i < endX; i++ { upload.Words[row + i] = entry }
+        }
     }
 
     // Visit octants in Morton order. Clip rectangular grids without storing
@@ -329,9 +347,22 @@ QuaxelVoxelVolume
         if x * 8 >= Words[0] || y * 8 >= Words[1] || z * 8 >= Words[2] { return }
         if span > 1 {
             int half = span / 2
+            int occupied = 0
             for child : 0; child < 8; child++ {
+                int start = next
                 PackBricks(upload, x + (child & 1) * half, y + ((child >> 1) & 1) * half,
                     z + ((child >> 2) & 1) * half, half, next)
+                if next != start { occupied |= 1 << child }
+            }
+            // Any child payload makes this parent occupied. Defer empty
+            // parents to their caller so each directory entry is written once.
+            if occupied != 0 && occupied != 255 {
+                for child : 0; child < 8; child++ {
+                    if (occupied & (1 << child)) == 0 {
+                        FillEmptyMip(upload, x + (child & 1) * half, y + ((child >> 1) & 1) * half,
+                            z + ((child >> 2) & 1) * half, half)
+                    }
+                }
             }
             return
         }
@@ -339,7 +370,6 @@ QuaxelVoxelVolume
         int rows = (Words[1] + 7) / 8
         int brick = 3 + x + columns * (y + rows * z)
         int offset = Words[brick]
-        upload.Words[brick] = 0
         if offset == 0 { return }
         int slot = (offset - PayloadStart) / BrickWords
         bool hasCorners = slot < AoOffsets.Len && AoOffsets[slot] != 0
@@ -388,6 +418,55 @@ T{
                 T.AreEqual(volume.BlockOccupancy(x,y,z,side),expected)
             }
         }
+    }
+
+    EmptyMipsMatchEveryOctantMask()
+    {
+        QuaxelVoxelVolume volume()
+        T.IsTrue(volume.Configure(32, 32, 32))
+        // 64 directory entries and at most eight payloads. Reuse the same
+        // destination to exercise both fills and erases across uploads.
+        int [4291] packed
+        for mask : 0; mask < 256; mask++ {
+            for child : 0; child < 8; child++ {
+                int color = (mask & (1 << child)) == 0 ? -1 | 0
+                T.IsTrue(volume.SetVoxel(16 * (child & 1), 8 * (child & 2), 4 * (child & 4), color))
+            }
+            volume.CopyTo(&packed[0])
+            for z : 0; z < 4; z++ | y : 0; y < 4; y++ | x : 0; x < 4; x++ {
+                int entry = packed[3 + x + 4 * (y + 4 * z)]
+                int octant = x / 2 + 2 * (y / 2) + 4 * (z / 2)
+                if mask == 0 { T.AreEqual(entry, -32) }
+                else if (mask & (1 << octant)) == 0 { T.AreEqual(entry, -16) }
+                else if ((x | y | z) & 1) != 0 { T.AreEqual(entry, 0) }
+                else { T.IsTrue(entry > 0) }
+            }
+        }
+    }
+
+    EmptyMipsFollowEditsAndClipPartialOctants()
+    {
+        QuaxelVoxelVolume volume()
+        T.IsTrue(volume.Configure(65, 17, 9))
+        int [1113] packed
+        T.IsTrue(volume.SetVoxel(0, 0, 0, 0))
+        volume.CopyTo(&packed[0])
+        T.AreEqual(packed[3], 57)
+        T.AreEqual(packed[4], 0)
+        T.AreEqual(packed[5], -16)
+        T.AreEqual(packed[7], -32)
+        T.AreEqual(packed[56], -64)
+        T.IsTrue(volume.SetVoxel(64, 16, 8, 1))
+        volume.CopyTo(&packed[0])
+        T.AreEqual(packed[56], 585)
+        T.AreEqual(packed[11], -16)
+        T.IsTrue(volume.SetVoxel(0, 0, 0, -1))
+        volume.CopyTo(&packed[0])
+        T.AreEqual(packed[3], -64)
+        T.AreEqual(packed[56], 57)
+        T.IsTrue(volume.SetVoxel(64, 16, 8, -1))
+        volume.CopyTo(&packed[0])
+        T.AreEqual(packed[56], -128)
     }
 
     UploadPacksMortonBricksAndCellsRegardlessOfWriteOrder()

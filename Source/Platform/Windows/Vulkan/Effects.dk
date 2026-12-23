@@ -55,27 +55,12 @@ QuaxelVulkan
         layout.pushConstantRangeCount = 1
         layout.pPushConstantRanges = &params
         if Vk.CreatePipelineLayout(Device, &layout, null, &EffectLayout) != 0 { return false }
-        BakePipeline = MakeEffectPipeline(EffectShaders.Bake(Device))
-        SimPipeline = MakeEffectPipeline(EffectShaders.Sim(Device))
-        ClearPipeline = MakeEffectPipeline(EffectShaders.Clear(Device))
-        StampPipeline = MakeEffectPipeline(EffectShaders.Stamp(Device))
-        BricksPipeline = MakeEffectPipeline(EffectShaders.Bricks(Device))
+        BakePipeline = MakeComputePipeline(EffectLayout, EffectShaders.Bake(Device))
+        SimPipeline = MakeComputePipeline(EffectLayout, EffectShaders.Sim(Device))
+        ClearPipeline = MakeComputePipeline(EffectLayout, EffectShaders.Clear(Device))
+        StampPipeline = MakeComputePipeline(EffectLayout, EffectShaders.Stamp(Device))
+        BricksPipeline = MakeComputePipeline(EffectLayout, EffectShaders.Bricks(Device))
         return BakePipeline != 0 && SimPipeline != 0 && ClearPipeline != 0 && StampPipeline != 0 && BricksPipeline != 0
-    }
-
-    // Takes ownership of the shader module. Returns 0 on failure.
-    -long MakeEffectPipeline(long shader)
-    {
-        if shader == 0 { return 0 }
-        VkComputePipelineCreateInfo info
-        info.vkStage.vkStage = 32
-        info.vkStage.vkModule = shader
-        info.vkStage.pName = "main"
-        info.vkLayout = EffectLayout
-        long pipeline = 0
-        int result = Vk.CreateComputePipelines(Device, 0, 1, &info, null, &pipeline)
-        Vk.DestroyShaderModule(Device, shader, null)
-        return result == 0 ? pipeline | (long)0
     }
 
     -ReleaseEffects()

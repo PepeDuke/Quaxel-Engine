@@ -188,14 +188,14 @@ class BrowserGraphics {
             if(errors.length) throw Error(name+' shader: '+errors.map(e=>e.lineNum+' '+e.message).join('\n'));
             return module;
         };
-        const names=['Voxel','VoxelShadow','Mesh','Ui','EffectBake','EffectSim','EffectClear','EffectStamp','EffectBricks'];
+        const names=['Voxel','VoxelShadow','VoxelDepth','Mesh','Ui','EffectBake','EffectSim','EffectClear','EffectStamp','EffectBricks'];
         const modules=Object.fromEntries(await Promise.all(names.map(async n=>[n,await load(n)])));
         const frag=GPUShaderStage.FRAGMENT,compute=GPUShaderStage.COMPUTE;
         const binding=(binding,visibility,type,dynamic=false)=>({binding,visibility,buffer:{type,hasDynamicOffset:dynamic}});
         this.drawLayout=device.createBindGroupLayout({entries:[binding(0,frag,'read-only-storage'),binding(1,frag,'uniform',true)]});
         this.frameLayout=device.createBindGroupLayout({entries:[binding(0,frag,'uniform'),...[1,2].map(i=>({
             binding:i,visibility:frag,texture:{sampleType:'depth'}
-        })),binding(3,frag,'read-only-storage')]});
+        })),binding(3,frag,'read-only-storage'),binding(4,frag,'read-only-storage')]});
         this.effectLayouts=[false,true].map(bake=>device.createBindGroupLayout({entries:[
             binding(0,compute,'storage'),binding(1,compute,'uniform',true),
             ...(bake?[binding(2,compute,'read-only-storage')]:[])
@@ -217,6 +217,8 @@ class BrowserGraphics {
             vertex:{module:modules.Ui,entryPoint:'vertex'},fragment:{module:modules.Ui,entryPoint:'fragment',
                 targets:[{format:this.format,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},
                     alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]}});
+        this.depthPipeline=await device.createComputePipelineAsync({label:'8x8 depth',layout:'auto',
+            compute:{module:modules.VoxelDepth,entryPoint:'main'}});
         this.effects={};
         [this.voxel,this.shadow,this.triangle,this.hud]=await Promise.all([createVoxel(false),createVoxel(true),mesh,ui]);
         await Promise.all(['Bake','Sim','Clear','Stamp','Bricks'].map(async name=>{
@@ -242,11 +244,21 @@ class BrowserGraphics {
         // Floor telegraphs: a count, then up to 64 marks of 16 words.
         this.markWords=new Uint32Array(4+64*16);
         this.markBuffer=this.device.createBuffer({label:'Ground marks',size:this.markWords.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+        return 1;
+    }
+    resizeDepth(width,height) {
+        this.sceneDepth?.destroy();
+        this.snapshot?.destroy();
+        this.sceneDepth=this.depth(width,height,'Scene depth');
+        const tiles=Math.ceil(width/8)*Math.ceil(height/8);
+        this.snapshot=this.device.createBuffer({label:'Pixel and 8x8 depth',size:4*(width*height+tiles),usage:GPUBufferUsage.STORAGE});
+        this.depthGroup=this.device.createBindGroup({layout:this.depthPipeline.getBindGroupLayout(0),entries:[
+            {binding:0,resource:this.sceneDepth.createView()},{binding:1,resource:{buffer:this.snapshot}}
+        ]});
         this.frameGroup=this.device.createBindGroup({layout:this.frameLayout,entries:[
             {binding:0,resource:{buffer:this.frameBuffer}},{binding:1,resource:this.sunMap.createView()},{binding:2,resource:this.pointMap.createView()},
-            {binding:3,resource:{buffer:this.markBuffer}}
+            {binding:3,resource:{buffer:this.markBuffer}},{binding:4,resource:{buffer:this.snapshot}}
         ]});
-        return 1;
     }
     createVolume(handle,size) {
         const buffer=this.device.createBuffer({size,label:'Voxel volume '+handle,
@@ -274,8 +286,7 @@ class BrowserGraphics {
         this.uiCount=0;
         const {width,height}=this.scene;
         if (!this.sceneDepth || width!==this.sceneDepth.width || height!==this.sceneDepth.height) {
-            this.sceneDepth?.destroy();
-            this.sceneDepth=this.depth(width,height,'Scene depth');
+            this.resizeDepth(width,height);
         }
         this.target=this.context.getCurrentTexture().createView();
         this.sceneDrawn=false;
@@ -287,11 +298,11 @@ class BrowserGraphics {
             viewport:[0,0,width,height],mode:0});
         return 1;
     }
-    renderPass(texture,items,shadow,label) {
+    renderPass(texture,items,shadow,label,loadOp='clear') {
         this.endCompute();
         const pass=this.encoder.beginRenderPass({timestampWrites:this.profiler?.writes(label),
-            colorAttachments:shadow?[]:[{view:this.target,clearValue:{r:.012,g:.018,b:.03,a:1},loadOp:'clear',storeOp:'store'}],
-            depthStencilAttachment:{view:texture.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}
+            colorAttachments:shadow?[]:[{view:this.target,clearValue:{r:.012,g:.018,b:.03,a:1},loadOp,storeOp:'store'}],
+            depthStencilAttachment:{view:texture.createView(),depthClearValue:1,depthLoadOp:loadOp,depthStoreOp:'store'}
         });
         pass.setPipeline(shadow?this.shadow:this.voxel);
         if (!shadow) pass.setBindGroup(1,this.frameGroup);
@@ -336,7 +347,19 @@ class BrowserGraphics {
         // The see-through windows this frame's volumes may open.
         ints[307]=this.windows.length/8; data.set(this.windows,308);
         this.device.queue.writeBuffer(this.frameBuffer,0,data);
-        this.renderPass(this.sceneDepth,this.traces,false,'scene');
+        // A writable depth attachment cannot also be sampled. Snapshot it
+        // once between ordered draws, then load both attachments unchanged.
+        const split=this.traces.findIndex(item=>(item.fade&0x40000000)!==0);
+        this.renderPass(this.sceneDepth,split<0?this.traces:this.traces.slice(0,split),false,'scene');
+        if (split>=0) {
+            const pass=this.encoder.beginComputePass({timestampWrites:this.profiler?.writes('8x8 depth')});
+            pass.setPipeline(this.depthPipeline);
+            pass.setBindGroup(0,this.depthGroup);
+            // One group covers eight adjacent 8x8 tiles.
+            pass.dispatchWorkgroups(Math.ceil(this.sceneDepth.width/64),Math.ceil(this.sceneDepth.height/8));
+            pass.end();
+            this.renderPass(this.sceneDepth,this.traces.slice(split),false,'scene','load');
+        }
         this.sceneDrawn=true;
         return 1;
     }
@@ -483,7 +506,7 @@ class BrowserGraphics {
         for(const mesh of this.meshes) { mesh.vertex.destroy(); mesh.index.destroy(); }
         this.volumes.clear(); this.meshes.length=0; this.uiExtent?.destroy(); this.uiBuffer?.destroy(); this.uiBuffer=null;
         this.uniforms?.destroy(); this.frameBuffer?.destroy();
-        this.sceneDepth?.destroy(); this.sunMap?.destroy(); this.pointMap?.destroy();
+        this.snapshot?.destroy(); this.sceneDepth?.destroy(); this.sunMap?.destroy(); this.pointMap?.destroy();
         this.encoder=null; this.computePass=null; this.sceneDepth=null; this.capacity=0;
         this.context?.unconfigure();
         this.uiContext?.unconfigure();

@@ -574,8 +574,9 @@ QuaxelEngine
         }
         if !sortBeforeCasters { SortByNear(TraceOrder) }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.CullAndRecordVolumeTraces)
+        float projectedArea = 0.0
         for item : TraceOrder {
-            if !Trace(item.Clip, item.OccupiedClip, item.BoxFromWorld, item.Handle, item.Slot, item.Fade) { return RenderFailed("tracing a volume") }
+            if !Trace(item, projectedArea) { return RenderFailed("tracing a volume") }
         }
         QuaxelCpuProfile.Mark(QuaxelCpuProfile.LightingAndShadowUpdates)
         if !Light(world, viewProjection) { return RenderFailed("lighting and presenting") }
@@ -758,12 +759,23 @@ QuaxelEngine
         }
     }
 
-    // Traces a unit box placed by clip: a volume when handle >= 0, otherwise an
-    // effect slot. Off-screen and degenerate boxes are skipped.
-    // The screen rectangle comes from occupied, the part of the box that holds
-    // voxels; the ray still maps through the whole box.
-    -bool Trace(mat4 clip, mat4 occupied, mat4 boxFromWorld, int handle, int slot, int fade)
+    // Round the full box toward the camera with one extra bin of slack.
+    // Zero disables rejection for near-plane crossings. The area estimate
+    // only schedules a snapshot, never culls a volume.
+    -int TraceFlags(int fade, float nearest, float projectedArea)
     {
+        int nearBin = (int)(Math.Clamp(nearest, 0.0, 1.0) * 4096.0)
+        int flags = fade | (Math.Max(0, nearBin - 1) << 18)
+        if projectedArea >= 0.5 { flags |= 0x40000000 }
+        return flags
+    }
+
+    // The screen rectangle comes from the occupied part of the box.
+    // The ray and conservative depth bound still use the whole box.
+    -bool Trace(QuaxelTraceItem item, float& projectedArea)
+    {
+        mat4 occupied = item.OccupiedClip
+        mat4 clip = item.Clip
         float rx = (Math.Abs(occupied[0][0]) + Math.Abs(occupied[1][0]) + Math.Abs(occupied[2][0])) * 0.5
         float ry = (Math.Abs(occupied[0][1]) + Math.Abs(occupied[1][1]) + Math.Abs(occupied[2][1])) * 0.5
         float left = Math.Clamp((occupied[3][0] - rx + 1.0) * 0.5, 0.0, 1.0)
@@ -774,9 +786,13 @@ QuaxelEngine
         if clip.Determinant() (0.0)== 0.0 { return true } // Exact: a small model has a tiny but valid determinant.
         mat4 boxFromClip = clip.Inverse()
         float [9] axes
-        FaceNormals(boxFromWorld, axes)
-        if handle >= 0 { return QuaxelRenderer.TraceVolume(handle, &boxFromClip, left, top, right, bottom, &axes[0], fade) }
-        return QuaxelRenderer.TraceEffect(slot, &boxFromClip, left, top, right, bottom, &axes[0])
+        FaceNormals(item.BoxFromWorld, axes)
+        if item.Handle >= 0 {
+            int flags = TraceFlags(item.Fade, item.Near, projectedArea)
+            projectedArea += (right - left) * (bottom - top)
+            return QuaxelRenderer.TraceVolume(item.Handle, &boxFromClip, left, top, right, bottom, &axes[0], flags)
+        }
+        return QuaxelRenderer.TraceEffect(item.Slot, &boxFromClip, left, top, right, bottom, &axes[0])
     }
 
     // Records each playing effect's GPU work into the open frame: a new
@@ -831,6 +847,14 @@ T{
         T.AreEqual(items[2].Slot, 3)
         T.AreEqual(items[3].Slot, 2)
         T.AreEqual(items[4].Slot, 0)
+    }
+
+    TraceDepthRoundsDownAndPreservesVisibilityFlags()
+    {
+        int fade = 0x20000 | 512 | 73
+        T.AreEqual(TraceFlags(fade, -0.1, 0.0), fade)
+        T.AreEqual(TraceFlags(fade, 0.5, 0.49), fade | (2047 << 18))
+        T.AreEqual(TraceFlags(fade, 1.2, 0.5), fade | (4095 << 18) | 0x40000000)
     }
 
     NearDepthIsTheClosestCornerOfTheBox()

@@ -11,11 +11,11 @@
 // phases come from shader clocks instead (see LightProfile).
 QuaxelVulkan
 #{
-    #int GpuSectionCount = 10
+    #int GpuSectionCount = 11
     #int GpuSectionLighting = 4 // first of the sections MeanLightingMs sums
     #int MaxGpuMarks = 64
     // Marks kept free for the sections, so sub-marks never crowd them out.
-    #int ReservedGpuMarks = 12
+    #int ReservedGpuMarks = 14
     -int TimestampBits
     -float TimestampPeriod
     -long TimingPool
@@ -25,7 +25,7 @@ QuaxelVulkan
     -int MarkCount // Marks written so far in the frame being recorded.
     -int [2] SlotMarks // Marks the slot's last submitted frame wrote.
     -int [128] MarkSections // MaxGpuMarks per frame slot.
-    -double [10] SectionTotals
+    -double [11] SectionTotals
     -int TimedFrames
     -double [] GpuTimes
     // Who uses the pool: the benchmark's averages, a trace's frames, or both.
@@ -60,6 +60,8 @@ QuaxelVulkan
                 return "Light dispatch"
             case 8:
                 return "UI"
+            case 10:
+                return "8x8 depth"
             default:
                 return "Copy and present"
         }

@@ -2,6 +2,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 precision highp float;
 precision highp int;
+#include "VoxelMip.glsl"
 layout(set=0,binding=0,std430) readonly buffer Volume { int gridWords[]; };
 layout(set=0,binding=1,std140) uniform Draw {
     mat4 boxFromClip;
@@ -51,6 +52,7 @@ layout(set=1,binding=2) uniform texture2D pointMap;
 #include "GroundMarkTypes.glsl"
 layout(set=1,binding=3,std430) readonly buffer Marks { int markCount, markPad0, markPad1, markPad2; GroundMark marks[]; };
 #include "GroundMark.glsl"
+layout(set=1,binding=4,std430) readonly buffer Snapshot { float depths[]; };
 layout(location=0) out vec4 color;
 #endif
 ivec3 unpackBricks(int packed) { return ivec3(packed & 1023, (packed >> 10) & 1023, (packed >> 20) & 1023); }
@@ -89,6 +91,18 @@ void main() {
     vec2 pixel=gl_FragCoord.xy-tileOrigin;
     vec2 xy=pixel*2.0/vec2(extent)-1.0;
 #ifndef QUAXEL_DEPTH_ONLY
+    // A prior pass wrote both levels. The live depth attachment still
+    // resolves every surviving fragment, including ties and window cuts.
+    bool snapshot=(draw.flags.w & 0x40000000)!=0;
+    float previous=1.0;
+    if (snapshot) {
+        ivec2 p=ivec2(pixel), size=ivec2(extent);
+        int tile=(p.x>>3)+((size.x+7)>>3)*(p.y>>3);
+        float nearest=float((draw.flags.w>>18)&4095)/4096.0;
+        if (nearest>depths[size.x*size.y+tile]) discard;
+        previous=depths[p.x+size.x*p.y];
+        if (nearest>previous) discard;
+    }
     float level=0.0;
     if ((draw.flags.w&0x3FF)!=0) {
         level=ditherLevel(ivec2(pixel));
@@ -127,20 +141,24 @@ void main() {
     }
     float cut=-1.0;
 #ifndef QUAXEL_DEPTH_ONLY
+    if (t>previous+0.000001) discard;
     if ((draw.flags.w&0x300)!=0) {
         cut=windowCut(xy,level);
         if (cut>t) { t=cut; face=1; }
         else cut=-1.0;
     }
 #endif
+    vec3 endpoint=origin+end*ray;
+    ivec3 lastCell=ivec3(mix(floor(endpoint),ceil(endpoint)-1.0,lessThan(ray,vec3(0))));
     vec3 pos=origin+t*ray;
     ivec3 cell=clamp(ivec3(mix(floor(pos),ceil(pos)-1.0,lessThan(ray,vec3(0)))),occupiedFirst,occupiedEnd-1);
     while (t<end && all(greaterThanEqual(cell,ivec3(0))) && all(lessThan(cell,dims))) {
         ivec3 brick=cell/8;
         int base=word(3+brick.x+bricks.x*(brick.y+bricks.y*brick.z));
+        if (emptyToEnd(base,cell,lastCell)) discard;
         int index=morton(cell & 7);
-        int mask=base!=0 ? word(base+(index>>5)) : 0;
-        if (base!=0 && ((mask>>(index&31))&1)!=0) {
+        int mask=base>0 ? word(base+(index>>5)) : 0;
+        if (base>0 && ((mask>>(index&31))&1)!=0) {
 #ifdef QUAXEL_DEPTH_ONLY
             gl_FragDepth=t;
             return;
@@ -212,11 +230,11 @@ void main() {
         // empty 2^3 block is one zero byte of the mask and an empty 4^3 block a
         // zero pair of words, so jump those too; otherwise walk one cell.
         int size=8;
-        if (base!=0) {
+        if (base>0) {
             size=1;
             if (((mask>>(index&24))&255)==0) size=(mask|word(base+((index>>5)^1)))==0 ? 4 : 2;
         }
-        ivec3 low=cell/size*size, edge=low+size*positive;
+        ivec3 low=cell & -size, edge=low+size*positive;
         vec3 exits=mix((vec3(edge)-origin)*inv,vec3(2),parallel);
         t=min(exits.x,min(exits.y,exits.z));
         pos=origin+t*ray;
